@@ -261,7 +261,7 @@ end
 
 local function poll_view(mode)
 	if poll and poll.mode == mode then return end
-	if poll then poll.timer.cancel(); poll = nil end
+	if poll then poll.timer:cancel(); poll = nil end
 	if mode ~= "todo" and mode ~= "servers" then return end
 	poll = { mode = mode, timer = tern.timer(if mode == "todo" then 1000 else 5000, function(cx)
 		poll = nil
