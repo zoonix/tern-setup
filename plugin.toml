@@ -1,0 +1,7 @@
+schema = 1
+id = "omp-history"
+name = "OMP History"
+version = "0.1.0"
+description = "A right-hand history pane for the active tab’s OMP conversation."
+icon = "clock"
+window = "window.luau"
