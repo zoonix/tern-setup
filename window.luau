@@ -1,5 +1,5 @@
 local ui = tern.ui
-local OWNER = "omp-history"
+local OWNER = "omp-sidebar"
 local TITLE = "OMP Sidebar"
 local mounted = {}
 local preferred = {}
@@ -54,6 +54,7 @@ local function checklist(node)
 			if phases then return phases end
 		end
 	end
+	return nil
 end
 
 local function todo_view(cx, agent)
@@ -68,7 +69,7 @@ end
 local function local_helper(argv, stdin, done)
 	local ok = pcall(tern.process.run, argv, { stdin = stdin, timeout_ms = 5000 }, function(result, current)
 		if not current then return end
-		if result.status ~= 0 then return done(current, nil) end
+		if result.status ~= 0 then done(current, nil); return end
 		local decoded, value = pcall(tern.json.decode, result.stdout)
 		done(current, if decoded and type(value) == "table" then value else nil)
 	end)
@@ -279,6 +280,7 @@ local function workspace_pane(cx, tab, focused, agent)
 			return other.pane
 		end
 	end
+	return nil
 end
 
 local function scan_servers(cx, sidebar, target, update)
@@ -316,6 +318,7 @@ local function scan_servers(cx, sidebar, target, update)
 	if not local_helper({ "/usr/bin/python3", "servers.py", tostring(target), "scan" }, tern.json.encode(owned), show) then
 		show(cx, nil)
 	end
+	return nil
 end
 
 local function run_when_ready(cx, pane, command, interrupt)
@@ -536,19 +539,14 @@ tern.chrome.widget("toggle", {
 			text = "Sidebar",
 			title = if enabled then "Hide OMP sidebar" else "Show OMP sidebar",
 			tone = if enabled then "accent" else "muted",
-			command = "plugin.omp-history.toggle",
+			command = "plugin.omp-sidebar.toggle",
 		}
 	end,
 })
 
-tern.css("widget-position", [[
-	#widgetbar .wg[data-widget="omp-history/toggle"] { margin-left: auto; }
-	.sf-row[data-role="omp-sidebar-header"], .sf-row[data-role="omp-sidebar-line"] {
-		justify-content: space-between;
-	}
-]])
-
 tern.on("window_start", refresh)
+-- A window reload skips window_start for plugins that already ran it, so redraw from here too.
+schedule()
 for _, event in { "focus", "agent_state", "agent_finished" } do
 	tern.on(event, schedule)
 end

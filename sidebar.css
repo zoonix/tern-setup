@@ -1,0 +1,4 @@
+#widgetbar .wg[data-widget="omp-sidebar/toggle"] { margin-left: auto; }
+.sf-row[data-role="omp-sidebar-header"], .sf-row[data-role="omp-sidebar-line"] {
+	justify-content: space-between;
+}

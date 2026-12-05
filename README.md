@@ -22,4 +22,14 @@ Verified on Tern 0.9.43 on macOS. Prompt timestamps require `/usr/bin/python3` a
 
 To work directly from this checkout, use `tern plugin link .` instead of installing a copy. If a copy is already installed, back it up and move it out of Tern’s plugin directory before linking. Tern reloads linked plugin files when they change. For a copied install, update with `tern plugin install . --force`.
 
+Check the Lua against the API your Tern ships, and run the helper tests:
+
+```sh
+tern plugin types .
+luau-lsp analyze --platform=standard --definitions=@tern=tern.d.luau window.luau
+python3 -m unittest test_servers
+```
+
+`tern.d.luau` is generated per Tern version and is Git-ignored.
+
 This repository contains plugin code only. It doesn’t include Tern preferences, tokens, OMP session files, or prompt history.
