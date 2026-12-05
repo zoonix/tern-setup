@@ -155,29 +155,59 @@ local function scratch_pane(cx: Cx): PaneInfo?
 	return nil
 end
 
+-- The split holding this sidebar's tab strip above the scratch editor, and the editor's pane.
+local function scratch_split(cx: Cx, tab: number, sidebar: number): (TabTree?, number?)
+	local pane = scratch_pane(cx)
+	local layout = cx.session:layout(tab)
+	if not pane or not layout then return nil, nil end
+	local id = pane.pane
+	local function find(tree: TabTree): TabTree?
+		if tree.pane then return nil end
+		if tree.split == "down" and tree[1].pane == sidebar and tree[2].pane == id then return tree end
+		return find(tree[1]) or find(tree[2])
+	end
+	return find(layout.root), id
+end
+
+-- The editor sitting directly under this sidebar's tab strip, or nil.
+local function docked_scratch(cx: Cx, tab: number, sidebar: number): number?
+	local split, id = scratch_split(cx, tab, sidebar)
+	return if split then id else nil
+end
+
 -- The scratch pad is Tern's own file editor (auto-save, undo, paste) docked under the tab strip.
 local function dock_scratch(cx: Cx, sidebar: number, tab: number)
 	local pane = scratch_pane(cx)
-	if pane and pane.tab == tab then return end
-	local id
-	if pane then
-		id = pane.pane
-	else
-		if not tern.fs.exists(SCRATCH) then tern.fs.write(SCRATCH, "") end
-		id = cx.docs:open(SCRATCH, { how = "below" })
+	if not pane or pane.tab ~= tab then
+		local id
+		if pane then
+			id = pane.pane
+		else
+			if not tern.fs.exists(SCRATCH) then tern.fs.write(SCRATCH, "") end
+			id = cx.docs:open(SCRATCH, { how = "below" })
+		end
+		if not cx.layout:move(id, sidebar, "down", { focus = true }) then
+			cx:toast("error", "Could not open the scratch pad in the sidebar")
+			return
+		end
+		-- A fresh split can't size by cells until it is laid out, so check its height again shortly.
+		tern.timer(150, function(current: Cx?) if current then refresh(current) end end)
 	end
-	if not cx.layout:move(id, sidebar, "down", { focus = true }) then
-		cx:toast("error", "Could not open the scratch pad in the sidebar")
-		return
-	end
-	-- Shrink the tab strip; the layout stops at the minimum pane height.
-	cx.layout:resize(id, "up", 200)
+	local split, id = scratch_split(cx, tab, sidebar)
+	-- Keep the tab strip at the minimum pane height, the layout's floor; 0.1 sits just above it.
+	if split and id and split.ratio and split.ratio > 0.1 then cx.layout:resize(id, "up", 200) end
 end
 
-local function park_scratch(cx: Cx, tab: number?)
-	local pane = scratch_pane(cx)
-	-- Parking keeps the open buffer, so an edit waiting on auto-save is never lost.
-	if pane and not pane.parked and (tab == nil or pane.tab == tab) then cx.layout:park(pane.pane) end
+-- Saves first so the last keystrokes never wait on auto-save; a failed save keeps the editor open.
+local function close_scratch(cx: Cx, pane: number)
+	cx.docs:save(SCRATCH):next(function(saved, err, current)
+		if not current or not current.session:pane(pane) then return end
+		if saved then
+			current.layout:close(pane)
+		else
+			current:toast("error", "Could not save the scratch pad", err)
+		end
+	end)
 end
 
 local function clip(text: string, limit: number): string
@@ -503,7 +533,10 @@ local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, 
 		end
 	end
 	-- Covers view switches and plugin reloads, which reset the selected view.
-	if mode ~= "scratch" then park_scratch(cx, tab) end
+	if mode ~= "scratch" then
+		local docked = docked_scratch(cx, tab, sidebar)
+		if docked then close_scratch(cx, docked) end
+	end
 	if mode == "history" then
 		history_times(cx, agent, rows, update, just_opened)
 	elseif mode == "todo" then
@@ -591,9 +624,13 @@ local function toggle(cx: Cx)
 		remember_width(cx)
 		tern.kv.set("enabled", false)
 		poll_view(nil)
-		park_scratch(cx, nil)
 		for _, canvas in cx.canvas:list() do
-			if canvas.owner == OWNER then cx.layout:close(canvas.pane) end
+			if canvas.owner == OWNER then
+				local tab = cx.session:tab_of(canvas.pane)
+				local docked = if tab then docked_scratch(cx, tab, canvas.pane) else nil
+				if docked then close_scratch(cx, docked) end
+				cx.layout:close(canvas.pane)
+			end
 		end
 		shown = nil
 		server_state = nil
