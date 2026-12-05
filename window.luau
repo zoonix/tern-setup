@@ -78,7 +78,8 @@ end
 local function managed_buttons(record)
 	local id = tostring(record.pane)
 	return {
-		button("Show", "show-output-" .. id),
+		if record.output_shown then button("Hide", "hide-output-" .. id, { aria = "Hide server output" })
+			else button("Show", "show-output-" .. id, { aria = "Show server output" }),
 		button("Restart", "restart-script-" .. id, { disabled = pending[record.pane] ~= nil }),
 	}
 end
@@ -287,9 +288,14 @@ local function scan_servers(cx, sidebar, target, update)
 		data = data or { error = "Could not read local dev servers." }
 		if data.root then
 			data.managed = {}
+			local tab = current.session:tab_of(sidebar)
 			for id, record in managed_panes(current) do
 				if record.root == data.root then
-					data.managed[#data.managed + 1] = { pane = tonumber(id), name = record.name, command = record.command }
+					local pane = tonumber(id)
+					data.managed[#data.managed + 1] = {
+						pane = pane, name = record.name,
+						output_shown = tab ~= nil and current.session:tab_of(pane) == tab,
+					}
 				end
 			end
 			table.sort(data.managed, function(a, b) return a.pane < b.pane end)
@@ -377,14 +383,23 @@ local function server_action(cx, event)
 		start_script(cx, data.root, script)
 		return true
 	end
-	local pane = tonumber(event.act:match("^show%-output%-(%d+)$"))
-	local restart = not pane
-	pane = pane or tonumber(event.act:match("^restart%-script%-(%d+)$"))
+	local hide = tonumber(event.act:match("^hide%-output%-(%d+)$"))
+	local show = tonumber(event.act:match("^show%-output%-(%d+)$"))
+	local pane = hide or show or tonumber(event.act:match("^restart%-script%-(%d+)$"))
 	if pane then
 		local record = managed_panes(cx)[tostring(pane)]
 		if not record or record.root ~= data.root then return false end
-		if restart then run_when_ready(cx, pane, record.command, true)
-		else show_output(cx, event.pane, target, pane) end
+		if hide then
+			if cx.session:tab_of(pane) == cx.session:tab_of(event.pane) and not cx.layout:park(pane) then
+				cx:toast("error", "Could not hide the server terminal")
+			end
+			refresh(cx)
+		elseif show then
+			show_output(cx, event.pane, target, pane)
+			refresh(cx)
+		else
+			run_when_ready(cx, pane, record.command, true)
+		end
 		return true
 	end
 	n = tonumber(event.act:match("^open%-server%-(%d+)$"))
