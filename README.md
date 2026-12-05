@@ -5,6 +5,7 @@ OMP Sidebar adds a resizable right-hand pane to Tern and leaves the built-in Fil
 - **History** follows the active tab’s OMP conversation and shows recent prompts, the last completed reply, and saved prompt timestamps in UTC.
 - **Todo** shows the selected OMP agent’s live todo list and progress. It’s read-only.
 - **Servers** lists local TCP listeners and project scripts. **Open** opens localhost and **Stop** rechecks the listener before sending `SIGTERM`. **Start** runs a script in a dedicated Tern terminal. For sidebar-started scripts, **Restart** reruns the script in that terminal. **Show** brings its live output into a bottom split; **Hide** collapses the split without stopping the server. The list refreshes while Servers is selected.
+- **Scratch** is one Markdown note shared by every tab and window. **Add** appends a bullet; **Edit** opens the file beside the focused pane, and the sidebar picks up saved edits within a few seconds. Tern keeps it in the plugin’s data folder as `scratch.md`.
 
 ## Install
 
