@@ -1,6 +1,10 @@
 # Personal Tern setup
 
-OMP History adds a resizable right-hand pane to Tern. It follows the active tab’s OMP conversation and shows recent prompts, the last completed reply, and saved prompt timestamps in UTC. It leaves Tern’s built-in Files pane alone.
+OMP Sidebar adds a resizable right-hand pane to Tern and leaves the built-in Files pane alone. Select a view at the top:
+
+- **History** follows the active tab’s OMP conversation and shows recent prompts, the last completed reply, and saved prompt timestamps in UTC.
+- **Todo** shows the selected OMP agent’s live todo list and progress. It’s read-only.
+- **Servers** shows local TCP listeners in the focused project and scripts from its `package.json` and `composer.json`. **Open** opens the listener on localhost, **Stop** sends `SIGTERM` after rechecking the listener, and **Start** runs the script in a new Tern tab. The list refreshes while Servers is selected.
 
 ## Install
 
@@ -10,9 +14,9 @@ From this checkout, with Tern installed:
 tern plugin install .
 ```
 
-Use **Toggle OMP History sidebar** in the command palette. To add the button, open **Edit widgets…** and put **OMP History** last in the widget bar. The plugin aligns that button to the right. Tern keeps the widget selection and sidebar width locally.
+Use **Toggle OMP sidebar** in the command palette. To add the button, open **Edit widgets…** and put **OMP Sidebar** last in the widget bar. The plugin aligns it to the right. Use the header button to hide the pane and the widget to bring it back. Tern keeps the widget selection and sidebar width locally.
 
-Verified on Tern 0.9.43 on macOS. Prompt timestamps require `/usr/bin/python3` and a local, saved OMP session. History still shows prompts and replies if timestamps aren’t available. No Herdr extension is required.
+Verified on Tern 0.9.43 on macOS. Prompt timestamps require `/usr/bin/python3` and a local, saved OMP session. History still shows prompts and replies if timestamps aren’t available. Servers also requires Python 3 and macOS `lsof`; starting a script requires its package manager. No Herdr extension is required.
 
 ## Develop
 

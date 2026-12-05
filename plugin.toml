@@ -1,7 +1,7 @@
 schema = 1
 id = "omp-history"
-name = "OMP History"
-version = "0.1.0"
-description = "A right-hand history pane for the active tab’s OMP conversation."
-icon = "clock"
+name = "OMP Sidebar"
+version = "0.2.0"
+description = "A right-hand sidebar for OMP history, todos, and local dev servers."
+icon = "sidebar"
 window = "window.luau"

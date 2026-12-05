@@ -1,11 +1,94 @@
 local ui = tern.ui
 local OWNER = "omp-history"
-local TITLE = "OMP History"
+local TITLE = "OMP Sidebar"
 local mounted = {}
 local preferred = {}
 local shown = nil
 local queued = false
-local history_revision = 0
+local revision = 0
+local selected = {}
+local server_state
+local poll
+local refresh
+
+local function button(label, action, props)
+	props = props or {}
+	props.size = "sm"
+	props.actions = { click = action }
+	return ui.button(label, props)
+end
+
+local function view(mode, body)
+	local tabs = {}
+	for _, tab in { { "history", "History", "clock" }, { "todo", "Todo", "list-checks" }, { "servers", "Servers", "server" } } do
+		tabs[#tabs + 1] = button(tab[2], "select-" .. tab[1], { icon = tab[3], on = mode == tab[1] })
+	end
+	return ui.col({
+		ui.node("row", { role = "omp-sidebar-header" }, {
+			ui.row(tabs),
+			button("", "hide-sidebar", { icon = "sidebar", title = "Hide OMP sidebar", aria = "Hide OMP sidebar" }),
+		}),
+		ui.rule(""),
+		body,
+	})
+end
+
+local function checklist(node)
+	if not node then return nil end
+	if node.k == "checklist" and node.p and node.p.phases then return node.p.phases end
+	local children = node.c
+	if children then
+		for i = #children, 1, -1 do
+			local phases = checklist(children[i])
+			if phases then return phases end
+		end
+	end
+end
+
+local function todo_view(cx, agent)
+	if not agent then return ui.text("No OMP session in this tab.") end
+	local surface = cx.session:surface(agent.pane, { root = "dock", nodes = 160 })
+	-- A rooted surface read returns the requested subtree as main, even for dock.
+	local phases = type(surface) == "table" and checklist(surface.main)
+	if not phases or #phases == 0 then return ui.text("No OMP todos yet.") end
+	return ui.node("checklist", { mode = "full", key = "omp-todos", phases = phases })
+end
+
+local function local_helper(argv, stdin, done)
+	local ok = pcall(tern.process.run, argv, { stdin = stdin, timeout_ms = 5000 }, function(result, current)
+		if not current then return end
+		if result.status ~= 0 then return done(current, nil) end
+		local decoded, value = pcall(tern.json.decode, result.stdout)
+		done(current, if decoded and type(value) == "table" then value else nil)
+	end)
+	return ok
+end
+
+local function servers_view(state)
+	local children = { ui.row({ ui.text("Dev servers"), button("Refresh", "servers-refresh") }) }
+	local function add(node) children[#children + 1] = node end
+	if not state or state.error then
+		add(ui.text(state and state.error or "Looking for servers and scripts…"))
+		return ui.col(children)
+	end
+	add(ui.rule("Listening"))
+	if #state.listeners == 0 then add(ui.text("Nothing is listening from this project.")) end
+	for i, server in state.listeners do
+		add(ui.node("row", { role = "omp-sidebar-line" }, {
+			ui.row({ ui.badge(":" .. server.port, "ok"), ui.text(server.command) }),
+			ui.row({ button("Open", "open-server-" .. i), button("Stop", "stop-server-" .. i) }),
+		}))
+	end
+	add(ui.rule("Scripts"))
+	if #state.scripts == 0 then add(ui.text("No package.json or composer.json scripts here.")) end
+	for i, script in state.scripts do
+		add(ui.node("row", { role = "omp-sidebar-line" }, {
+			ui.col({ ui.text(script.name), ui.node("text", { text = script.command, tone = "muted" }) }),
+			button("Start", "start-script-" .. i),
+		}))
+	end
+	return ui.col(children)
+end
 
 local function clip(text, limit)
 	if #text <= limit then return text end
@@ -71,9 +154,9 @@ local function history_view(rows, times)
 	return ui.col(children)
 end
 
-local function publish_history(cx, sidebar, tab, agent, rows, just_opened)
+local function history_times(cx, agent, rows, update, just_opened)
 	if not rows or #rows == 0 then
-		if not just_opened then cx.canvas:set(sidebar, { view = history_view(rows) }) end
+		if not just_opened then update(cx, history_view(rows)) end
 		return
 	end
 	local hashes = {}
@@ -82,19 +165,19 @@ local function publish_history(cx, sidebar, tab, agent, rows, just_opened)
 		local text = row.prompt:gsub(utf8.char(0xF03E) .. "%s*#%d+", ""):gsub("%s+$", "")
 		hashes[i] = tern.sha256(text)
 	end
-	local revision = history_revision
+	local request = revision
 	local started = pcall(tern.process.run, { "/usr/bin/python3", "prompt-times.py", tostring(agent.pane) }, {
 		stdin = tern.json.encode(hashes), timeout_ms = 2500,
 	}, function(result, current)
-		if not current or revision ~= history_revision or current.session:tab_of(sidebar) ~= tab then return end
+		if not current or request ~= revision then return end
 		local times
 		if result.status == 0 then
 			local ok, decoded = pcall(tern.json.decode, result.stdout)
 			if ok and type(decoded) == "table" then times = decoded end
 		end
-		current.canvas:set(sidebar, { view = history_view(rows, times) })
+		update(current, history_view(rows, times))
 	end)
-	if not started and not just_opened then cx.canvas:set(sidebar, { view = history_view(rows) }) end
+	if not started and not just_opened then update(cx, history_view(rows)) end
 end
 
 local function upper_right(tree)
@@ -138,9 +221,92 @@ local function apply_width(cx, tab, pane)
 	return layout_share(cx, tab, pane)
 end
 
-local function refresh(cx)
-	history_revision += 1
-	if tern.kv.get("enabled") ~= true then return end
+local function poll_view(mode)
+	if poll and poll.mode == mode then return end
+	if poll then poll.timer.cancel(); poll = nil end
+	if mode ~= "todo" and mode ~= "servers" then return end
+	poll = { mode = mode, timer = tern.timer(if mode == "todo" then 1000 else 5000, function(cx)
+		poll = nil
+		if cx then refresh(cx) end
+	end) }
+end
+
+local function workspace_pane(cx, tab, focused, agent)
+	local pane = focused and cx.session:pane(focused)
+	if pane and (pane.kind == "terminal" or pane.kind == "agent") and pane.cwd ~= "" then return focused end
+	if agent then return agent.pane end
+	for _, other in cx.session:panes() do
+		if other.tab == tab and (other.kind == "terminal" or other.kind == "agent") and other.cwd ~= "" then
+			return other.pane
+		end
+	end
+end
+
+local function scan_servers(cx, sidebar, target, update)
+	local request = revision
+	local function show(current, data)
+		if request ~= revision then return end
+		data = data or { error = "Could not read local dev servers." }
+		server_state = { pane = sidebar, target = target, data = data }
+		update(current, servers_view(data))
+	end
+	if not target then return show(cx, { error = "Focus a local terminal in a project." }) end
+	if not server_state or server_state.pane ~= sidebar or server_state.target ~= target then
+		update(cx, servers_view())
+	end
+	if not local_helper({ "/usr/bin/python3", "servers.py", tostring(target), "scan" }, nil, show) then
+		show(cx, nil)
+	end
+end
+
+local function server_action(cx, event)
+	local state = server_state
+	if not state or state.pane ~= event.pane or not state.data.root then return false end
+	local target, data = state.target, state.data
+	local n = tonumber(event.act:match("^start%-script%-(%d+)$"))
+	local script = n and data.scripts[n]
+	if script then
+		local pane = cx.layout:new_tab({ cwd = data.root, command = script.command }, { focus = false })
+		if not pane then cx:toast("error", "Could not start " .. script.name) end
+		return true
+	end
+	n = tonumber(event.act:match("^open%-server%-(%d+)$"))
+	local server = n and data.listeners[n]
+	if server then
+		cx:open("http://localhost:" .. server.port)
+		return true
+	end
+	n = tonumber(event.act:match("^stop%-server%-(%d+)$"))
+	server = n and data.listeners[n]
+	if not server then return false end
+	local input = tern.json.encode({ root = data.root, pid = server.pid, port = server.port, birth = server.birth })
+	local started = local_helper({ "/usr/bin/python3", "servers.py", tostring(target), "stop" }, input, function(current, result)
+		if not result or result.error then
+			current:toast("error", "Could not stop server", result and result.error)
+		end
+		refresh(current)
+	end)
+	if not started then cx:toast("error", "Could not stop server") end
+	return true
+end
+
+local function request_view(cx, sidebar, tab, mode, agent, target, rows, just_opened)
+	local function update(current, body)
+		if current.session:tab_of(sidebar) == tab then
+			current.canvas:set(sidebar, { view = view(mode, body) })
+		end
+	end
+	if mode == "history" then
+		history_times(cx, agent, rows, update, just_opened)
+	elseif mode == "todo" then
+		if not just_opened then update(cx, todo_view(cx, agent)) end
+	else
+		scan_servers(cx, sidebar, target, update)
+	end
+end
+function refresh(cx)
+	revision += 1
+	if tern.kv.get("enabled") ~= true then poll_view(nil); return end
 	local focused = cx.session:focused()
 	local tab = focused and cx.session:tab_of(focused)
 	if shown and shown.tab ~= tab then
@@ -158,11 +324,14 @@ local function refresh(cx)
 			sidebar = canvas.pane
 		end
 	end
-	if not tab then return end
+	if not tab then poll_view(nil); return end
 	local agent = source(cx, tab, focused)
 	if agent then preferred[tab] = agent.pane end
-	if not sidebar and (not agent or mounted[tab]) then return end
-	local rows = read_history(cx, agent)
+	local target = workspace_pane(cx, tab, focused, agent)
+	if not sidebar and (not target or mounted[tab]) then poll_view(nil); return end
+	local mode = selected[tab] or "history"
+	local rows = if mode == "history" then read_history(cx, agent) else nil
+	poll_view(mode)
 	if sidebar then
 		local width = layout_share(cx, tab, sidebar)
 		if not width and agent and sidebar ~= agent.pane then
@@ -172,7 +341,6 @@ local function refresh(cx)
 		if not shown or shown.pane ~= sidebar or not shown.width then
 			shown = { tab = tab, pane = sidebar, width = width and apply_width(cx, tab, sidebar) }
 		end
-		publish_history(cx, sidebar, tab, agent, rows, false)
 	else
 		local layout = cx.session:layout(tab)
 		if not layout then return end
@@ -180,7 +348,8 @@ local function refresh(cx)
 		local pane, err = cx.canvas:open({
 			title = TITLE,
 			target = upper_right(layout.root), dir = "right", ratio = saved_width(), focus = false,
-			view = history_view(rows),
+			view = view(mode, if mode == "history" then history_view(rows)
+				elseif mode == "todo" then todo_view(cx, agent) else servers_view()),
 		})
 		if not pane then
 			cx:toast("error", "Could not open OMP History", err)
@@ -188,8 +357,11 @@ local function refresh(cx)
 		end
 		mounted[tab] = true
 		shown = { tab = tab, pane = pane, width = layout_share(cx, tab, pane) }
-		publish_history(cx, pane, tab, agent, rows, true)
+		sidebar = pane
+		request_view(cx, sidebar, tab, mode, agent, target, rows, true)
+		return
 	end
+	request_view(cx, sidebar, tab, mode, agent, target, rows, false)
 end
 
 local function schedule()
@@ -201,35 +373,36 @@ local function schedule()
 	end)
 end
 
-tern.command({
-	id = "toggle", title = "Toggle OMP History sidebar", icon = "clock",
-	run = function(cx)
-		if tern.kv.get("enabled") == true then
-			history_revision += 1
-			remember_width(cx)
-			tern.kv.set("enabled", false)
-			for _, canvas in cx.canvas:list() do
-				if canvas.owner == OWNER then cx.layout:close(canvas.pane) end
-			end
-			shown = nil
-			table.clear(mounted)
-		else
-			tern.kv.set("enabled", true)
-			refresh(cx)
+local function toggle(cx)
+	if tern.kv.get("enabled") == true then
+		revision += 1
+		remember_width(cx)
+		tern.kv.set("enabled", false)
+		poll_view(nil)
+		for _, canvas in cx.canvas:list() do
+			if canvas.owner == OWNER then cx.layout:close(canvas.pane) end
 		end
-		tern.chrome.refresh()
-	end,
-})
+		shown = nil
+		server_state = nil
+		table.clear(mounted)
+	else
+		tern.kv.set("enabled", true)
+		refresh(cx)
+	end
+	tern.chrome.refresh()
+end
+
+tern.command({ id = "toggle", title = "Toggle OMP sidebar", icon = "sidebar", run = toggle })
 
 tern.chrome.widget("toggle", {
-	name = "OMP History",
-	description = "Show or hide the right-hand OMP History pane",
-	icon = "clock",
+	name = TITLE,
+	description = "Show or hide the right-hand OMP sidebar",
+	icon = "sidebar",
 	render = function()
 		local enabled = tern.kv.get("enabled") == true
 		return {
-			text = "History",
-			title = if enabled then "Hide OMP History" else "Show OMP History",
+			text = "Sidebar",
+			title = if enabled then "Hide OMP sidebar" else "Show OMP sidebar",
 			tone = if enabled then "accent" else "muted",
 			command = "plugin.omp-history.toggle",
 		}
@@ -238,6 +411,9 @@ tern.chrome.widget("toggle", {
 
 tern.css("widget-position", [[
 	#widgetbar .wg[data-widget="omp-history/toggle"] { margin-left: auto; }
+	.sf-row[data-role="omp-sidebar-header"], .sf-row[data-role="omp-sidebar-line"] {
+		justify-content: space-between;
+	}
 ]])
 
 tern.on("window_start", refresh)
@@ -247,11 +423,25 @@ end
 tern.on("tab_closed", function(event)
 	mounted[event.tab] = nil
 	preferred[event.tab] = nil
+	selected[event.tab] = nil
 end)
 tern.on("canvas_action", function(event, cx)
-	if event.owner ~= OWNER or event.act ~= "focus-omp" then return false end
+	if event.owner ~= OWNER then return false end
 	local tab = cx.session:tab_of(event.pane)
-	local agent = tab and source(cx, tab, cx.session:focused())
-	if agent then cx.layout:focus(agent.pane) end
+	if not tab then return false end
+	if event.act == "hide-sidebar" then
+		toggle(cx)
+	elseif event.act == "focus-omp" then
+		local agent = source(cx, tab, cx.session:focused())
+		if agent then cx.layout:focus(agent.pane) end
+	elseif event.act == "select-history" or event.act == "select-todo" or event.act == "select-servers" then
+		selected[tab] = event.act:sub(8)
+		server_state = nil
+		refresh(cx)
+	elseif selected[tab] == "servers" then
+		if event.act == "servers-refresh" then refresh(cx) else return server_action(cx, event) end
+	else
+		return false
+	end
 	return true
 end)
