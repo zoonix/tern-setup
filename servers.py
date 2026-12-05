@@ -83,9 +83,13 @@ def listeners(root, pid=None):
             (root == cwds[p] or root in cwds[p].parents)]
 
 
-def local_root(pane_id):
+def tern_cli(*args):
     tern = shutil.which("tern") or "/Applications/Tern.app/Contents/MacOS/tern"
-    panes = json.loads(output(tern, "inspect", "--json"))["panes"]
+    return json.loads(output(tern, *args, "--json"))
+
+
+def local_root(pane_id):
+    panes = tern_cli("inspect")["panes"]
     pane = next((p for p in panes if p["pane"] == pane_id), None)
     if not pane or not pane.get("cwd"):
         raise RuntimeError("Focus a local terminal in a project.")
@@ -104,6 +108,37 @@ def stop(root, expected):
     os.kill(expected["pid"], signal.SIGTERM)
 
 
+def attach_panes(rows, owners, parents):
+    for row in rows:
+        pid = row["pid"]
+        while pid > 1 and pid not in owners:
+            parent = parents.get(pid, 0)
+            if parent == pid:
+                break
+            pid = parent
+        if pid in owners:
+            row["pane"] = owners[pid]
+    return rows
+
+
+def managed_listeners(rows, panes):
+    if not rows or not panes:
+        return rows
+    owners = {}
+    for pane in panes:
+        try:
+            child = tern_cli("process", str(pane)).get("child") or {}
+            if child.get("pid"):
+                owners[child["pid"]] = pane
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            continue  # A managed pane can close during the scan.
+    if not owners:
+        return rows
+    parents = dict(tuple(map(int, line.split())) for line in
+                   output("/bin/ps", "-eo", "pid=,ppid=").splitlines())
+    return attach_panes(rows, owners, parents)
+
+
 def main(pane_id, action):
     root = local_root(pane_id)
     if action == "stop":
@@ -112,7 +147,9 @@ def main(pane_id, action):
             raise RuntimeError("The project changed. Refresh before stopping a server.")
         stop(root, expected)
         return {}
-    return {"root": str(root), "scripts": scripts(root), "listeners": listeners(root)}
+    owned = json.load(sys.stdin)
+    return {"root": str(root), "scripts": scripts(root),
+            "listeners": managed_listeners(listeners(root), owned.get(str(root), []))}
 
 
 if __name__ == "__main__":

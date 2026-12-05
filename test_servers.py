@@ -29,6 +29,11 @@ class ServerTests(unittest.TestCase):
                 servers.stop(Path("/project"), expected)
             kill.assert_not_called()
 
+    def test_only_listener_descendants_get_managed_output_controls(self):
+        rows = servers.attach_panes([{"pid": 12}, {"pid": 13}], {10: 200, 11: 201},
+                                    {12: 50, 50: 10, 13: 1})
+        self.assertEqual(rows, [{"pid": 12, "pane": 200}, {"pid": 13}])
+
 
 if __name__ == "__main__":
     unittest.main()

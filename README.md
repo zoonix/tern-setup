@@ -4,7 +4,7 @@ OMP Sidebar adds a resizable right-hand pane to Tern and leaves the built-in Fil
 
 - **History** follows the active tab’s OMP conversation and shows recent prompts, the last completed reply, and saved prompt timestamps in UTC.
 - **Todo** shows the selected OMP agent’s live todo list and progress. It’s read-only.
-- **Servers** shows local TCP listeners in the focused project and scripts from its `package.json` and `composer.json`. **Open** opens the listener on localhost, **Stop** sends `SIGTERM` after rechecking the listener, and **Start** runs the script in a new Tern tab. The list refreshes while Servers is selected.
+- **Servers** lists local TCP listeners and project scripts. **Open** opens localhost and **Stop** rechecks the listener before sending `SIGTERM`. **Start** runs a script in a dedicated Tern terminal. For sidebar-started scripts, **Restart** reruns the script in that terminal and **Show** brings its live output into a bottom split without disturbing the right sidebar. The list refreshes while Servers is selected.
 
 ## Install
 

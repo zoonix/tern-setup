@@ -10,6 +10,17 @@ local selected = {}
 local server_state
 local poll
 local refresh
+local pending = {}
+
+local function managed_panes(cx)
+	local records = tern.kv.get("server-panes") or {}
+	local visible = {}
+	for id, record in records do
+		local info = cx.session:pane(tonumber(id))
+		if info and not info.exited then visible[id] = record end
+	end
+	return visible
+end
 
 local function button(label, action, props)
 	props = props or {}
@@ -64,6 +75,14 @@ local function local_helper(argv, stdin, done)
 	return ok
 end
 
+local function managed_buttons(record)
+	local id = tostring(record.pane)
+	return {
+		button("Show", "show-output-" .. id),
+		button("Restart", "restart-script-" .. id, { disabled = pending[record.pane] ~= nil }),
+	}
+end
+
 local function servers_view(state)
 	local children = { ui.row({ ui.text("Dev servers"), button("Refresh", "servers-refresh") }) }
 	local function add(node) children[#children + 1] = node end
@@ -73,18 +92,37 @@ local function servers_view(state)
 	end
 	add(ui.rule("Listening"))
 	if #state.listeners == 0 then add(ui.text("Nothing is listening from this project.")) end
+	local listening, by_pane, started = {}, {}, {}
+	for _, record in state.managed do
+		by_pane[record.pane] = record
+		started[record.name] = true
+	end
 	for i, server in state.listeners do
+		local buttons = { button("Open", "open-server-" .. i), button("Stop", "stop-server-" .. i) }
+		local record = by_pane[server.pane]
+		if record then
+			listening[record.pane] = true
+			for _, control in managed_buttons(record) do buttons[#buttons + 1] = control end
+		end
 		add(ui.node("row", { role = "omp-sidebar-line" }, {
-			ui.row({ ui.badge(":" .. server.port, "ok"), ui.text(server.command) }),
-			ui.row({ button("Open", "open-server-" .. i), button("Stop", "stop-server-" .. i) }),
+			ui.row({ ui.badge(":" .. server.port, "ok"), ui.text(record and record.name or server.command) }),
+			ui.row(buttons),
 		}))
+	end
+	for _, record in state.managed do
+		if not listening[record.pane] then
+			add(ui.node("row", { role = "omp-sidebar-line" }, {
+				ui.text(record.name .. if pending[record.pane] then " · starting…" else " · not listening"),
+				ui.row(managed_buttons(record)),
+			}))
+		end
 	end
 	add(ui.rule("Scripts"))
 	if #state.scripts == 0 then add(ui.text("No package.json or composer.json scripts here.")) end
 	for i, script in state.scripts do
 		add(ui.node("row", { role = "omp-sidebar-line" }, {
 			ui.col({ ui.text(script.name), ui.node("text", { text = script.command, tone = "muted" }) }),
-			button("Start", "start-script-" .. i),
+			if started[script.name] then ui.text("Started") else button("Start", "start-script-" .. i),
 		}))
 	end
 	return ui.col(children)
@@ -247,6 +285,15 @@ local function scan_servers(cx, sidebar, target, update)
 	local function show(current, data)
 		if request ~= revision then return end
 		data = data or { error = "Could not read local dev servers." }
+		if data.root then
+			data.managed = {}
+			for id, record in managed_panes(current) do
+				if record.root == data.root then
+					data.managed[#data.managed + 1] = { pane = tonumber(id), name = record.name, command = record.command }
+				end
+			end
+			table.sort(data.managed, function(a, b) return a.pane < b.pane end)
+		end
 		server_state = { pane = sidebar, target = target, data = data }
 		update(current, servers_view(data))
 	end
@@ -254,8 +301,69 @@ local function scan_servers(cx, sidebar, target, update)
 	if not server_state or server_state.pane ~= sidebar or server_state.target ~= target then
 		update(cx, servers_view())
 	end
-	if not local_helper({ "/usr/bin/python3", "servers.py", tostring(target), "scan" }, nil, show) then
+	local owned = {}
+	for id, record in managed_panes(cx) do
+		local panes = owned[record.root]
+		if not panes then panes = {}; owned[record.root] = panes end
+		panes[#panes + 1] = tonumber(id)
+	end
+	if not local_helper({ "/usr/bin/python3", "servers.py", tostring(target), "scan" }, tern.json.encode(owned), show) then
 		show(cx, nil)
+	end
+end
+
+local function run_when_ready(cx, pane, command, interrupt)
+	if pending[pane] then return end
+	local info = cx.session:pane(pane)
+	if interrupt and (not info or info.exited) then return end
+	if interrupt and not info.at_prompt then
+		if not info.running or info.running.line ~= command then
+			cx:toast("error", "Server terminal is busy", "Restart only interrupts its own server command.")
+			return
+		end
+		cx:run(pane, "\003")
+	end
+	pending[pane] = true
+	local deadline = tern.now() + 5000
+	local function run(current)
+		if not pending[pane] then return end
+		if not current then pending[pane] = nil; return end
+		local latest = current.session:pane(pane)
+		if latest and latest.at_prompt then
+			pending[pane] = nil
+			current:run(pane, command .. "\r")
+		elseif tern.now() < deadline and (not latest or not latest.exited) then
+			tern.timer(120, run)
+			return
+		else
+			pending[pane] = nil
+			current:toast("error", "Server did not return to its shell prompt")
+		end
+		refresh(current)
+	end
+	if info and info.at_prompt then run(cx) else tern.timer(120, run) end
+end
+
+local function start_script(cx, root, script)
+	local pane = cx.layout:new_tab({ cwd = root }, { focus = false })
+	if not pane then
+		cx:toast("error", "Could not start " .. script.name)
+		return
+	end
+	local command = "cd '" .. root:gsub("'", "'\\''") .. "' && " .. script.command
+	local records = tern.kv.get("server-panes") or {}
+	records[tostring(pane)] = { root = root, name = script.name, command = command }
+	tern.kv.set("server-panes", records)
+	run_when_ready(cx, pane, command, false)
+end
+
+local function show_output(cx, sidebar, target, pane)
+	if cx.session:tab_of(pane) == cx.session:tab_of(sidebar) then
+		cx.layout:focus(pane)
+	elseif cx.layout:move(pane, target, "down", { focus = true }) then
+		cx.layout:resize(pane, "up", -10)
+	else
+		cx:toast("error", "Could not move the server terminal below this pane")
 	end
 end
 
@@ -266,8 +374,17 @@ local function server_action(cx, event)
 	local n = tonumber(event.act:match("^start%-script%-(%d+)$"))
 	local script = n and data.scripts[n]
 	if script then
-		local pane = cx.layout:new_tab({ cwd = data.root, command = script.command }, { focus = false })
-		if not pane then cx:toast("error", "Could not start " .. script.name) end
+		start_script(cx, data.root, script)
+		return true
+	end
+	local pane = tonumber(event.act:match("^show%-output%-(%d+)$"))
+	local restart = not pane
+	pane = pane or tonumber(event.act:match("^restart%-script%-(%d+)$"))
+	if pane then
+		local record = managed_panes(cx)[tostring(pane)]
+		if not record or record.root ~= data.root then return false end
+		if restart then run_when_ready(cx, pane, record.command, true)
+		else show_output(cx, event.pane, target, pane) end
 		return true
 	end
 	n = tonumber(event.act:match("^open%-server%-(%d+)$"))
@@ -417,9 +534,19 @@ tern.css("widget-position", [[
 ]])
 
 tern.on("window_start", refresh)
-for _, event in { "focus", "agent_state", "agent_finished", "pane_closed" } do
+for _, event in { "focus", "agent_state", "agent_finished" } do
 	tern.on(event, schedule)
 end
+tern.on("pane_closed", function(event)
+	pending[event.pane] = nil
+	local records = tern.kv.get("server-panes")
+	local id = tostring(event.pane)
+	if records and records[id] then
+		records[id] = nil
+		tern.kv.set("server-panes", records)
+	end
+	schedule()
+end)
 tern.on("tab_closed", function(event)
 	mounted[event.tab] = nil
 	preferred[event.tab] = nil
