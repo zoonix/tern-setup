@@ -148,46 +148,36 @@ end
 
 local SCRATCH = tern.plugin.data .. "/scratch.md"
 
-local function read_scratch(): string?
-	if not tern.fs.exists(SCRATCH) then return "" end
-	-- The bound keeps a huge or non-regular file from stalling the UI thread.
-	local ok, text = pcall(tern.fs.read, SCRATCH, 64 * 1024)
-	return if ok then text else nil
-end
-
-local function scratch_view(): Node
-	local text = read_scratch()
-	return ui.col({
-		ui.node("row", { role = "omp-sidebar-line" }, {
-			ui.text("Scratch pad"),
-			ui.row({ button("Add", "scratch-add", { icon = "plus" }), button("Edit", "scratch-edit", { icon = "pen" }) }),
-		}),
-		if not text then ui.text("Could not read the scratch pad (over 64 KiB?). Use Edit to open it.")
-			elseif text:find("%S") then ui.md(text)
-			else ui.text("Empty. Add a line, or use Edit to open it as a file."),
-	})
-end
-
-local function scratch_action(cx: Cx, act: string): boolean
-	if act == "scratch-edit" then
-		if not tern.fs.exists(SCRATCH) then tern.fs.write(SCRATCH, "") end
-		cx:open(SCRATCH, "beside")
-		return true
-	elseif act ~= "scratch-add" then
-		return false
+local function scratch_pane(cx: Cx): PaneInfo?
+	for _, pane in cx.session:panes() do
+		if pane.kind == "file" and pane.path == SCRATCH then return pane end
 	end
-	cx:prompt({ placeholder = "Add to scratch pad", icon = "note", action = "add" }):next(function(line, _err, current)
-		if not current or not line or not line:find("%S") then return end
-		local text = read_scratch()
-		if not text then
-			current:toast("error", "Could not read the scratch pad")
-			return
-		end
-		if text ~= "" and text:sub(-1) ~= "\n" then text ..= "\n" end
-		tern.fs.write(SCRATCH, text .. "- " .. line .. "\n")
-		refresh(current)
-	end)
-	return true
+	return nil
+end
+
+-- The scratch pad is Tern's own file editor (auto-save, undo, paste) docked under the tab strip.
+local function dock_scratch(cx: Cx, sidebar: number, tab: number)
+	local pane = scratch_pane(cx)
+	if pane and pane.tab == tab then return end
+	local id
+	if pane then
+		id = pane.pane
+	else
+		if not tern.fs.exists(SCRATCH) then tern.fs.write(SCRATCH, "") end
+		id = cx.docs:open(SCRATCH, { how = "below" })
+	end
+	if not cx.layout:move(id, sidebar, "down", { focus = true }) then
+		cx:toast("error", "Could not open the scratch pad in the sidebar")
+		return
+	end
+	-- Shrink the tab strip; the layout stops at the minimum pane height.
+	cx.layout:resize(id, "up", 200)
+end
+
+local function park_scratch(cx: Cx, tab: number?)
+	local pane = scratch_pane(cx)
+	-- Parking keeps the open buffer, so an edit waiting on auto-save is never lost.
+	if pane and not pane.parked and (tab == nil or pane.tab == tab) then cx.layout:park(pane.pane) end
 end
 
 local function clip(text: string, limit: number): string
@@ -288,9 +278,15 @@ local function upper_right(tree: TabTree): number
 	return tree.pane or upper_right(tree[if tree.split == "right" then 2 else 1])
 end
 
+-- The sidebar column is the sidebar leaf, or a down split holding it and the scratch pad.
+local function in_column(tree: TabTree, pane: number): boolean
+	if tree.pane then return tree.pane == pane end
+	return tree.split == "down" and (in_column(tree[1], pane) or in_column(tree[2], pane))
+end
+
 local function share(tree: TabTree?, sidebar: number): number?
 	if not tree or tree.pane then return nil end
-	if tree.split == "right" and tree[2].pane == sidebar and tree.ratio then return 1 - tree.ratio end
+	if tree.split == "right" and in_column(tree[2], sidebar) and tree.ratio then return 1 - tree.ratio end
 	return share(tree[2], sidebar) or share(tree[1], sidebar)
 end
 
@@ -330,9 +326,8 @@ local function poll_view(mode: string?)
 	local current = poll
 	if current and current.mode == mode then return end
 	if current then current.timer:cancel(); poll = nil end
-	if mode ~= "todo" and mode ~= "servers" and mode ~= "scratch" then return end
-	-- Scratch polls to pick up edits made in its file block.
-	local delay = if mode == "todo" then 1000 elseif mode == "scratch" then 2000 else 5000
+	if mode ~= "todo" and mode ~= "servers" then return end
+	local delay = if mode == "todo" then 1000 else 5000
 	poll = { mode = mode :: string, timer = tern.timer(delay, function(cx: Cx?)
 		poll = nil
 		if cx then refresh(cx) end
@@ -507,12 +502,15 @@ local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, 
 			current.canvas:set(sidebar, { view = view(mode, body) })
 		end
 	end
+	-- Covers view switches and plugin reloads, which reset the selected view.
+	if mode ~= "scratch" then park_scratch(cx, tab) end
 	if mode == "history" then
 		history_times(cx, agent, rows, update, just_opened)
 	elseif mode == "todo" then
 		if not just_opened then update(cx, todo_view(cx, agent)) end
 	elseif mode == "scratch" then
-		if not just_opened then update(cx, scratch_view()) end
+		if not just_opened then update(cx, ui.col({})) end
+		dock_scratch(cx, sidebar, tab)
 	else
 		scan_servers(cx, sidebar, target, update)
 	end
@@ -567,7 +565,7 @@ refresh = function(cx: Cx)
 		target = upper_right(layout.root), dir = "right", ratio = saved_width(), focus = false,
 		view = view(mode, if mode == "history" then history_view(rows)
 			elseif mode == "todo" then todo_view(cx, agent)
-			elseif mode == "scratch" then scratch_view() else servers_view()),
+			elseif mode == "scratch" then ui.col({}) else servers_view()),
 	})
 	if not pane then
 		cx:toast("error", "Could not open OMP History", err)
@@ -593,6 +591,7 @@ local function toggle(cx: Cx)
 		remember_width(cx)
 		tern.kv.set("enabled", false)
 		poll_view(nil)
+		park_scratch(cx, nil)
 		for _, canvas in cx.canvas:list() do
 			if canvas.owner == OWNER then cx.layout:close(canvas.pane) end
 		end
@@ -660,8 +659,6 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		refresh(cx)
 	elseif selected[tab] == "servers" then
 		if event.act == "servers-refresh" then refresh(cx) else return server_action(cx, event) end
-	elseif selected[tab] == "scratch" then
-		return scratch_action(cx, event.act)
 	else
 		return false
 	end
