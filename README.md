@@ -15,7 +15,7 @@ From this checkout, with Tern installed:
 tern plugin install .
 ```
 
-Use **Toggle OMP sidebar** in the command palette. To add the button, open **Edit widgets…** and put **OMP Sidebar** last in the widget bar. The plugin aligns it to the right. Use the header button to hide the pane and the widget to bring it back. Tern keeps the widget selection and sidebar width locally.
+Use **Toggle OMP sidebar** in the command palette. To add the button, open **Edit widgets…** and put **OMP Sidebar** last in the widget bar. The plugin aligns it to the right. Use the header button to hide the pane and the widget to bring it back. Tern keeps the widget selection and sidebar width locally. For a **Zed** button beside it, put **Open in Zed** just before **OMP Sidebar**; it, and the **Open project in Zed** palette command, open the focused project’s Git root in Zed, or its folder when it isn’t a repository.
 
 Verified on Tern 0.9.43 on macOS. Prompt timestamps require `/usr/bin/python3` and a local, saved OMP session. History still shows prompts and replies if timestamps aren’t available. Servers also requires Python 3 and macOS `lsof`; starting a script requires its package manager.
 

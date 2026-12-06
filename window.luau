@@ -526,6 +526,28 @@ local function server_action(cx: Cx, event: CanvasAction): boolean
 	return true
 end
 
+-- Opens the focused project's Git root in Zed, or its folder when it isn't a repository.
+local function open_in_zed(cx: Cx, tab: number)
+	local focused = cx.session:focused()
+	local pane = workspace_pane(cx, tab, focused, source(cx, tab, focused))
+	local info = if pane then cx.session:pane(pane) else nil
+	local cwd = if info then info.cwd else nil
+	if not pane or not cwd or cwd == "" then
+		cx:toast("error", "Focus a terminal in a project first")
+		return
+	end
+	cx.git:repo(pane):next(function(repo, _err, current)
+		if not current then return end
+		local root = if repo then repo.root else cwd
+		local started = pcall(function()
+			tern.process.run({ "/usr/bin/open", "-a", "Zed", root }, { timeout_ms = 5000 }, function(result: ProcessResult, after: Cx?)
+				if after and result.status ~= 0 then after:toast("error", "Could not open Zed", result.stderr) end
+			end)
+		end)
+		if not started then current:toast("error", "Could not open Zed") end
+	end)
+end
+
 local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, agent: AgentBlock?, target: number?, rows: { Row }?, just_opened: boolean)
 	local function update(current: Cx, body: Node)
 		if current.session:tab_of(sidebar) == tab then
@@ -656,6 +678,26 @@ tern.chrome.widget("toggle", {
 			tone = if enabled then "accent" else "muted",
 			command = "plugin.omp-sidebar.toggle",
 		}
+	end,
+})
+
+tern.command({
+	id = "open-zed",
+	title = "Open project in Zed",
+	icon = "folder-open",
+	run = function(cx: Cx)
+		local focused = cx.session:focused()
+		local tab = if focused then cx.session:tab_of(focused) else nil
+		if tab then open_in_zed(cx, tab) else cx:toast("error", "Focus a terminal in a project first") end
+	end,
+})
+
+tern.chrome.widget("zed", {
+	name = "Open in Zed",
+	description = "Open the focused project in Zed",
+	icon = "folder-open",
+	render = function(): WidgetView?
+		return { text = "Zed", title = "Open project in Zed", command = "plugin.omp-sidebar.open-zed" }
 	end,
 })
 

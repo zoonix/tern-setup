@@ -1,4 +1,7 @@
+/* Push the plugin's widgets to the right; when Zed sits just before the toggle, they stay together. */
+#widgetbar .wg[data-widget="omp-sidebar/zed"],
 #widgetbar .wg[data-widget="omp-sidebar/toggle"] { margin-left: auto; }
+#widgetbar .wg[data-widget="omp-sidebar/zed"] + .wg[data-widget="omp-sidebar/toggle"] { margin-left: 0; }
 .sf-row[data-role="omp-sidebar-header"], .sf-row[data-role="omp-sidebar-line"] {
 	justify-content: space-between;
 }
