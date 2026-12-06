@@ -49,8 +49,8 @@ end
 
 local function view(mode: string, body: Node): Node
 	local tabs = {}
-	for _, tab in { { "history", "History", "clock" }, { "todo", "Todo", "list-checks" }, { "servers", "Servers", "server" }, { "scratch", "Scratch", "note" } } do
-		tabs[#tabs + 1] = button(tab[2], "select-" .. tab[1], { icon = tab[3], on = mode == tab[1] })
+	for _, tab in { { "history", "History" }, { "todo", "Todo" }, { "servers", "Servers" }, { "scratch", "Scratch" } } do
+		tabs[#tabs + 1] = button(tab[2], "select-" .. tab[1], { on = mode == tab[1] })
 	end
 	return ui.col({
 		ui.node("row", { role = "omp-sidebar-header" }, {
@@ -203,17 +203,21 @@ local function docked_scratch(cx: Cx, tab: number, sidebar: number): number?
 end
 
 -- Saves first so the last keystrokes never wait on auto-save; a failed save keeps the editor open.
-local function close_scratch(cx: Cx, pane: number)
+local closing_scratch: { [number]: boolean } = {}
+local function close_scratch(cx: Cx, pane: number, done: ((Cx, boolean) -> ())?)
 	local info = cx.session:pane(pane)
 	local path = if info then info.path else nil
-	if not path then return end
+	if not path or closing_scratch[pane] then return end
+	closing_scratch[pane] = true
 	cx.docs:save(path):next(function(saved, err, current)
-		if not current or not current.session:pane(pane) then return end
+		closing_scratch[pane] = nil
+		if not current then return end
 		if saved then
-			current.layout:close(pane)
+			if current.session:pane(pane) then current.layout:close(pane) end
 		else
 			current:toast("error", "Could not save the scratch pad", err)
 		end
+		if done then done(current, saved == true) end
 	end)
 end
 
@@ -228,7 +232,7 @@ mkdir -p "$(dirname "$f")" && { grep -qxF "/$2" "$f" 2>/dev/null || printf '/%s\
 end
 
 -- The scratch pad is Tern's own file editor (auto-save, undo, paste) docked under the tab strip.
-local function dock_scratch(cx: Cx, sidebar: number, tab: number, root: string)
+local function dock_scratch(cx: Cx, sidebar: number, tab: number, root: string, line: number?): number?
 	local path = root .. "/" .. SCRATCH_NAME
 	local docked = docked_scratch(cx, tab, sidebar)
 	local info = if docked then cx.session:pane(docked) else nil
@@ -243,22 +247,272 @@ local function dock_scratch(cx: Cx, sidebar: number, tab: number, root: string)
 			if not tern.fs.exists(path) then
 				if not pcall(tern.fs.write, path, "") then
 					cx:toast("error", "Could not create " .. SCRATCH_NAME, root)
-					return
+					return nil
 				end
 				exclude_scratch(root)
 			end
-			id = cx.docs:open(path, { how = "below" })
+			id = cx.docs:open(path, { how = "below", line = line })
 		end
 		if not cx.layout:move(id, sidebar, "down", { focus = true }) then
 			cx:toast("error", "Could not open the scratch pad in the sidebar")
+			return nil
+		end
+		-- The split's cell size is available after its first layout.
+		tern.timer(150, function(current: Cx?)
+			if not current or docked_scratch(current, tab, sidebar) ~= id then return end
+			current.layout:resize(id, "up", 200)
+			-- Leave room for the two Scratch toolbar rows above the editor.
+			current.layout:resize(id, "up", -3)
+		end)
+		return id
+	end
+	return docked
+end
+
+type ScratchTask = { line: number, status: number, label: string }
+type ScratchScan = { lines: { string }, open: { ScratchTask }, done: { [number]: boolean }, count: number, fenced: { [number]: boolean } }
+type Scratch = {
+	root: string, sidebar: number, text: string?, scan: ScratchScan?, tasks: boolean,
+	version: number, busy: boolean?, reading: boolean?, saving: boolean?, save_error: boolean?,
+	undo: { before: string, after: string }?,
+}
+local scratches: { [number]: Scratch } = {}
+local scratch_version = 0
+
+local function scan_scratch(text: string): ScratchScan
+	local scan: ScratchScan = { lines = text:split("\n"), open = {}, done = {}, count = 0, fenced = {} }
+	local fence = ""
+	for i, raw in scan.lines do
+		local line = raw:gsub("\r$", "")
+		local ticks, rest = line:match("^ ? ? ?(```+)(.*)$")
+		if not ticks then ticks, rest = line:match("^ ? ? ?(~~~+)(.*)$") end
+		if fence ~= "" then
+			scan.fenced[i] = true
+			if ticks and rest and #ticks >= #fence and ticks:sub(1, 1) == fence:sub(1, 1) and rest:match("^%s*$") then
+				fence = ""
+			end
+		elseif ticks and rest and (ticks:sub(1, 1) == "~" or not rest:find("`", 1, true)) then
+			fence = ticks
+			scan.fenced[i] = true
+		else
+			local status, mark, label = line:match("^ ? ? ?[-+*][ \t]+%[()([ xX])%][ \t]+(.*)$")
+			if status and mark == " " and label and label:find("%S") then
+				table.insert(scan.open, { line = i, status = status, label = label })
+			elseif mark and mark ~= " " then
+				scan.done[i] = true
+				scan.count += 1
+			elseif line:match("^ ? ? ?[-+*][ \t]+%[[xX]%]$") then
+				scan.done[i] = true
+				scan.count += 1
+			end
+		end
+	end
+	return scan
+end
+
+local function set_scratch(state: Scratch, text: string)
+	if state.text == text then return end
+	state.text = text
+	state.scan = scan_scratch(text)
+	if state.undo and state.undo.after ~= text then state.undo = nil end
+	scratch_version += 1
+	state.version = scratch_version
+end
+
+local function scratch_view(state: Scratch): Node
+	local scan = state.scan
+	local controls = {}
+	if state.tasks then
+		table.insert(controls, button("Back to pad", "scratch-back"))
+	elseif scan then
+		table.insert(controls, button(`Open tasks ({#scan.open})`, "scratch-open"))
+		if scan.count > 0 then
+			table.insert(controls, button(`Clear completed ({scan.count})`, "scratch-clear"))
+		end
+	end
+	local undo = if state.undo then button("Undo", "scratch-undo") else nil
+	if undo and state.tasks then table.insert(controls, undo) end
+	local children = { ui.row(controls) }
+	if not scan then
+		table.insert(children, ui.text("Could not read the scratch pad."))
+	elseif state.tasks then
+		if #scan.open == 0 then table.insert(children, ui.text("No open tasks")) end
+		for _, task in scan.open do
+			local address = `{state.version}-{task.line}`
+			table.insert(children, ui.row({
+				button("", "scratch-check-" .. address, {
+					icon = "square", aria = "Complete: " .. task.label, title = "Complete task",
+				}),
+				button(task.label, "scratch-jump-" .. address, { variant = "quiet", title = task.label }),
+			}))
+		end
+	else
+		local actions = { button("Turn into task", "scratch-convert") }
+		if undo then table.insert(actions, undo) end
+		table.insert(children, ui.row(actions))
+	end
+	return ui.col(children)
+end
+
+local function save_scratch(cx: Cx, state: Scratch, path: string)
+	if state.saving then return end
+	state.saving = true
+	cx.docs:save(path):next(function(saved, err, current)
+		state.saving = nil
+		if not saved and not state.save_error and current then
+			current:toast("error", "Could not save the scratch pad", err)
+		end
+		state.save_error = not saved
+	end)
+end
+
+local function read_scratch(cx: Cx, tab: number, state: Scratch)
+	if state.reading or state.busy then return end
+	state.reading = true
+	local version = state.version
+	local path = state.root .. "/" .. SCRATCH_NAME
+	cx.docs:read(path):next(function(text, _err, current)
+		state.reading = nil
+		if not current or scratches[tab] ~= state or state.busy or state.version ~= version or selected[tab] ~= "scratch"
+			or current.session:tab_of(state.sidebar) ~= tab then return end
+		if text then
+			set_scratch(state, text)
+		else
+			state.text, state.scan = nil, nil
+		end
+		current.canvas:set(state.sidebar, { view = view("scratch", scratch_view(state)) })
+	end)
+end
+
+local function scratch_action(cx: Cx, tab: number, state: Scratch, act: string): boolean
+	if not act:match("^scratch%-") then return false end
+	local scan, before = state.scan, state.text
+	if not scan or before == nil or state.busy then return true end
+	local path = state.root .. "/" .. SCRATCH_NAME
+	local side = state.sidebar
+	local docked = docked_scratch(cx, tab, side)
+	local function show(current: Cx)
+		if scratches[tab] == state and selected[tab] == "scratch" and current.session:tab_of(side) == tab then
+			current.canvas:set(side, { view = view("scratch", scratch_view(state)) })
+		end
+	end
+	local function back(current: Cx, line: number?)
+		state.tasks = false
+		show(current)
+		local pane = dock_scratch(current, side, tab, state.root, line)
+		if pane then current.layout:focus(pane) end
+	end
+	if act == "scratch-open" and not state.tasks then
+		if not docked or closing_scratch[docked] then return true end
+		state.busy = true
+		close_scratch(cx, docked, function(current, saved)
+			state.busy = nil
+			if not saved or scratches[tab] ~= state or selected[tab] ~= "scratch"
+				or current.session:tab_of(side) ~= tab then return end
+			state.tasks = true
+			show(current)
+			read_scratch(current, tab, state)
+		end)
+		return true
+	elseif act == "scratch-back" and state.tasks then
+		back(cx)
+		return true
+	end
+
+	local version, row = act:match("^scratch%-%a+%-(%d+)%-(%d+)$")
+	local task: ScratchTask? = nil
+	if state.tasks and tonumber(version) == state.version then
+		for _, entry in scan.open do
+			if entry.line == tonumber(row) then task = entry; break end
+		end
+	end
+	local after: string?
+	local cursor: number?
+	if act == "scratch-clear" and not state.tasks and scan.count > 0 then
+		local kept = {}
+		for i, text in scan.lines do
+			if not scan.done[i] then table.insert(kept, text .. (if i < #scan.lines then "\n" else "")) end
+		end
+		after = table.concat(kept)
+	elseif act == "scratch-undo" and state.undo and state.undo.after == before then
+		after = state.undo.before
+	elseif act == "scratch-convert" and not state.tasks and docked then
+		local file = cx.session:read(docked, { lines = 1 })
+		local line = if type(file) == "table" and file.kind == "file" and file.caret then file.caret.line else nil
+		if not line then return true end
+		-- The toolbar snapshot may predate typing; conversion uses the live caret and text.
+		cursor = line
+	elseif task and act:match("^scratch%-check%-") then
+		local lines = table.clone(scan.lines)
+		local line = lines[task.line]
+		lines[task.line] = line:sub(1, task.status - 1) .. "x" .. line:sub(task.status + 1)
+		after = table.concat(lines, "\n")
+	elseif not task or not act:match("^scratch%-jump%-") then
+		return true
+	end
+
+	state.busy = true
+	cx.docs:read(path):next(function(live, err, current)
+		if not current then state.busy = nil; return end
+		if not live then
+			state.busy = nil
+			current:toast("error", "Could not read the scratch pad", err)
 			return
 		end
-		-- A fresh split can't size by cells until it is laid out, so check its height again shortly.
-		tern.timer(150, function(current: Cx?) if current then refresh(current) end end)
-	end
-	local split, id = under_sidebar(cx, tab, sidebar)
-	-- Keep the tab strip at the minimum pane height, the layout's floor; 0.1 sits just above it.
-	if split and id and split.ratio and split.ratio > 0.1 then cx.layout:resize(id, "up", 200) end
+		if cursor then
+			set_scratch(state, live)
+			local latest = state.scan :: ScratchScan
+			local line = latest.lines[cursor]
+			if line and line:find("%S") and not latest.fenced[cursor]
+				and not line:match("^%s*[-+*][ \t]+%[[ xX]%]") then
+				local lines = table.clone(latest.lines)
+				lines[cursor] = "- [ ] " .. (line:gsub("^ ? ? ?[-+*][ \t]+", "", 1))
+				after = table.concat(lines, "\n")
+			end
+		elseif live ~= before then
+			set_scratch(state, live)
+			state.busy = nil
+			show(current)
+			current:toast("info", "The scratch pad changed. Try again.")
+			return
+		elseif task and after == nil then
+			state.busy = nil
+			if selected[tab] == "scratch" and scratches[tab] == state and current.session:tab_of(side) == tab then
+				back(current, task.line)
+			end
+			return
+		end
+		local replacement = after
+		if replacement == nil or replacement == live then
+			state.busy = nil
+			if docked then current.layout:focus(docked) end
+			return
+		end
+		local function changed(result: DocRange?, write_err: string?, latest: Cx?)
+			state.busy = nil
+			if not latest then return end
+			if not result then
+				latest:toast("error", "Could not update the scratch pad", write_err)
+				read_scratch(latest, tab, state)
+				return
+			end
+			set_scratch(state, replacement)
+			if act == "scratch-clear" or task then state.undo = { before = live, after = replacement }
+			elseif act == "scratch-undo" then state.undo = nil end
+			save_scratch(latest, state, path)
+			show(latest)
+			if cursor and docked and selected[tab] == "scratch" and scratches[tab] == state then
+				latest.layout:focus(docked)
+			end
+		end
+		-- A literal replacement fails rather than dropping new edits inside the snapshot.
+		if live == "" then
+			current.docs:write(path, replacement):next(changed)
+		else
+			current.docs:edit(path, { find = live, replace = replacement }):next(changed)
+		end
+	end)
+	return true
 end
 
 local function clip(text: string, limit: number): string
@@ -407,8 +661,8 @@ local function poll_view(mode: string?)
 	local current = poll
 	if current and current.mode == mode then return end
 	if current then current.timer:cancel(); poll = nil end
-	if mode ~= "todo" and mode ~= "servers" then return end
-	local delay = if mode == "todo" then 1000 else 5000
+	if mode ~= "todo" and mode ~= "servers" and mode ~= "scratch" then return end
+	local delay = if mode == "servers" then 5000 else 1000
 	poll = { mode = mode :: string, timer = tern.timer(delay, function(cx: Cx?)
 		poll = nil
 		if cx then refresh(cx) end
@@ -610,12 +864,24 @@ local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, 
 	elseif mode == "todo" then
 		if not just_opened then update(cx, todo_view(cx, agent)) end
 	elseif mode == "scratch" then
-		if not just_opened then update(cx, ui.col({})) end
+		local request = revision
 		local started = target and project_root(cx, target, function(current, root)
-			-- The Git lookup can finish after the view or the sidebar changed.
-			if (selected[tab] or "history") == "scratch" and current.session:tab_of(sidebar) == tab then
-				dock_scratch(current, sidebar, tab, root)
+			if request ~= revision or selected[tab] ~= "scratch" or current.session:tab_of(sidebar) ~= tab then return end
+			local state = scratches[tab]
+			if not state or state.root ~= root or state.sidebar ~= sidebar then
+				local fresh: Scratch = { root = root, sidebar = sidebar, tasks = false, version = 0 }
+				scratches[tab] = fresh
+				state = fresh
+				update(current, ui.text("Opening scratch pad…"))
 			end
+			if not state.tasks and not state.busy then
+				local pane = dock_scratch(current, sidebar, tab, root)
+				local file = if pane then current.session:read(pane, { lines = 1 }) else nil
+				if type(file) == "table" and file.kind == "file" and file.dirty then
+					save_scratch(current, state, root .. "/" .. SCRATCH_NAME)
+				end
+			end
+			read_scratch(current, tab, state)
 		end)
 		if not started then update(cx, ui.text("Focus a terminal in a project to open its scratch pad.")) end
 	else
@@ -711,6 +977,7 @@ local function toggle(cx: Cx)
 		shown = nil
 		server_state = nil
 		table.clear(mounted)
+		table.clear(scratches)
 	else
 		tern.kv.set("enabled", true)
 		refresh(cx)
@@ -780,6 +1047,7 @@ tern.on("tab_closed", function(event: { tab: number })
 	mounted[event.tab] = nil
 	preferred[event.tab] = nil
 	selected[event.tab] = nil
+	scratches[event.tab] = nil
 	work[event.tab] = nil
 end)
 
@@ -815,6 +1083,9 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		-- Show deliberately focuses the server's output.
 		if handled and not event.act:match("^show%-output") then refocus(cx, tab) end
 		return handled
+	elseif selected[tab] == "scratch" then
+		local state = scratches[tab]
+		return state ~= nil and state.sidebar == event.pane and scratch_action(cx, tab, state, event.act)
 	else
 		return false
 	end
