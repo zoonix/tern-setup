@@ -21,6 +21,9 @@ local server_state: { pane: number, target: number?, data: ServerData }? = nil
 local poll: { mode: string, timer: TimerHandle }? = nil
 local refresh: (cx: Cx) -> ()
 local pending: { [number]: boolean } = {}
+local work: { [number]: number } = {} -- the terminal or agent pane last focused in each tab
+-- shortcut: a folder's Git root is cached for the window's life; a reload picks up a new `git init`.
+local roots: { [string]: string } = {}
 
 local function failure(message: string): ServerData
 	return { error = message, scripts = {}, listeners = {}, managed = {} }
@@ -146,45 +149,105 @@ local function servers_view(state: ServerData?): Node
 	return ui.col(children)
 end
 
-local SCRATCH = tern.plugin.data .. "/scratch.md"
+-- Calls done with the pane's Git root, or its folder when it isn't a repository; false without a folder.
+local function project_root(cx: Cx, pane: number, done: (cx: Cx, root: string) -> ()): boolean
+	local info = cx.session:pane(pane)
+	local cwd = if info then info.cwd else nil
+	if not cwd or cwd == "" then return false end
+	local known = roots[cwd]
+	if known then
+		done(cx, known)
+		return true
+	end
+	cx.git:repo(pane):next(function(repo, _err, current)
+		if not current then return end
+		local root = if repo then repo.root else cwd
+		roots[cwd] = root
+		done(current, root)
+	end)
+	return true
+end
 
-local function scratch_pane(cx: Cx): PaneInfo?
+-- Each project keeps its note at its root, so the Files pane stays on the project while you type.
+local SCRATCH_NAME = "scratch.md"
+
+local function is_scratch(info: PaneInfo?): boolean
+	local path = if info and info.kind == "file" then info.path else nil
+	return path ~= nil and path:sub(-#SCRATCH_NAME - 1) == "/" .. SCRATCH_NAME
+end
+
+local function file_pane(cx: Cx, path: string): PaneInfo?
 	for _, pane in cx.session:panes() do
-		if pane.kind == "file" and pane.path == SCRATCH then return pane end
+		if pane.kind == "file" and pane.path == path then return pane end
 	end
 	return nil
 end
 
--- The split holding this sidebar's tab strip above the scratch editor, and the editor's pane.
-local function scratch_split(cx: Cx, tab: number, sidebar: number): (TabTree?, number?)
-	local pane = scratch_pane(cx)
+-- The split holding this sidebar's tab strip above another pane, and that pane.
+local function under_sidebar(cx: Cx, tab: number, sidebar: number): (TabTree?, number?)
 	local layout = cx.session:layout(tab)
-	if not pane or not layout then return nil, nil end
-	local id = pane.pane
+	if not layout then return nil, nil end
 	local function find(tree: TabTree): TabTree?
 		if tree.pane then return nil end
-		if tree.split == "down" and tree[1].pane == sidebar and tree[2].pane == id then return tree end
+		if tree.split == "down" and tree[1].pane == sidebar and tree[2].pane then return tree end
 		return find(tree[1]) or find(tree[2])
 	end
-	return find(layout.root), id
+	local split = find(layout.root)
+	return split, if split then split[2].pane else nil
 end
 
--- The editor sitting directly under this sidebar's tab strip, or nil.
+-- The scratch editor sitting directly under this sidebar's tab strip, or nil.
 local function docked_scratch(cx: Cx, tab: number, sidebar: number): number?
-	local split, id = scratch_split(cx, tab, sidebar)
-	return if split then id else nil
+	local _, id = under_sidebar(cx, tab, sidebar)
+	return if id and is_scratch(cx.session:pane(id)) then id else nil
+end
+
+-- Saves first so the last keystrokes never wait on auto-save; a failed save keeps the editor open.
+local function close_scratch(cx: Cx, pane: number)
+	local info = cx.session:pane(pane)
+	local path = if info then info.path else nil
+	if not path then return end
+	cx.docs:save(path):next(function(saved, err, current)
+		if not current or not current.session:pane(pane) then return end
+		if saved then
+			current.layout:close(pane)
+		else
+			current:toast("error", "Could not save the scratch pad", err)
+		end
+	end)
+end
+
+-- Keeps the note out of Git through the repository's own exclude file, never its .gitignore.
+local function exclude_scratch(root: string)
+	pcall(function()
+		tern.process.run({ "/bin/sh", "-c", [[
+cd "$1" && f=$(git rev-parse --git-path info/exclude) || exit 0
+mkdir -p "$(dirname "$f")" && { grep -qxF "/$2" "$f" 2>/dev/null || printf '/%s\n' "$2" >> "$f"; }
+]], "sh", root, SCRATCH_NAME }, { timeout_ms = 5000 }, function() end)
+	end)
 end
 
 -- The scratch pad is Tern's own file editor (auto-save, undo, paste) docked under the tab strip.
-local function dock_scratch(cx: Cx, sidebar: number, tab: number)
-	local pane = scratch_pane(cx)
-	if not pane or pane.tab ~= tab then
+local function dock_scratch(cx: Cx, sidebar: number, tab: number, root: string)
+	local path = root .. "/" .. SCRATCH_NAME
+	local docked = docked_scratch(cx, tab, sidebar)
+	local info = if docked then cx.session:pane(docked) else nil
+	if not info or info.path ~= path then
+		-- Another project's note: save and close it, then bring this project's.
+		if docked then close_scratch(cx, docked) end
+		local pane = file_pane(cx, path)
 		local id
 		if pane then
 			id = pane.pane
 		else
-			if not tern.fs.exists(SCRATCH) then tern.fs.write(SCRATCH, "") end
-			id = cx.docs:open(SCRATCH, { how = "below" })
+			if not tern.fs.exists(path) then
+				if not pcall(tern.fs.write, path, "") then
+					cx:toast("error", "Could not create " .. SCRATCH_NAME, root)
+					return
+				end
+				exclude_scratch(root)
+			end
+			id = cx.docs:open(path, { how = "below" })
 		end
 		if not cx.layout:move(id, sidebar, "down", { focus = true }) then
 			cx:toast("error", "Could not open the scratch pad in the sidebar")
@@ -193,21 +256,9 @@ local function dock_scratch(cx: Cx, sidebar: number, tab: number)
 		-- A fresh split can't size by cells until it is laid out, so check its height again shortly.
 		tern.timer(150, function(current: Cx?) if current then refresh(current) end end)
 	end
-	local split, id = scratch_split(cx, tab, sidebar)
+	local split, id = under_sidebar(cx, tab, sidebar)
 	-- Keep the tab strip at the minimum pane height, the layout's floor; 0.1 sits just above it.
 	if split and id and split.ratio and split.ratio > 0.1 then cx.layout:resize(id, "up", 200) end
-end
-
--- Saves first so the last keystrokes never wait on auto-save; a failed save keeps the editor open.
-local function close_scratch(cx: Cx, pane: number)
-	cx.docs:save(SCRATCH):next(function(saved, err, current)
-		if not current or not current.session:pane(pane) then return end
-		if saved then
-			current.layout:close(pane)
-		else
-			current:toast("error", "Could not save the scratch pad", err)
-		end
-	end)
 end
 
 local function clip(text: string, limit: number): string
@@ -367,6 +418,8 @@ end
 local function workspace_pane(cx: Cx, tab: number, focused: number?, agent: AgentBlock?): number?
 	local pane = if focused then cx.session:pane(focused) else nil
 	if pane and (pane.kind == "terminal" or pane.kind == "agent") and pane.cwd ~= "" then return focused end
+	local last = work[tab]
+	if last and cx.session:tab_of(last) == tab then return last end
 	if agent then return agent.pane end
 	for _, other in cx.session:panes() do
 		if other.tab == tab and (other.kind == "terminal" or other.kind == "agent") and other.cwd ~= "" then
@@ -530,22 +583,15 @@ end
 local function open_in_zed(cx: Cx, tab: number)
 	local focused = cx.session:focused()
 	local pane = workspace_pane(cx, tab, focused, source(cx, tab, focused))
-	local info = if pane then cx.session:pane(pane) else nil
-	local cwd = if info then info.cwd else nil
-	if not pane or not cwd or cwd == "" then
-		cx:toast("error", "Focus a terminal in a project first")
-		return
-	end
-	cx.git:repo(pane):next(function(repo, _err, current)
-		if not current then return end
-		local root = if repo then repo.root else cwd
-		local started = pcall(function()
+	local started = pane and project_root(cx, pane, function(current, root)
+		local ok = pcall(function()
 			tern.process.run({ "/usr/bin/open", "-a", "Zed", root }, { timeout_ms = 5000 }, function(result: ProcessResult, after: Cx?)
 				if after and result.status ~= 0 then after:toast("error", "Could not open Zed", result.stderr) end
 			end)
 		end)
-		if not started then current:toast("error", "Could not open Zed") end
+		if not ok then current:toast("error", "Could not open Zed") end
 	end)
+	if not started then cx:toast("error", "Focus a terminal in a project first") end
 end
 
 local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, agent: AgentBlock?, target: number?, rows: { Row }?, just_opened: boolean)
@@ -565,7 +611,13 @@ local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, 
 		if not just_opened then update(cx, todo_view(cx, agent)) end
 	elseif mode == "scratch" then
 		if not just_opened then update(cx, ui.col({})) end
-		dock_scratch(cx, sidebar, tab)
+		local started = target and project_root(cx, target, function(current, root)
+			-- The Git lookup can finish after the view or the sidebar changed.
+			if (selected[tab] or "history") == "scratch" and current.session:tab_of(sidebar) == tab then
+				dock_scratch(current, sidebar, tab, root)
+			end
+		end)
+		if not started then update(cx, ui.text("Focus a terminal in a project to open its scratch pad.")) end
 	else
 		scan_servers(cx, sidebar, target, update)
 	end
@@ -595,6 +647,8 @@ refresh = function(cx: Cx)
 	local agent = source(cx, tab, focused)
 	if agent then preferred[tab] = agent.pane end
 	local target = workspace_pane(cx, tab, focused, agent)
+	-- Seeds the work pane before any focus event, e.g. right after a reload.
+	if target and target == focused then work[tab] = target end
 	if not sidebar and (not target or mounted[tab]) then poll_view(nil); return end
 	local mode = selected[tab] or "history"
 	local rows = if mode == "history" then read_history(cx, agent) else nil
@@ -704,7 +758,12 @@ tern.chrome.widget("zed", {
 tern.on("window_start", refresh)
 -- A window reload skips window_start for plugins that already ran it, so redraw from here too.
 schedule()
-for _, event in { "focus", "agent_state", "agent_finished" } do
+tern.on("focus", function(event: { pane: number, tab: number }, cx: Cx)
+	local info = cx.session:pane(event.pane)
+	if info and (info.kind == "terminal" or info.kind == "agent") then work[event.tab] = event.pane end
+	schedule()
+end)
+for _, event in { "agent_state", "agent_finished" } do
 	tern.on(event, schedule)
 end
 tern.on("pane_closed", function(event: { pane: number })
@@ -721,7 +780,15 @@ tern.on("tab_closed", function(event: { tab: number })
 	mounted[event.tab] = nil
 	preferred[event.tab] = nil
 	selected[event.tab] = nil
+	work[event.tab] = nil
 end)
+
+-- Clicks focus the sidebar, and the Files pane follows focus, so hand focus back to the work pane.
+local function refocus(cx: Cx, tab: number)
+	local pane = work[tab]
+	if pane and cx.session:tab_of(pane) == tab then cx.layout:focus(pane) end
+end
+
 tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 	if event.owner ~= OWNER then return false end
 	local tab = cx.session:tab_of(event.pane)
@@ -735,9 +802,19 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		or event.act == "select-scratch" then
 		selected[tab] = event.act:sub(8)
 		server_state = nil
+		-- Scratch moves focus into its editor itself.
+		if selected[tab] ~= "scratch" then refocus(cx, tab) end
 		refresh(cx)
 	elseif selected[tab] == "servers" then
-		if event.act == "servers-refresh" then refresh(cx) else return server_action(cx, event) end
+		if event.act == "servers-refresh" then
+			refocus(cx, tab)
+			refresh(cx)
+			return true
+		end
+		local handled = server_action(cx, event)
+		-- Show deliberately focuses the server's output.
+		if handled and not event.act:match("^show%-output") then refocus(cx, tab) end
+		return handled
 	else
 		return false
 	end
