@@ -833,17 +833,22 @@ local function server_action(cx: Cx, event: CanvasAction): boolean
 	return true
 end
 
--- Opens the focused project's Git root in Zed, or its folder when it isn't a repository.
-local function open_in_zed(cx: Cx, tab: number)
+local function open_project(cx: Cx, label: string, app: string)
 	local focused = cx.session:focused()
-	local pane = workspace_pane(cx, tab, focused, source(cx, tab, focused))
+	local tab = if focused then cx.session:tab_of(focused) else nil
+	local pane = tab and workspace_pane(cx, tab, focused, source(cx, tab, focused))
 	local started = pane and project_root(cx, pane, function(current, root)
+		-- Desktop's CLI starts a new instance to pass arguments when the app is already open.
+		local argv = if app == "GitHub Desktop"
+			then { "/usr/bin/open", "-n", "-a", app, "--args", "--cli-open=" .. root }
+			else { "/usr/bin/open", "-a", app, root }
+		local message = "Could not open " .. label
 		local ok = pcall(function()
-			tern.process.run({ "/usr/bin/open", "-a", "Zed", root }, { timeout_ms = 5000 }, function(result: ProcessResult, after: Cx?)
-				if after and result.status ~= 0 then after:toast("error", "Could not open Zed", result.stderr) end
+			tern.process.run(argv, { timeout_ms = 5000 }, function(result: ProcessResult, after: Cx?)
+				if after and result.status ~= 0 then after:toast("error", message, result.stderr) end
 			end)
 		end)
-		if not ok then current:toast("error", "Could not open Zed") end
+		if not ok then current:toast("error", message) end
 	end)
 	if not started then cx:toast("error", "Focus a terminal in a project first") end
 end
@@ -1002,25 +1007,29 @@ tern.chrome.widget("toggle", {
 	end,
 })
 
-tern.command({
-	id = "open-zed",
-	title = "Open project in Zed",
-	icon = "folder-open",
-	run = function(cx: Cx)
-		local focused = cx.session:focused()
-		local tab = if focused then cx.session:tab_of(focused) else nil
-		if tab then open_in_zed(cx, tab) else cx:toast("error", "Focus a terminal in a project first") end
-	end,
-})
+for _, launcher in {
+	{ id = "zed", label = "Zed", app = "Zed" },
+	{ id = "vscode", label = "VS Code", app = "Visual Studio Code" },
+	{ id = "github-desktop", label = "GitHub Desktop", app = "GitHub Desktop" },
+} do
+	local id = "open-" .. launcher.id
+	local title = "Open project in " .. launcher.label
+	tern.command({
+		id = id,
+		title = title,
+		icon = "folder-open",
+		run = function(cx: Cx) open_project(cx, launcher.label, launcher.app) end,
+	})
 
-tern.chrome.widget("zed", {
-	name = "Open in Zed",
-	description = "Open the focused project in Zed",
-	icon = "folder-open",
-	render = function(): WidgetView?
-		return { text = "Zed", title = "Open project in Zed", command = "plugin.omp-sidebar.open-zed" }
-	end,
-})
+	tern.chrome.widget(launcher.id, {
+		name = "Open in " .. launcher.label,
+		description = "Open the focused project in " .. launcher.label,
+		icon = "folder-open",
+		render = function(): WidgetView?
+			return { text = launcher.label, title = title, command = "plugin.omp-sidebar." .. id }
+		end,
+	})
+end
 
 tern.on("window_start", refresh)
 -- A window reload skips window_start for plugins that already ran it, so redraw from here too.
