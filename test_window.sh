@@ -144,6 +144,65 @@ local displayed = patch_view(change_state.preview).c
 assert(displayed[#displayed].k == 'diff' and #displayed[#displayed].p.text < #patch)
 click('diff-change-2')
 assert(change_state.preview == nil)
+selected[1], preferred[1], scratches[1] = 'scratch', 1, state
+roots['/one'] = {path='/one', expires=100}
+a.state = 'idle'
+cx.agents.list = function() return {a} end
+local phases = {{items={{text='Existing', status='active'}}}}
+surface.main = {k='row', c={{k='editor',p={text='',sendable=true}}, {k='checklist',p={phases=phases}}}}
+set_scratch(state, '- [x] done\n- [ ] first\n- [ ] existing\n- [ ] last')
+mark_matches(state, phases)
+assert(not state.scan.open[1].in_omp and state.scan.open[2].in_omp)
+click('scratch-next')
+assert(sent[2]:find('first',1,true) and #state.scan.open == 3)
+click('scratch-select')
+click('scratch-pick-' .. state.version .. '-3')
+click('scratch-pick-' .. state.version .. '-4')
+click('scratch-selected')
+assert(sent[2]:find('/todo append Scratch \"last\"',1,true) and not sent[2]:find('first') and not sent[2]:find('existing'))
+click('scratch-select')
+click('scratch-pick-' .. state.version .. '-2')
+set_scratch(state, '- [ ] replacement')
+sent = nil
+click('scratch-selected')
+assert(not sent)
+state.tasks, state.picks = false, nil
+local note = 'notes\n- [x] finished\n```\n- [x] example\n```\n- [ ] first'
+set_scratch(state, note)
+local edit
+cx.docs.edit = function(_, path, spec) edit = spec; return {next=ignore} end
+click('scratch-archive')
+read(note, nil, cx)
+assert(appended[1] == scratch_path('/one', true) and appended[2] == '- [x] finished\n')
+saved(false, 'full', cx)
+assert(not edit and state.text == note)
+click('scratch-archive')
+read(note, nil, cx)
+saved(true, nil, cx)
+assert(edit.replace == 'notes\n```\n- [x] example\n```\n- [ ] first')
+selected[1] = 'history'
+canonical = true
+tern.fs = {exists=function() return true end}
+cx.agents.transcript = function() return {{role='user',text='plan\nthis'}} end
+cx.prompt = function(_, opts)
+    assert(opts.value == 'plan this')
+    return {next=function(_, callback) callback('edited task',nil,cx) end}
+end
+click('history-task-' .. tern.sha256('plan\nthis'))
+read('notes', nil, cx)
+assert(appended[1] == scratch_path('/one') and appended[2] == '\n- [ ] edited task\n')
+saved(true,nil,cx)
+assert(toast == 'success')
+local opened
+cx.board = {boards=function() return {next=function(_, callback)
+    callback({{path='/one/TODO.md'}, {path='/one-other/TODO.md'}},nil,cx)
+end} end, open=function(_, path) opened=path end}
+cx.pick = function(_, opts)
+    assert(#opts.items == 1)
+    return {next=function(_, callback) callback(opts.items[1],nil,cx) end}
+end
+project_boards(cx, '/one')
+assert(opened == '/one/TODO.md')
 print('Window regression checks passed')
 LUA
 luau "$file"

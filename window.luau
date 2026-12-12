@@ -301,19 +301,19 @@ end
 local scratch_dir = tern.plugin.data .. "/scratch/"
 local preparing: { [string]: boolean } = {}
 local canonical = false
-local function scratch_path(root: string): string
-	return scratch_dir .. tern.sha256(root) .. "/scratch.md"
+local function scratch_path(root: string, archive: boolean?): string
+	return scratch_dir .. tern.sha256(root) .. (if archive then "/archive.md" else "/scratch.md")
 end
 
 -- Match Tern's canonical editor paths even when the data folder is reached through a symlink.
-local function prepare_scratch(cx: Cx, root: string, update: Update)
-	if preparing[root] then return end
+local function prepare_scratch(cx: Cx, root: string, done: (Cx) -> ())
+	if preparing[root] then cx:toast("info", "Scratch is opening. Try again."); return end
 	preparing[root] = true
 	local ok = pcall(function()
 		tern.process.run({ "/bin/sh", "-c", [[
 umask 077
 cd "$TERN_PLUGIN_DATA" && mkdir -p "scratch/$1" && cd scratch &&
-    : >> "$1/scratch.md" && pwd -P
+    : >> "$1/scratch.md" && : >> "$1/archive.md" && pwd -P
 ]], "sh", tern.sha256(root) }, { timeout_ms = 5000 }, function(result: ProcessResult, current: Cx?)
 			preparing[root] = nil
 			if not current then return end
@@ -323,12 +323,12 @@ cd "$TERN_PLUGIN_DATA" && mkdir -p "scratch/$1" && cd scratch &&
 			end
 			scratch_dir = result.stdout:gsub("\n$", "") .. "/"
 			canonical = true
-			refresh(current)
+			done(current)
 		end)
 	end)
 	if not ok then
 		preparing[root] = nil
-		update(cx, ui.text("Could not prepare Scratch storage."))
+		cx:toast("error", "Could not prepare Scratch storage.")
 	end
 end
 
@@ -356,7 +356,7 @@ local function docked_scratch(cx: Cx, tab: number, sidebar: number): number?
 	local _, id = under_sidebar(cx, tab, sidebar)
 	local info = if id then cx.session:pane(id) else nil
 	local path = if info and info.kind == "file" then info.path else nil
-	return if path and path:sub(1, #scratch_dir) == scratch_dir then id else nil
+	return if path and path:sub(1, #scratch_dir) == scratch_dir and path:sub(-11) == "/scratch.md" then id else nil
 end
 
 -- Saves first so the last keystrokes never wait on auto-save; a failed save keeps the editor open.
@@ -401,20 +401,21 @@ local function dock_scratch(cx: Cx, sidebar: number, tab: number, root: string, 
 		tern.timer(150, function(current: Cx?)
 			if not current or docked_scratch(current, tab, sidebar) ~= id then return end
 			current.layout:resize(id, "up", 200)
-			-- Leave room for the two Scratch toolbar rows above the editor.
-			current.layout:resize(id, "up", -4)
+			-- Leave room for the Scratch toolbar and session dock.
+			current.layout:resize(id, "up", -6)
 		end)
 		return id
 	end
 	return docked
 end
 
-type ScratchTask = { line: number, status: number, label: string }
+type ScratchTask = { line: number, status: number, label: string, in_omp: boolean? }
 type ScratchScan = { lines: { string }, open: { ScratchTask }, done: { [number]: boolean }, count: number, fenced: { [number]: boolean } }
 type Scratch = {
 	root: string, sidebar: number, text: string?, scan: ScratchScan?, tasks: boolean, rendered: number?,
 	version: number, busy: boolean?, reading: boolean?, saving: boolean?, save_error: boolean?,
 	undo: { before: string, after: string }?,
+	picks: { [number]: boolean }?,
 }
 local scratches: { [number]: Scratch } = {}
 local scratch_version = 0
@@ -454,9 +455,40 @@ local function set_scratch(state: Scratch, text: string)
 	if state.text == text then return end
 	state.text = text
 	state.scan = scan_scratch(text)
+	-- Never apply line-number selections to a different document revision.
+	if state.picks then state.picks = {} end
 	if state.undo and state.undo.after ~= text then state.undo = nil end
 	scratch_version += 1
 	state.version = scratch_version
+end
+
+local function task_key(text: string): string
+	return (text:gsub("%c", " "):match("^%s*(.-)%s*$") or ""):lower()
+end
+
+local function omp_tasks(phases: { any }?): { [string]: boolean }
+	local have: { [string]: boolean } = {}
+	if phases then
+		for _, phase in phases do
+			for _, item in phase.items or {} do
+				if type(item.text) == "string" then have[task_key(item.text)] = true end
+			end
+		end
+	end
+	return have
+end
+
+local function mark_matches(state: Scratch, phases: { any }?)
+	local scan = state.scan
+	if not scan then return end
+	local have = omp_tasks(phases)
+	for _, task in scan.open do
+		local present = have[task_key(task.label)]
+		if task.in_omp ~= present then
+			task.in_omp = present
+			state.rendered = nil
+		end
+	end
 end
 
 local function scratch_view(state: Scratch): Node
@@ -468,47 +500,70 @@ local function scratch_view(state: Scratch): Node
 		button("To OMP", "scratch-push", { icon = "arrow-right", title = "Add the open tasks to OMP's todo list" }),
 		button("From OMP", "scratch-pull", { icon = "arrow-left", title = "Save OMP's unfinished todos here" }),
 	}
+	local picks = state.picks
+	local undo = if state.undo then button("Undo", "scratch-undo") else nil
 	if state.tasks then
 		table.insert(controls, button("Back to pad", "scratch-back"))
 		if scan then
 			table.insert(controls, add)
-			table.move(bridge, 1, #bridge, #controls + 1, controls)
+			table.insert(controls, button("Run next", "scratch-next", {
+				disabled = #scan.open == 0, title = "Send the first open task as a prompt without checking it off",
+			}))
 		end
 	elseif scan then
 		table.insert(controls, button(`Open tasks ({#scan.open})`, "scratch-open"))
-		if scan.count > 0 then
-			table.insert(controls, button(`Clear completed ({scan.count})`, "scratch-clear"))
-		end
 		table.insert(controls, add)
 		if state.text == "" and tern.fs.exists(state.root .. "/scratch.md") then
 			table.insert(controls, button("Import scratch.md", "scratch-import", { title = "Copy this project's scratch.md into the empty pad" }))
 		end
 	end
-	local undo = if state.undo then button("Undo", "scratch-undo") else nil
-	if undo and state.tasks then table.insert(controls, undo) end
+	if undo then table.insert(controls, undo) end
 	local children = { ui.row(controls) }
 	if not scan then
 		table.insert(children, ui.text("Could not read the scratch pad."))
 	elseif state.tasks then
+		if picks then
+			local count = 0
+			for _ in picks do count += 1 end
+			table.insert(children, ui.row({
+				button("Cancel", "scratch-select"),
+				button(`To OMP ({count})`, "scratch-selected", { disabled = count == 0 }),
+			}))
+		else
+			table.insert(children, ui.row({ button("Select", "scratch-select", { disabled = #scan.open == 0 }), bridge[1], bridge[2] }))
+		end
 		if #scan.open == 0 then table.insert(children, ui.text("No open tasks")) end
 		for i = offset + 1, math.min(#scan.open, offset + PAGE) do
 			local task = scan.open[i]
 			local address = `{state.version}-{task.line}`
 			local label = clip(task.label, 160)
-			table.insert(children, ui.row({
-				button("", "scratch-check-" .. address, {
-					icon = "square", aria = "Complete: " .. label, title = "Complete task",
-				}),
-				button(label, "scratch-jump-" .. address, { variant = "quiet", title = label }),
-				button("", "scratch-send-" .. address, { icon = "send", title = "Send to OMP", aria = "Send to OMP: " .. label }),
-			}))
+			local picked = picks and picks[task.line] == true
+			local toggle = if picks then "scratch-pick-" else "scratch-check-"
+			local row = { button("", toggle .. address, {
+				icon = if picked then "check" else "square", on = picked == true,
+				aria = (if picks then "Select: " else "Complete: ") .. label,
+				title = if picks then "Select task" else "Complete task",
+			}) }
+			if task.in_omp then table.insert(row, ui.badge("OMP", "info")) end
+			if not picks then
+				table.insert(row, button("", "scratch-send-" .. address, { icon = "send", title = "Send to OMP", aria = "Send to OMP: " .. label }))
+			end
+			table.insert(row, button(label, (if picks then toggle else "scratch-jump-") .. address, { variant = "quiet", title = label }))
+			table.insert(children, ui.row(row))
 		end
 		pagination(children, #scan.open)
 	else
 		local actions = { button("Turn into task", "scratch-convert") }
 		table.move(bridge, 1, #bridge, #actions + 1, actions)
-		if undo then table.insert(actions, undo) end
 		table.insert(children, ui.row(actions))
+		local tools = {}
+		if scan.count > 0 then
+			table.insert(tools, button(`Archive ({scan.count})`, "scratch-archive", { title = "Move checked lines to the archive" }))
+			table.insert(tools, button("Clear", "scratch-clear", { title = "Remove completed tasks without archiving" }))
+		end
+		table.insert(tools, button("Archived", "scratch-show-archive", { title = "Open archived tasks" }))
+		table.insert(tools, button("Boards", "scratch-boards", { title = "Open a project board" }))
+		table.insert(children, ui.row(tools))
 	end
 	return ui.col(children)
 end
@@ -560,6 +615,7 @@ local function scratch_action(cx: Cx, tab: number, state: Scratch, act: string, 
 	end
 	local function back(current: Cx, line: number?)
 		state.tasks = false
+		state.picks = nil
 		listing[tab] = nil
 		save_view(tab)
 		show(current)
@@ -592,9 +648,20 @@ local function scratch_action(cx: Cx, tab: number, state: Scratch, act: string, 
 			if entry.line == tonumber(row) then task = entry; break end
 		end
 	end
+	if act == "scratch-select" and state.tasks then
+		if state.picks then state.picks = nil else state.picks = {} end
+		show(cx)
+		return true
+	elseif task and state.picks and act:match("^scratch%-pick%-") then
+		local picks = state.picks
+		if picks[task.line] then picks[task.line] = nil else picks[task.line] = true end
+		show(cx)
+		return true
+	end
 	local after: string?
 	local cursor: number?
 	local append: string?
+	local archive: string?
 	if act == "scratch-import" and before == "" and not state.tasks then
 		state.busy = true
 		cx.docs:read(state.root .. "/scratch.md"):next(function(note, err, current)
@@ -609,12 +676,14 @@ local function scratch_action(cx: Cx, tab: number, state: Scratch, act: string, 
 		append = text
 	elseif act == "scratch-copy" and before == "" then
 		after = text
-	elseif act == "scratch-clear" and not state.tasks and scan.count > 0 then
-		local kept = {}
-		for i, text in scan.lines do
-			if not scan.done[i] then table.insert(kept, text .. (if i < #scan.lines then "\n" else "")) end
+	elseif (act == "scratch-clear" or act == "scratch-archive") and not state.tasks and scan.count > 0 then
+		local kept, completed = {}, {}
+		for i, line in scan.lines do
+			if not scan.done[i] then table.insert(kept, line .. (if i < #scan.lines then "\n" else ""))
+			elseif act == "scratch-archive" then table.insert(completed, line .. "\n") end
 		end
 		after = table.concat(kept)
+		if #completed > 0 then archive = table.concat(completed) end
 	elseif act == "scratch-undo" and state.undo and state.undo.after == before then
 		after = state.undo.before
 	elseif act == "scratch-convert" and not state.tasks and docked then
@@ -690,7 +759,17 @@ local function scratch_action(cx: Cx, tab: number, state: Scratch, act: string, 
 			end
 		end
 		-- A literal replacement fails rather than dropping new edits inside the snapshot.
-		if append or live == "" then
+		if archive then
+			-- A failed archive write must never remove a task from the pad.
+			local destination = scratch_path(state.root, true)
+			current.docs:append(destination, archive):next(function(result, write_err, next_cx)
+				if not result or not next_cx then changed(nil, write_err, next_cx); return end
+				next_cx.docs:save(destination):next(function(saved, save_err, final)
+					if not saved or not final then changed(nil, save_err, final); return end
+					final.docs:edit(path, { find = live, replace = replacement }):next(changed)
+				end)
+			end)
+		elseif append or live == "" then
 			current.docs:append(path, replacement:sub(#live + 1)):next(changed)
 		else
 			current.docs:edit(path, { find = live, replace = replacement }):next(changed)
@@ -870,6 +949,53 @@ local function set_dock(cx: Cx, sidebar: number, agent: AgentBlock?)
 end
 
 -- Prompts and the reply are omp's own chat messages, newest first.
+local function message_actions(text: string)
+	return {
+		{ act = "copy" },
+		{ act = "history-task-" .. tern.sha256(text), icon = "plus", title = "Save as Scratch task" },
+	}
+end
+
+local function save_message(cx: Cx, tab: number, digest: string)
+	local agent = source(cx, tab, nil)
+	if not agent or preferred[tab] ~= agent.pane then return end
+	local rows = read_history(cx, agent)
+	if not rows then return end
+	local message: string? = nil
+	for _, row in rows do
+		if tern.sha256(row.prompt) == digest then message = row.prompt; break end
+		if row.reply and tern.sha256(row.reply) == digest then message = row.reply; break end
+	end
+	if not message then cx:toast("info", "History changed. Select the message again."); return end
+	local value = message:gsub("%s+", " "):match("^%s*(.-)%s*$")
+	project_root(cx, agent.pane, function(current, root, reason)
+		if not root then current:toast("error", "Could not find the agent's project", reason); return end
+		current:prompt({ placeholder = "Scratch task", value = value, action = "add" }):next(function(text, _, latest)
+			local label = if text then text:gsub("%c", " "):match("^%s*(.-)%s*$") else nil
+			if not latest or not label or label == "" then return end
+			local function append(after: Cx)
+				local path = scratch_path(root)
+				after.docs:read(path):next(function(live, err, ready)
+					if not ready then return end
+					if not live then ready:toast("error", "Could not read Scratch", err); return end
+					local prefix = if live == "" or live:sub(-1) == "\n" then "" else "\n"
+					ready.docs:append(path, prefix .. "- [ ] " .. label .. "\n"):next(function(result, failure, updated)
+						if not updated then return end
+						if not result then updated:toast("error", "Could not add task", failure); return end
+						updated.docs:save(path):next(function(saved, problem, final)
+							if not final then return end
+							if saved then final:toast("success", "Saved task to Scratch", root)
+							else final:toast("error", "Could not save Scratch", problem) end
+						end)
+					end)
+				end)
+			end
+			if canonical and tern.fs.exists(scratch_path(root)) then append(latest)
+			else prepare_scratch(latest, root, append) end
+		end)
+	end)
+end
+
 local function history_view(rows: { Row }?, times: { any }?): Node
 	if not rows then return no_session() end
 	local children = {}
@@ -877,12 +1003,12 @@ local function history_view(rows: { Row }?, times: { any }?): Node
 	for i, row in rows do
 		local time = times and times[i]
 		table.insert(children, ui.node("message", {
-			side = "end", time = if type(time) == "string" then time else nil, actions = { { act = "copy" } },
+			side = "end", time = if type(time) == "string" then time else nil, actions = message_actions(row.prompt),
 		}, { ui.text(clip(row.prompt, 1000)) }))
 		local reply = row.reply
 		if reply then
 			table.insert(children, ui.node("message", {
-				author = "omp", actions = { { act = "copy" } }, reveal = "always",
+				author = "omp", actions = message_actions(reply), reveal = "always",
 			}, { ui.md(clip(reply, 8000)) }))
 		end
 	end
@@ -1355,16 +1481,29 @@ local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, 
 			end
 			local state = scratches[tab]
 			if not state or state.root ~= root or state.sidebar ~= sidebar then
-				if not canonical or not tern.fs.exists(scratch_path(root)) then
+				if not canonical or not tern.fs.exists(scratch_path(root)) or not tern.fs.exists(scratch_path(root, true)) then
 					scratches[tab] = nil
 					update(current, ui.text("Opening scratch pad…"))
-					prepare_scratch(current, root, update)
+					if not preparing[root] then prepare_scratch(current, root, refresh) end
 					return
 				end
 				local fresh: Scratch = { root = root, sidebar = sidebar, tasks = listing[tab] == true, version = 0 }
 				scratches[tab] = fresh
 				state = fresh
 				update(current, ui.text("Opening scratch pad…"))
+			end
+			if state.tasks and agent and state.scan then
+				local active = state
+				project_root(current, agent.pane, function(latest, agent_root)
+					if request ~= revision or scratches[tab] ~= active or not active.tasks then return end
+					mark_matches(active, if agent_root == root then omp_phases(latest, agent.pane) else nil)
+					if active.rendered ~= revision then
+						update(latest, scratch_view(active))
+						active.rendered = revision
+					end
+				end)
+			elseif state.tasks then
+				mark_matches(state, nil)
 			end
 			if state.text and state.rendered ~= revision then
 				update(current, scratch_view(state))
@@ -1664,7 +1803,7 @@ local function confirm_tasks(cx: Cx, agent: AgentBlock, expected: { [string]: bo
 			for _, phase in phases do
 				for _, item in phase.items or {} do
 					if type(item.text) == "string" then
-						local key = item.text:lower()
+						local key = task_key(item.text)
 						if expected[key] == false or (expected[key] and item.status == "done") then expected[key] = nil end
 					end
 				end
@@ -1699,8 +1838,8 @@ end
 
 -- Adds the pad's open tasks that OMP's todo list lacks, under a Scratch phase.
 local function push_tasks(cx: Cx, agent: AgentBlock, state: Scratch, allow_hidden: boolean?)
-	local scan = state.scan
-	if not scan then return end
+	local scan, picks = state.scan, state.picks
+	if not scan or (picks and not next(picks)) then return end
 	local phases = omp_phases(cx, agent.pane)
 	if not phases and not allow_hidden then
 		local version = state.version
@@ -1708,22 +1847,18 @@ local function push_tasks(cx: Cx, agent: AgentBlock, state: Scratch, allow_hidde
 		cx:pick({ placeholder = "No visible checklist. Cannot check for duplicates.", items = {
 			{ label = "Cancel" }, { label = "Send anyway", send = true },
 		} }):next(function(choice, _, current)
-			if current and choice and choice.send and version == state.version and request == revision then
+			if current and choice and choice.send and version == state.version and request == revision and state.picks == picks then
 				push_tasks(current, agent, state, true)
 			end
 		end)
 		return
 	end
-	local have: { [string]: boolean } = {}
+	local have = omp_tasks(phases)
 	local expected: { [string]: boolean } = {}
-	for _, phase in phases or ({} :: { any }) do
-		for _, item in phase.items or {} do
-			if type(item.text) == "string" then have[item.text:lower()] = true end
-		end
-	end
 	local commands = {}
 	for _, task in scan.open do
-		local key = task.label:lower()
+		if picks and not picks[task.line] then continue end
+		local key = task_key(task.label)
 		if not have[key] then
 			have[key] = true
 			expected[key] = false
@@ -1731,8 +1866,10 @@ local function push_tasks(cx: Cx, agent: AgentBlock, state: Scratch, allow_hidde
 		end
 	end
 	if #commands == 0 then
-		cx:toast("info", "Nothing to add", "OMP's todo list already has every open task.")
+		cx:toast("info", "Nothing to add", "These tasks are already in OMP.")
 	elseif paste_prompts(cx, agent, commands) then
+		state.picks = nil
+		state.rendered = nil
 		confirm_tasks(cx, agent, expected)
 	end
 end
@@ -1744,13 +1881,14 @@ local function pull_tasks(cx: Cx, tab: number, agent: AgentBlock, state: Scratch
 	local phases = omp_phases(cx, agent.pane)
 	if not phases then cx:toast("info", "No visible OMP checklist", "Show the plan in OMP and try again."); return end
 	local have: { [string]: boolean } = {}
-	for _, task in scan.open do have[task.label:lower()] = true end
+	for _, task in scan.open do have[task_key(task.label)] = true end
 	local lines = {}
 	for _, phase in phases do
 		for _, item in phase.items or {} do
-			local text = if type(item.text) == "string" then item.text else ""
-			if text ~= "" and item.status ~= "done" and item.status ~= "dropped" and not have[text:lower()] then
-				have[text:lower()] = true
+			local text = if type(item.text) == "string" then item.text:gsub("%c", " ") else ""
+			local key = task_key(text)
+			if key ~= "" and item.status ~= "done" and item.status ~= "dropped" and not have[key] then
+				have[key] = true
 				table.insert(lines, "- [ ] " .. text)
 			end
 		end
@@ -1760,6 +1898,27 @@ local function pull_tasks(cx: Cx, tab: number, agent: AgentBlock, state: Scratch
 	else
 		scratch_action(cx, tab, state, "scratch-append", table.concat(lines, "\n"))
 	end
+end
+
+local function project_boards(cx: Cx, root: string)
+	cx.board:boards():next(function(boards, err, current)
+		if not current then return end
+		if not boards then current:toast("error", "Could not list boards", err); return end
+		local items: { PickItem } = {}
+		local prefix = root .. "/"
+		for _, board in boards do
+			if board.path:sub(1, #prefix) == prefix then
+				table.insert(items, { label = board.path:sub(#prefix + 1), path = board.path })
+			end
+		end
+		if #items == 0 then
+			current:toast("info", "No project boards found", "Tern looks for files such as TODO.md.")
+			return
+		end
+		current:pick({ placeholder = "Open project board", items = items }):next(function(choice, _, latest)
+			if latest and choice then latest.board:open(choice.path, { how = "tab" }) end
+		end)
+	end)
 end
 
 tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
@@ -1776,6 +1935,8 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		else
 			refresh(cx)
 		end
+	elseif event.act:match("^history%-task%-") and (selected[tab] or "history") == "history" then
+		save_message(cx, tab, event.act:sub(#"history-task-" + 1))
 	elseif event.act == "new-agent" then
 		refocus(cx, tab)
 		cx:command("new_agent_block")
@@ -1819,7 +1980,7 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 				local text = item.text
 				if type(text) == "string" and text:find("%S") and not text:find("%c") and tern.sha256(text) == event.value then
 					if paste_prompts(cx, agent, { "/todo done " .. text }) then
-						confirm_tasks(cx, agent, { [text:lower()] = true })
+						confirm_tasks(cx, agent, { [task_key(text)] = true })
 					end
 					refocus(cx, tab)
 					return true
@@ -1834,7 +1995,7 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 			local task = if text then text:match("^%s*(.-)%s*$") else nil
 			if not current or not task or task == "" or current.session:tab_of(agent.pane) ~= tab then return end
 			if paste_prompts(current, agent, { "/todo append " .. quoted(task) }) then
-				confirm_tasks(current, agent, { [task:lower()] = false })
+				confirm_tasks(current, agent, { [task_key(task)] = false })
 			end
 			refocus(current, tab)
 		end)
@@ -1893,18 +2054,32 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		local state = scratches[tab]
 		if not state or state.sidebar ~= event.pane then return false end
 		local version, line = event.act:match("^scratch%-send%-(%d+)%-(%d+)$")
-		if version or event.act == "scratch-push" or event.act == "scratch-pull" then
+		if event.act == "scratch-show-archive" then
+			cx.docs:open(scratch_path(state.root, true), { how = "tab" })
+			return true
+		elseif event.act == "scratch-boards" then
+			project_boards(cx, state.root)
+			return true
+		elseif version or event.act == "scratch-next" or event.act == "scratch-selected"
+			or event.act == "scratch-push" or event.act == "scratch-pull" then
+			local picks = state.picks
+			if event.act == "scratch-selected" and not picks then return true end
+			local task_version = state.version
 			local agent = source(cx, tab, nil)
 			if not agent or preferred[tab] ~= agent.pane then cx:toast("error", "Choose an OMP session first."); return true end
 			local request = revision
 			project_root(cx, agent.pane, function(current, root, err)
-				if revision ~= request or scratches[tab] ~= state or preferred[tab] ~= agent.pane then return end
+				if revision ~= request or scratches[tab] ~= state or preferred[tab] ~= agent.pane
+					or task_version ~= state.version or picks ~= state.picks then return end
 				if root ~= state.root then
 					current:toast("error", "Scratch and OMP projects differ", err or "Choose an OMP session in " .. state.root)
 					return
 				end
 				if version then send_task(current, agent, state, tonumber(version), tonumber(line))
-				elseif event.act == "scratch-push" then push_tasks(current, agent, state)
+				elseif event.act == "scratch-next" then
+					local first = state.scan and state.scan.open[1]
+					if first then send_task(current, agent, state, task_version, first.line) end
+				elseif event.act == "scratch-push" or event.act == "scratch-selected" then push_tasks(current, agent, state)
 				else pull_tasks(current, tab, agent, state) end
 			end)
 			return true
