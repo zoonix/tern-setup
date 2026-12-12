@@ -1,7 +1,7 @@
 schema = 1
 id = "omp-sidebar"
 name = "OMP Sidebar"
-version = "0.11.0"
+version = "0.12.0"
 description = "A right-hand sidebar for OMP history, todos, Git changes, local dev servers, and a scratch pad."
 icon = "sidebar"
 window = "window.luau"

@@ -22,10 +22,19 @@ for id, mode in (tern.kv.get("views") or {}) :: { [string]: string } do
 	local tab = tonumber(id)
 	if tab then selected[tab] = mode end
 end
+-- Tabs whose Scratch shows its task list. A project that holds a linked plugin reloads it on every pad save,
+-- which would otherwise drop the list back to the pad.
+local listing: { [number]: boolean } = {}
+for id in (tern.kv.get("task-lists") or {}) :: { [string]: boolean } do
+	local tab = tonumber(id)
+	if tab then listing[tab] = true end
+end
 local function save_views()
-	local views = {}
+	local views, lists = {}, {}
 	for tab, mode in selected do views[tostring(tab)] = mode end
+	for tab in listing do lists[tostring(tab)] = true end
 	tern.kv.set("views", views)
+	tern.kv.set("task-lists", lists)
 end
 local dock_key: string? = nil
 local change_state: { pane: number, root: string, paths: { string } }? = nil
@@ -110,14 +119,23 @@ local function composer_text(node: TspNode?): string?
 	return nil
 end
 
+local function omp_phases(cx: Cx, pane: number): { any }
+	local surface = cx.session:surface(pane, { root = "dock", nodes = 160 })
+	-- A rooted surface read returns the requested subtree as main, even for dock.
+	return (if type(surface) == "table" then checklist(surface.main) else nil) or {}
+end
+
+-- One argument of an omp slash command, which reads `\` and `"` as escapes.
+local function quoted(text: string): string
+	return '"' .. text:gsub('[\\"]', "\\%0") .. '"'
+end
+
 -- Rows rather than the native checklist, whose items take no clicks.
 local function todo_view(cx: Cx, agent: AgentBlock?): Node
 	if not agent then return no_session() end
-	local surface = cx.session:surface(agent.pane, { root = "dock", nodes = 160 })
-	-- A rooted surface read returns the requested subtree as main, even for dock.
-	local phases = if type(surface) == "table" then checklist(surface.main) else nil
+	local phases = omp_phases(cx, agent.pane)
 	local add = button("Add", "todo-add", { icon = "plus" })
-	if not phases or #phases == 0 then
+	if #phases == 0 then
 		return ui.node("empty", { icon = "list-checks", title = "No OMP todos yet" }, { add })
 	end
 	local children: { Node } = {}
@@ -384,13 +402,24 @@ end
 local function scratch_view(state: Scratch): Node
 	local scan = state.scan
 	local controls = {}
+	local add = button("Add", "scratch-add", { icon = "plus", title = "Add a task" })
+	-- The pad outlives a session and OMP's todo list doesn't, so tasks move between them.
+	local bridge = {
+		button("To OMP", "scratch-push", { icon = "arrow-right", title = "Add the open tasks to OMP's todo list" }),
+		button("From OMP", "scratch-pull", { icon = "arrow-left", title = "Save OMP's unfinished todos here" }),
+	}
 	if state.tasks then
 		table.insert(controls, button("Back to pad", "scratch-back"))
+		if scan then
+			table.insert(controls, add)
+			table.move(bridge, 1, #bridge, #controls + 1, controls)
+		end
 	elseif scan then
 		table.insert(controls, button(`Open tasks ({#scan.open})`, "scratch-open"))
 		if scan.count > 0 then
 			table.insert(controls, button(`Clear completed ({scan.count})`, "scratch-clear"))
 		end
+		table.insert(controls, add)
 	end
 	local undo = if state.undo then button("Undo", "scratch-undo") else nil
 	if undo and state.tasks then table.insert(controls, undo) end
@@ -411,6 +440,7 @@ local function scratch_view(state: Scratch): Node
 		end
 	else
 		local actions = { button("Turn into task", "scratch-convert") }
+		table.move(bridge, 1, #bridge, #actions + 1, actions)
 		if undo then table.insert(actions, undo) end
 		table.insert(children, ui.row(actions))
 	end
@@ -447,7 +477,8 @@ local function read_scratch(cx: Cx, tab: number, state: Scratch)
 	end)
 end
 
-local function scratch_action(cx: Cx, tab: number, state: Scratch, act: string): boolean
+-- `text` is the lines `scratch-append` adds at the end of the pad.
+local function scratch_action(cx: Cx, tab: number, state: Scratch, act: string, text: string?): boolean
 	if not act:match("^scratch%-") then return false end
 	local scan, before = state.scan, state.text
 	if not scan or before == nil or state.busy then return true end
@@ -461,6 +492,8 @@ local function scratch_action(cx: Cx, tab: number, state: Scratch, act: string):
 	end
 	local function back(current: Cx, line: number?)
 		state.tasks = false
+		listing[tab] = nil
+		save_views()
 		show(current)
 		local pane = dock_scratch(current, side, tab, state.root, line)
 		if pane then current.layout:focus(pane) end
@@ -473,6 +506,8 @@ local function scratch_action(cx: Cx, tab: number, state: Scratch, act: string):
 			if not saved or scratches[tab] ~= state or selected[tab] ~= "scratch"
 				or current.session:tab_of(side) ~= tab then return end
 			state.tasks = true
+			listing[tab] = true
+			save_views()
 			show(current)
 			read_scratch(current, tab, state)
 		end)
@@ -491,7 +526,10 @@ local function scratch_action(cx: Cx, tab: number, state: Scratch, act: string):
 	end
 	local after: string?
 	local cursor: number?
-	if act == "scratch-clear" and not state.tasks and scan.count > 0 then
+	local append: string?
+	if act == "scratch-append" and text then
+		append = text
+	elseif act == "scratch-clear" and not state.tasks and scan.count > 0 then
 		local kept = {}
 		for i, text in scan.lines do
 			if not scan.done[i] then table.insert(kept, text .. (if i < #scan.lines then "\n" else "")) end
@@ -532,6 +570,9 @@ local function scratch_action(cx: Cx, tab: number, state: Scratch, act: string):
 				lines[cursor] = "- [ ] " .. (line:gsub("^ ? ? ?[-+*][ \t]+", "", 1))
 				after = table.concat(lines, "\n")
 			end
+		elseif append then
+			set_scratch(state, live)
+			after = live .. (if live == "" or live:sub(-1) == "\n" then "" else "\n") .. append .. "\n"
 		elseif live ~= before then
 			set_scratch(state, live)
 			state.busy = nil
@@ -1019,7 +1060,7 @@ local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, 
 			if request ~= revision or selected[tab] ~= "scratch" or current.session:tab_of(sidebar) ~= tab then return end
 			local state = scratches[tab]
 			if not state or state.root ~= root or state.sidebar ~= sidebar then
-				local fresh: Scratch = { root = root, sidebar = sidebar, tasks = false, version = 0 }
+				local fresh: Scratch = { root = root, sidebar = sidebar, tasks = listing[tab] == true, version = 0 }
 				scratches[tab] = fresh
 				state = fresh
 				update(current, ui.text("Opening scratch pad…"))
@@ -1216,8 +1257,9 @@ end)
 tern.on("tab_closed", function(event: { tab: number })
 	mounted[event.tab] = nil
 	preferred[event.tab] = nil
-	if selected[event.tab] then
+	if selected[event.tab] or listing[event.tab] then
 		selected[event.tab] = nil
+		listing[event.tab] = nil
 		save_views()
 	end
 	scratches[event.tab] = nil
@@ -1230,36 +1272,89 @@ local function refocus(cx: Cx, tab: number)
 	if pane and cx.session:tab_of(pane) == tab then cx.layout:focus(pane) end
 end
 
-local function send_task(cx: Cx, tab: number, state: Scratch, version: number?, line: number?)
+-- Submits prompts or slash commands to the tab's omp session by pasting each into its prompt; false when it can't.
+-- `cx.agents:ask` won't do: a slash command starts no turn, so Tern keeps it as the pending prompt and refuses
+-- every later one.
+local function paste_prompts(cx: Cx, tab: number, prompts: { string }): boolean
 	local agent = source(cx, tab, nil)
-	if not agent then cx:toast("error", "No OMP session in this tab"); return end
+	if not agent then cx:toast("error", "No OMP session in this tab"); return false end
+	local surface = cx.session:surface(agent.pane, { root = "dock", nodes = 400 })
+	local draft = if type(surface) == "table" then composer_text(surface.main) else nil
+	if not draft then
+		cx:toast("error", "OMP can't take a prompt right now")
+		return false
+	elseif draft ~= "" then
+		-- The paste would join the draft and send both.
+		cx:toast("error", "OMP's prompt has a draft", "Send or clear it, then try again.")
+		return false
+	end
+	local keys = {}
+	for _, prompt in prompts do
+		-- Bracketed, so the text lands whole; control characters could end the paste early.
+		table.insert(keys, "\27[200~" .. (prompt:gsub("%c", " ")) .. "\27[201~\r")
+	end
+	cx:run(agent.pane, table.concat(keys))
+	return true
+end
+
+local function send_task(cx: Cx, tab: number, state: Scratch, version: number?, line: number?)
 	local scan = state.scan
 	if not scan or version ~= state.version then return end
 	for _, task in scan.open do
 		if task.line == line then
-			-- ask raises while another prompt is still queued, or when this omp can't take one.
-			local sent, err = pcall(function() cx.agents:ask(agent.pane, task.label) end)
-			if not sent then cx:toast("error", "Could not send to OMP", tostring(err)) end
+			paste_prompts(cx, tab, { task.label })
 			return
 		end
 	end
 end
 
--- Runs an omp slash command in the tab's session by pasting it into the prompt. `cx.agents:ask` won't do: a slash
--- command starts no turn, so Tern keeps it as the pending prompt and refuses every later one.
-local function todo_command(cx: Cx, tab: number, command: string)
+-- Adds the pad's open tasks that OMP's todo list lacks, under a Scratch phase.
+local function push_tasks(cx: Cx, tab: number, state: Scratch)
+	local scan = state.scan
 	local agent = source(cx, tab, nil)
-	if not agent then cx:toast("error", "No OMP session in this tab"); return end
-	local surface = cx.session:surface(agent.pane, { root = "dock", nodes = 400 })
-	local draft = if type(surface) == "table" then composer_text(surface.main) else nil
-	if not draft then
-		cx:toast("error", "OMP can't take a command right now")
-	elseif draft ~= "" then
-		-- The paste would join the draft and send both.
-		cx:toast("error", "OMP's prompt has a draft", "Send or clear it, then try again.")
+	if not scan or not agent then cx:toast("error", "No OMP session in this tab"); return end
+	local have: { [string]: boolean } = {}
+	for _, phase in omp_phases(cx, agent.pane) do
+		for _, item in phase.items or {} do
+			if type(item.text) == "string" then have[item.text:lower()] = true end
+		end
+	end
+	local commands = {}
+	for _, task in scan.open do
+		local key = task.label:lower()
+		if not have[key] then
+			have[key] = true
+			table.insert(commands, "/todo append Scratch " .. quoted(task.label))
+		end
+	end
+	if #commands == 0 then
+		cx:toast("info", "Nothing to add", "OMP's todo list already has every open task.")
+	elseif paste_prompts(cx, tab, commands) then
+		cx:toast("success", if #commands == 1 then "Added 1 task to OMP's todo list" else `Added {#commands} tasks to OMP's todo list`)
+	end
+end
+
+-- Appends OMP's unfinished todos that the pad lacks as open tasks.
+local function pull_tasks(cx: Cx, tab: number, state: Scratch)
+	local scan = state.scan
+	local agent = source(cx, tab, nil)
+	if not scan or not agent then cx:toast("error", "No OMP session in this tab"); return end
+	local have: { [string]: boolean } = {}
+	for _, task in scan.open do have[task.label:lower()] = true end
+	local lines = {}
+	for _, phase in omp_phases(cx, agent.pane) do
+		for _, item in phase.items or {} do
+			local text = if type(item.text) == "string" then item.text else ""
+			if text ~= "" and item.status ~= "done" and item.status ~= "dropped" and not have[text:lower()] then
+				have[text:lower()] = true
+				table.insert(lines, "- [ ] " .. text)
+			end
+		end
+	end
+	if #lines == 0 then
+		cx:toast("info", "Nothing to save", "OMP has no unfinished todos the pad lacks.")
 	else
-		-- Bracketed, so the text lands whole; control characters could end the paste early.
-		cx:run(agent.pane, "\27[200~" .. (command:gsub("%c", " ")) .. "\27[201~\r")
+		scratch_action(cx, tab, state, "scratch-append", table.concat(lines, "\n"))
 	end
 end
 
@@ -1278,13 +1373,13 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		refocus(cx, tab)
 	-- A bare `/todo done` would close every item.
 	elseif event.act == "todo-done" and event.value and event.value:find("%S") then
-		todo_command(cx, tab, "/todo done " .. event.value)
+		paste_prompts(cx, tab, { "/todo done " .. event.value })
 		refocus(cx, tab)
 	elseif event.act == "todo-add" then
 		cx:prompt({ placeholder = "New todo", icon = "plus", action = "add" }):next(function(text, _err, current)
 			if not current or not text or not text:find("%S") then return end
-			-- One quoted argument appends to the last phase; omp reads `\` and `"` as escapes.
-			todo_command(current, tab, '/todo append "' .. text:gsub('[\\"]', "\\%0") .. '"')
+			-- One quoted argument appends to the last phase.
+			paste_prompts(current, tab, { "/todo append " .. quoted(text) })
 			refocus(current, tab)
 		end)
 	elseif event.act:match("^select%-") then
@@ -1323,6 +1418,21 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		local version, line = event.act:match("^scratch%-send%-(%d+)%-(%d+)$")
 		if version then
 			send_task(cx, tab, state, tonumber(version), tonumber(line))
+			return true
+		elseif event.act == "scratch-push" then
+			push_tasks(cx, tab, state)
+			return true
+		elseif event.act == "scratch-pull" then
+			pull_tasks(cx, tab, state)
+			return true
+		elseif event.act == "scratch-add" then
+			cx:prompt({ placeholder = "New task", icon = "plus", action = "add" }):next(function(text, _err, current)
+				local task = if text then text:gsub("%c", " "):match("^%s*(.-)%s*$") else nil
+				if not current or not task or task == "" or scratches[tab] ~= state then return end
+				scratch_action(current, tab, state, "scratch-append", "- [ ] " .. task)
+				-- In the pad the caret stays in the editor.
+				if state.tasks then refocus(current, tab) end
+			end)
 			return true
 		end
 		return scratch_action(cx, tab, state, event.act)
