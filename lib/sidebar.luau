@@ -1,0 +1,337 @@
+--!strict
+type Cx = WindowCx
+local ui = tern.ui
+local M = {}
+
+export type Update = (cx: Cx, body: Node) -> ()
+
+M.shown = nil :: { tab: number, pane: number, width: number? }?
+local queued = false
+M.revision = 0
+
+M.selected = {} :: { [number]: string }
+M.listing = {} :: { [number]: boolean }
+
+function M.load_view(tab: number)
+	if M.selected[tab] then return end
+	local id = tostring(tab)
+	local value = tern.kv.get("view:" .. id)
+	if value then
+		M.selected[tab], M.listing[tab] = value.mode, value.tasks
+	else
+		M.selected[tab] = (tern.kv.get("views") or {})[id] or "history"
+		M.listing[tab] = (tern.kv.get("task-lists") or {})[id]
+	end
+end
+
+function M.save_view(tab: number)
+	tern.kv.set("view:" .. tostring(tab), { mode = M.selected[tab], tasks = M.listing[tab] == true })
+end
+
+-- The entry point owns the render loop; views request a refresh without requiring it.
+local render: (cx: Cx) -> ()
+
+function M.on_refresh(callback: (cx: Cx) -> ())
+	render = callback
+end
+
+function M.refresh(cx: Cx)
+	render(cx)
+end
+
+M.work = {} :: { [number]: number } -- the terminal or agent pane last focused in each tab
+M.roots = {} :: { [string]: { path: string, expires: number } }
+
+local function pane_host(cx: Cx, pane: number): ManagedHost?
+	for _, host in cx.hosts:list() do
+		if table.find(host.panes, pane) then return host end
+	end
+	return nil
+end
+
+function M.local_host(host: ManagedHost?): boolean
+	if not host or host.kind ~= "local" then return false end
+	local hops = if host.identity then host.identity.hops else nil
+	if hops then
+		for _, hop in hops do
+			if hop.method ~= "local" then return false end
+		end
+	end
+	return true
+end
+
+function M.is_local(cx: Cx, pane: number): boolean
+	return M.local_host(pane_host(cx, pane))
+end
+
+function M.local_cwd(cx: Cx, pane: number?): string?
+	local info = if pane and M.is_local(cx, pane) then cx.session:pane(pane) else nil
+	if info and info.cwd and info.cwd:sub(1, 1) == "/" then return info.cwd end
+	return nil
+end
+
+function M.button(label: string, action: string, props: ButtonProps?): Node
+	local p: ButtonProps = props or {}
+	p.size = "sm"
+	p.actions = { click = action }
+	return ui.button(label, p)
+end
+
+function M.clip(text: string, limit: number): string
+	if #text <= limit then return text end
+	local boundary = utf8.offset(text, 0, limit + 1)
+	return string.sub(text, 1, (boundary or limit + 1) - 1) .. "…"
+end
+
+-- Keep both the row count and repeated labels within the canvas node and byte limits.
+M.PAGE = 40
+M.offset = 0
+
+function M.pagination(children: { Node }, total: number)
+	if total <= M.PAGE and M.offset == 0 then return end
+	table.insert(children, ui.row({
+		M.button("Previous", "page-prev", { disabled = M.offset == 0 }),
+		ui.text(`{math.min(total, M.offset + 1)}–{math.min(total, M.offset + M.PAGE)} of {total}`),
+		M.button("Next", "page-next", { disabled = M.offset + M.PAGE >= total }),
+	}))
+end
+
+type Project = {
+	sidebar: number, target: number, cwd: string, root: string, host: string, is_local: boolean,
+	repo: GitRepo?, added: number?, removed: number?, servers: number?,
+	git_due: number, servers_due: number, timer: TimerHandle?,
+}
+M.project = nil :: Project?
+M.collapsed = tern.kv.get("project-collapsed") == true
+
+function M.project_header(p: Project?): Node
+	local items: { Node } = {}
+	if p then
+		local name = p.root:match("[^/]+/?$") or p.root
+		local title = if M.collapsed then "Expand project" else "Collapse project"
+		table.insert(items, ui.node("row", { role = "omp-sidebar-line" }, {
+			M.button((if M.collapsed then "▸ " else "▾ ") .. M.clip(name, 26), "toggle-project", {
+				variant = "quiet", title = title .. " · " .. M.clip(p.root, 400), aria = title .. ": " .. M.clip(name, 80),
+			}),
+			ui.badge(M.clip(p.host, 18), if p.is_local then "neutral" else "info"),
+		}))
+		if not M.collapsed and p.is_local then
+			local facts = {}
+			local repo = p.repo
+			if repo then
+				local branch = if type(repo.branch) == "string" and repo.branch ~= "" then repo.branch
+					elseif type(repo.head) == "string" then repo.head:sub(1, 8) else "HEAD"
+				local ahead = if repo.ahead > 0 then ` ↑{repo.ahead}` else ""
+				local behind = if repo.behind > 0 then ` ↓{repo.behind}` else ""
+				table.insert(facts, ui.node("text", {
+					text = M.clip(branch, 20) .. ahead .. behind, title = M.clip(branch, 256), tone = "accent",
+				}))
+			end
+			if p.added and p.removed then
+				table.insert(facts, ui.text({ ui.span(`+{p.added}`, "success"), ui.span(` −{p.removed}`, "error") }))
+			end
+			if p.servers then
+				table.insert(facts, M.button(if p.servers == 1 then "1 server" else `{p.servers} servers`, "project-servers", {
+					variant = "quiet", title = "Local TCP listeners in this project",
+				}))
+			end
+			if #facts > 0 then table.insert(items, ui.node("row", { role = "omp-sidebar-line" }, facts)) end
+		end
+	end
+	return ui.node("col", { key = "project" }, items)
+end
+
+local function header_patch(p: Project?): CanvasChange
+	local nodes: { [string]: Node | false } = { project = M.project_header(p) }
+	return { set = nodes }
+end
+
+function M.paint_project(cx: Cx, p: Project)
+	if M.project == p and cx.session:pane(p.sidebar) then
+		cx.canvas:set(p.sidebar, header_patch(p))
+	end
+end
+
+function M.line_totals(status: GitStatus): (number, number)
+	local added, removed = 0, 0
+	for _, file in status.staged do
+		local stat = file.staged_stat
+		if stat then added += stat[1]; removed += stat[2] end
+	end
+	for _, file in status.unstaged do
+		local stat = file.unstaged_stat
+		if stat then added += stat[1]; removed += stat[2] end
+	end
+	return added, removed
+end
+
+M.VIEWS = {
+	{ "history", "History" }, { "todo", "Todo" }, { "changes", "Changes" }, { "servers", "Servers" }, { "scratch", "Scratch" },
+}
+
+function M.view(mode: string, body: Node): Node
+	local tabs = {}
+	for _, tab in M.VIEWS do
+		tabs[#tabs + 1] = M.button(tab[2], "select-" .. tab[1], { on = mode == tab[1] })
+	end
+	return ui.col({
+		M.project_header(M.project),
+		ui.node("row", { role = "omp-sidebar-header" }, {
+			ui.node("buttons", { label = "View" }, tabs),
+			M.button("", "hide-sidebar", { icon = "sidebar", title = "Hide OMP sidebar", aria = "Hide OMP sidebar" }),
+		}),
+		ui.rule(""),
+		body,
+	})
+end
+
+function M.no_session(): Node
+	return ui.node("empty", { icon = "app-omp", title = "No OMP session in this tab", text = "Run omp here to follow it." })
+end
+
+function M.local_helper(argv: { string }, stdin: string, done: (cx: Cx, value: any) -> ()): boolean
+	return pcall(function()
+		tern.process.run(argv, { stdin = stdin, timeout_ms = 5000 }, function(result: ProcessResult, current: Cx?)
+			if not current then return end
+			if result.status ~= 0 then done(current, nil); return end
+			local decoded, value = pcall(tern.json.decode, result.stdout)
+			done(current, if decoded and type(value) == "table" then value else nil)
+		end)
+	end)
+end
+
+function M.clear_project()
+	if M.project and M.project.timer then M.project.timer:cancel() end
+	M.project = nil
+end
+
+function M.update_totals(cx: Cx, p: Project, status: GitStatus?)
+	local added, removed
+	if status then added, removed = M.line_totals(status) end
+	if p.added == added and p.removed == removed then return end
+	p.added, p.removed = added, removed
+	M.paint_project(cx, p)
+end
+
+function M.refresh_project(cx: Cx, sidebar: number, target: number?, mode: string)
+	local info = if target then cx.session:pane(target) else nil
+	local cwd = if info then info.cwd else nil
+	if not target or not cwd or cwd == "" then
+		M.clear_project()
+		cx.canvas:set(sidebar, header_patch(nil))
+		return
+	end
+	local p = M.project
+	if not p or p.sidebar ~= sidebar or p.target ~= target or p.cwd ~= cwd then
+		M.clear_project()
+		local host = pane_host(cx, target)
+		local on_device = M.local_host(host)
+		local name = if on_device then "Local" elseif host then host.name else "Unknown host"
+		local fresh: Project = { sidebar = sidebar, target = target, cwd = cwd, root = cwd, host = name, is_local = on_device,
+			git_due = 0, servers_due = 0 }
+		M.project = fresh
+		M.paint_project(cx, fresh)
+	end
+	local active = assert(M.project)
+	if not active.is_local then return end
+	local now = tern.now()
+	if not M.collapsed and not active.timer then
+		active.timer = tern.timer(15000, function(current: Cx?)
+			active.timer = nil
+			if not current or M.project ~= active or not M.shown or M.shown.pane ~= sidebar then return end
+			M.refresh_project(current, sidebar, target, M.selected[M.shown.tab] or "history")
+		end)
+	end
+	if now < active.git_due or (M.collapsed and active.git_due ~= 0) then return end
+	local due = now + 15000
+	active.git_due = due
+	cx.git:repo(target):next(function(repo, _, current)
+		if not current or M.project ~= active or active.git_due ~= due or not current.session:pane(sidebar) then return end
+		local root = if repo then repo.root else cwd
+		if root ~= active.root then
+			active.servers, active.added, active.removed = nil, nil, nil
+			active.servers_due = 0
+		end
+		active.root, active.repo = root, repo
+		if repo then M.roots[cwd] = { path = root, expires = tern.now() + 30000 } end
+		if not repo then active.added, active.removed = nil, nil end
+		M.paint_project(current, active)
+		if M.collapsed then return end
+		if repo and mode ~= "changes" then
+			current.git:status(root):next(function(status, _, latest)
+				if latest and M.project == active and active.repo == repo then M.update_totals(latest, active, status) end
+			end)
+		end
+		if mode ~= "servers" and now >= active.servers_due then
+			active.servers_due = now + 30000
+			M.local_helper({ "/usr/bin/python3", "servers.py", "--count", root }, "", function(latest, result)
+				if M.project ~= active or active.root ~= root then return end
+				local count = if result then result.count else nil
+				if active.servers == count then return end
+				active.servers = count
+				M.paint_project(latest, active)
+			end)
+		end
+	end)
+end
+
+-- Never interpret a remote cwd as a local path. A failed Git lookup isn't necessarily a non-repo.
+
+function M.project_root(cx: Cx, pane: number, done: (Cx, string?, string?) -> ())
+	local cwd = M.local_cwd(cx, pane)
+	if not cwd then
+		done(cx, nil, "Focus a local terminal in a project.")
+		return
+	end
+	local known = M.roots[cwd]
+	if known and known.expires > tern.now() then
+		done(cx, known.path)
+		return
+	end
+	local function resolved(current: Cx, root: string?, err: string?)
+		if M.local_cwd(current, pane) ~= cwd then
+			done(current, nil, "The project changed. Try again.")
+			return
+		end
+		if root then M.roots[cwd] = { path = root, expires = tern.now() + 30000 } end
+		done(current, root, err)
+	end
+	cx.git:repo(pane):next(function(repo, err, current)
+		if not current then return end
+		if repo then resolved(current, repo.root); return end
+		if M.local_cwd(current, pane) ~= cwd then resolved(current, nil, err); return end
+		if not M.local_helper({ "/usr/bin/python3", "servers.py", cwd, "root" }, "", function(latest, result)
+			resolved(latest, result and result.root, (result and result.error) or err)
+		end) then resolved(current, nil, err) end
+	end)
+end
+
+function M.workspace_pane(cx: Cx, tab: number, focused: number?, agent: AgentBlock?): number?
+	local pane = if focused then cx.session:pane(focused) else nil
+	if pane and (pane.kind == "terminal" or pane.kind == "agent") and pane.cwd ~= "" then return focused end
+	local last = M.work[tab]
+	if last and cx.session:tab_of(last) == tab then return last end
+	if agent then return agent.pane end
+	for _, other in cx.session:panes() do
+		if other.tab == tab and (other.kind == "terminal" or other.kind == "agent") and other.cwd ~= "" then
+			return other.pane
+		end
+	end
+	return nil
+end
+
+function M.schedule()
+	if queued then return end
+	queued = true
+	tern.timer(120, function(cx: Cx?)
+		queued = false
+		if cx then M.refresh(cx) end
+	end)
+end
+
+function M.refocus(cx: Cx, tab: number)
+	local pane = M.work[tab]
+	if pane and cx.session:tab_of(pane) == tab then cx.layout:focus(pane) end
+end
+
+return M

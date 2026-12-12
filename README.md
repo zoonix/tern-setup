@@ -73,7 +73,7 @@ Check the Lua against the API your Tern ships, and run the helper tests. [`luau-
 
 ```sh
 tern plugin types .
-luau-lsp analyze --platform=standard --definitions=@tern=tern.d.luau window.luau
+luau-lsp analyze --platform=standard --definitions=@tern=tern.d.luau window.luau lib/*.luau
 python3 -m unittest test_servers test_prompt_times
 ./test_window.sh  # requires the standalone luau interpreter
 ```

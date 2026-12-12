@@ -1,0 +1,249 @@
+--!strict
+local Sidebar = require("./sidebar")
+local Agents = require("./agents")
+local Scratch = require("./scratch")
+
+type Cx = WindowCx
+local ui = tern.ui
+local M = {}
+
+export type Row = { prompt: string, reply: string? }
+
+type HistoryMessage = { text: string, prompt: boolean, match: number? }
+type History = {
+	pane: number, query: string?, results: { HistoryMessage }?, visible: { [string]: HistoryMessage },
+	expanded: HistoryMessage?, page: number,
+}
+
+function M.new(pane: number): History
+	return { pane = pane, visible = {}, page = 0 }
+end
+M.state = M.new(0)
+
+-- Search once per query, not on each focus, timestamp or agent update.
+
+function M.search(messages: { AgentMessage }, query: string): { HistoryMessage }
+	local matches = {}
+	local needle = query:lower()
+	for i = #messages, 1, -1 do
+		local message = messages[i]
+		local at = message.text:lower():find(needle, 1, true)
+		if at and message.text ~= "" then
+			table.insert(matches, { text = message.text, prompt = message.role == "user", match = at })
+		end
+	end
+	return matches
+end
+
+function M.read(cx: Cx, agent: AgentBlock?): { Row }?
+	if not agent then return nil end
+	local opening = M.state.pane ~= agent.pane
+	if opening then M.state = M.new(agent.pane) end
+	if M.state.results or M.state.expanded then return {} end
+	local messages = cx.agents:transcript(agent.pane, { last = 60 })
+	-- An idle, resumed agent can appear before its transcript, with no later state event.
+	if opening and #messages == 0 then
+		local state = M.state
+		local delay = 500
+		local function on_ready(current: Cx?)
+			if not current or state ~= M.state or state.results or next(state.visible) then return end
+			Sidebar.refresh(current)
+			if state == M.state and not next(state.visible) and delay < 4000 then
+				delay *= 2
+				tern.timer(delay, on_ready)
+			end
+		end
+		tern.timer(delay, on_ready)
+	end
+	local rows: { Row } = {}
+	local reply: string?, shown_reply = nil, false
+	local pending = agent.state ~= "idle"
+	for i = #messages, 1, -1 do
+		local message = messages[i]
+		if message.role == "user" then
+			local completed = if not pending and not shown_reply then reply else nil
+			if completed then shown_reply = true end
+			table.insert(rows, { prompt = message.text, reply = completed })
+			reply = nil
+			pending = false
+			if #rows == 30 then break end
+		elseif not reply and message.text:find("%S") then
+			reply = message.text
+		end
+	end
+	return rows
+end
+
+local function save_message(cx: Cx, agent: AgentBlock, message: HistoryMessage, task: boolean)
+	Sidebar.project_root(cx, agent.pane, function(current, root, reason)
+		if not root then current:toast("error", "Could not find the agent's project", reason); return end
+		if not task then
+			-- Quote every line so sample checklists never become actionable tasks.
+			local author = if message.prompt then "You" else "OMP"
+			local body = message.text:gsub("\r\n?", "\n"):gsub("\n", "\n> ")
+			Scratch.append(current, root, `> **{author}**\n> {body}`, "note")
+			return
+		end
+		local value = message.text:gsub("%s+", " "):match("^%s*(.-)%s*$")
+		Scratch.prompt_task(current, root, value)
+	end)
+end
+
+-- Stay under the canvas byte limit even when JSON escapes every character.
+M.READER_BYTES = 24000
+
+local function history_message(message: HistoryMessage, time: any): Node
+	local text, prompt = message.text, message.prompt
+	local id = `{M.state.pane}-{if prompt then "p" else "r"}-{tern.sha256(text)}`
+	M.state.visible[id] = message
+	local actions = {
+		{ act = "history-copy-" .. id, icon = "copy", title = "Copy full text" },
+		{ act = "history-note-" .. id, icon = "file", title = "Save as Scratch note" },
+		{ act = "history-task-" .. id, icon = "plus", title = "Save as Scratch task" },
+	}
+	if prompt then
+		table.insert(actions, { act = "history-reuse-" .. id, icon = "arrow-left", title = "Reuse in OMP without sending" })
+	end
+	local part = text
+	if M.state.expanded then
+		local first = utf8.offset(text, 0, M.state.page * M.READER_BYTES + 1) or 1
+		local last = utf8.offset(text, 0, math.min(#text, (M.state.page + 1) * M.READER_BYTES) + 1) or #text + 1
+		part = text:sub(first, last - 1)
+	else
+		local limit = if message.match then 600 elseif prompt then 1000 else 8000
+		if #text > limit then
+			local start = math.max(1, (message.match or 1) - 100)
+			local first = utf8.offset(text, 0, start) or 1
+			part = (if first > 1 then "…" else "") .. Sidebar.clip(text:sub(first, first + limit + 3), limit)
+			table.insert(actions, { act = "history-expand-" .. id, icon = "expand", title = "Read full message" })
+		end
+	end
+	return ui.node("message", {
+		side = if prompt then "end" else nil, author = if prompt then nil else "omp",
+		time = if type(time) == "string" then time else nil, actions = actions,
+		reveal = if prompt then nil else "always",
+	}, { if prompt or message.match or #text > M.READER_BYTES then ui.text(part) else ui.md(part) })
+end
+
+function M.view(rows: { Row }?, times: { any }?): Node
+	table.clear(M.state.visible)
+	if not rows then return Sidebar.no_session() end
+	local expanded = M.state.expanded
+	if expanded then
+		local controls = { Sidebar.button("Back", "history-back") }
+		local pages = math.ceil(#expanded.text / M.READER_BYTES)
+		if pages > 1 then
+			table.insert(controls, Sidebar.button("Previous", "history-prev", { disabled = M.state.page == 0 }))
+			table.insert(controls, ui.text(`{M.state.page + 1}/{pages}`))
+			table.insert(controls, Sidebar.button("Next", "history-next", { disabled = M.state.page + 1 >= pages }))
+		end
+		return ui.col({ ui.row(controls), history_message(expanded, nil) })
+	end
+	local results = M.state.results
+	local tools = { Sidebar.button("Search", "history-search", { icon = "search", title = "Search the latest 1,000 messages" }) }
+	if results then table.insert(tools, Sidebar.button("Clear", "history-clear")) end
+	local children = { ui.row(tools) }
+	if results then
+		local count = if #results == 1 then "1 match" else `{#results} matches`
+		table.insert(children, ui.text(`{count} · {Sidebar.clip(M.state.query or "", 64)}`))
+		Sidebar.pagination(children, #results)
+		for i = Sidebar.offset + 1, math.min(#results, Sidebar.offset + Sidebar.PAGE) do
+			table.insert(children, history_message(results[i], nil))
+		end
+	else
+		if #rows == 0 then table.insert(children, ui.node("empty", { icon = "message", title = "No prompts yet" })) end
+		for i, row in rows do
+			table.insert(children, history_message({ text = row.prompt, prompt = true }, times and times[i]))
+			if row.reply then table.insert(children, history_message({ text = row.reply, prompt = false }, nil)) end
+		end
+	end
+	return ui.col(children)
+end
+
+local history_cache: { key: string, times: { any }?, expires: number }? = nil
+local history_pending: string? = nil
+
+function M.times(cx: Cx, agent: AgentBlock?, rows: { Row }?, update: Sidebar.Update, just_opened: boolean)
+	if not agent or not rows or #rows == 0 then
+		if not just_opened then update(cx, M.view(rows)) end
+		return
+	end
+	local hashes = {}
+	for i, row in rows do
+		-- Tern flattens attached images into numbered image glyphs in transcript text.
+		local text = row.prompt:gsub(utf8.char(0xF03E) .. "%s*#%d+", ""):gsub("%s+$", "")
+		hashes[i] = tern.sha256(text)
+	end
+	local key = tostring(agent.pane) .. ":" .. table.concat(hashes)
+	local cache = history_cache
+	if cache and cache.key == key and cache.expires > tern.now() then
+		update(cx, M.view(rows, cache.times))
+		return
+	end
+	if not just_opened then update(cx, M.view(rows)) end
+	if history_pending == key or not Sidebar.is_local(cx, agent.pane) then return end
+	history_pending = key
+	local started = pcall(function()
+		tern.process.run({ "/usr/bin/python3", "prompt-times.py", tostring(agent.pane) }, {
+			stdin = tern.json.encode(hashes), timeout_ms = 2500,
+		}, function(result: ProcessResult, current: Cx?)
+			if history_pending ~= key then return end
+			history_pending = nil
+			if not current then return end
+			local times
+			if result.status == 0 then
+				local ok, decoded = pcall(tern.json.decode, result.stdout)
+				if ok and type(decoded) == "table" then times = decoded end
+			end
+			history_cache = { key = key, times = times, expires = tern.now() + (if times and times[1] and type(times[1]) == "string" then 60000 else 3000) }
+			Sidebar.refresh(current)
+		end)
+	end)
+	if not started then history_pending = nil end
+end
+
+function M.action(cx: Cx, tab: number, act: string)
+	local agent = Agents.source(cx, tab, nil)
+	if not agent or Agents.preferred[tab] ~= agent.pane or M.state.pane ~= agent.pane then return end
+	if act == "history-search" then
+		local state = M.state
+		cx:prompt({ placeholder = "Search prompts and replies", value = state.query, icon = "search", action = "search" }):next(function(input, _, current)
+			if not current or not input or M.state ~= state or Agents.preferred[tab] ~= agent.pane
+				or current.session:tab_of(agent.pane) ~= tab then return end
+			local query = input:match("^%s*(.-)%s*$") or ""
+			state.query = if query ~= "" then query else nil
+			state.results = if query ~= "" then M.search(current.agents:transcript(agent.pane, { last = 1000 }), query) else nil
+			Sidebar.offset = 0
+			Sidebar.refresh(current)
+		end)
+		return
+	elseif act == "history-clear" then
+		M.state.query, M.state.results, Sidebar.offset = nil, nil, 0
+	elseif act == "history-back" then
+		M.state.expanded = nil
+	elseif act == "history-next" or act == "history-prev" then
+		local expanded = M.state.expanded
+		if not expanded then return end
+		M.state.page = math.clamp(M.state.page + (if act == "history-next" then 1 else -1), 0, math.ceil(#expanded.text / M.READER_BYTES) - 1)
+	else
+		local action, id = act:match("^history%-(%a+)%-(.+)$")
+		local message = if id then M.state.visible[id] else nil
+		if not message then cx:toast("info", "History changed. Select the message again."); return end
+		if action == "expand" then
+			M.state.expanded = message
+			M.state.page = math.floor(((message.match or 1) - 1) / M.READER_BYTES)
+		elseif action == "copy" then
+			cx:copy(message.text)
+			return
+		elseif action == "reuse" and message.prompt then
+			if Agents.paste_prompts(cx, agent, { message.text }, true) then Agents.focus(cx, agent.pane) end
+			return
+		elseif action == "task" or action == "note" then
+			save_message(cx, agent, message, action == "task")
+			return
+		else return end
+	end
+	Sidebar.refresh(cx)
+end
+
+return M
