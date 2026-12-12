@@ -2,10 +2,13 @@
 
 OMP Sidebar adds a resizable right-hand pane to Tern and leaves the built-in Files pane alone. Select a view at the top:
 
-- **History** follows the active tab’s OMP conversation and shows recent prompts, the last completed reply, and saved prompt timestamps in UTC.
+- **History** follows the active tab’s OMP conversation and shows recent prompts, the last completed reply, and saved prompt timestamps in UTC. Hover a message to copy it.
 - **Todo** shows the selected OMP agent’s live todo list and progress. It’s read-only.
+- **Changes** lists the project’s conflicted, staged, and unstaged files with their added and removed line counts. Click a file to open it, or **Open Git** for Tern’s Git block. The list refreshes while Changes is selected.
 - **Servers** lists local TCP listeners and project scripts. **Open** opens localhost and **Stop** rechecks the listener before sending `SIGTERM`. **Start** runs a script in a dedicated Tern terminal. For sidebar-started scripts, **Restart** reruns the script in that terminal. **Show** brings its live output into a bottom split; **Hide** collapses the split without stopping the server. The list refreshes while Servers is selected.
-- **Scratch** is a project note and a checklist in one. Start a line with `- [ ]` and a space to add a checkbox, or put the caret on an existing line and choose **Turn into task**. Enter continues the checklist; Enter on an empty checkbox returns to regular text. Use **Open tasks** to check items off or click their text to jump back to the original line. In the pad, **Clear completed** removes checked task lines; delete old notes as you would any text. **Undo** reverses the last completion or cleanup before the document changes again.
+- **Scratch** is a project note and a checklist in one. Start a line with `- [ ]` and a space to add a checkbox, or put the caret on an existing line and choose **Turn into task**. Enter continues the checklist; Enter on an empty checkbox returns to regular text. Use **Open tasks** to check items off, click their text to jump back to the original line, or send one to the tab’s OMP session as a prompt. In the pad, **Clear completed** removes checked task lines; delete old notes as you would any text. **Undo** reverses the last completion or cleanup before the document changes again.
+
+A bar along the bottom shows in every view whether the tab’s OMP session is working, idle, or waiting for you, and its model. **Stop** interrupts the current turn and **Focus** jumps to the session. Each tab remembers its selected view across reloads and restarts.
 
 The scratch pad autosaves to `scratch.md` in the Git root (or the project folder outside Git). New pads are listed in the repository’s `.git/info/exclude` without touching `.gitignore`. Switching away or hiding the sidebar saves and closes the editor.
 
@@ -23,7 +26,7 @@ Use **Toggle OMP sidebar** in the command palette. To add the button, open **Edi
 
 In **Edit widgets…**, place **Open in Zed**, **Open in VS Code**, and **Open in GitHub Desktop** before **OMP Sidebar** to group them on the right. Each also has an **Open project in …** palette command. They open the focused project’s Git root in the installed macOS app. Zed and VS Code open the project folder when it isn’t in Git; GitHub Desktop needs a Git repository.
 
-Verified on Tern 0.9.43 on macOS. Prompt timestamps require `/usr/bin/python3` and a local, saved OMP session. History still shows prompts and replies if timestamps aren’t available. Servers also requires Python 3 and macOS `lsof`; starting a script requires its package manager.
+Verified on Tern 0.9.53 on macOS. Prompt timestamps require `/usr/bin/python3` and a local, saved OMP session. History still shows prompts and replies if timestamps aren’t available. Servers also requires Python 3 and macOS `lsof`; starting a script requires its package manager.
 
 ### Upgrading from `omp-history`
 

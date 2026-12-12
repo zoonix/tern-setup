@@ -16,7 +16,19 @@ local preferred: { [number]: number } = {}
 local shown: { tab: number, pane: number, width: number? }? = nil
 local queued = false
 local revision = 0
+-- shortcut: views of tabs closed while Tern was not running stay in the store; prune if it ever grows.
 local selected: { [number]: string } = {}
+for id, mode in (tern.kv.get("views") or {}) :: { [string]: string } do
+	local tab = tonumber(id)
+	if tab then selected[tab] = mode end
+end
+local function save_views()
+	local views = {}
+	for tab, mode in selected do views[tostring(tab)] = mode end
+	tern.kv.set("views", views)
+end
+local dock_key: string? = nil
+local change_state: { pane: number, root: string, paths: { string } }? = nil
 local server_state: { pane: number, target: number?, data: ServerData }? = nil
 local poll: { mode: string, timer: TimerHandle }? = nil
 local refresh: (cx: Cx) -> ()
@@ -49,12 +61,14 @@ end
 
 local function view(mode: string, body: Node): Node
 	local tabs = {}
-	for _, tab in { { "history", "History" }, { "todo", "Todo" }, { "servers", "Servers" }, { "scratch", "Scratch" } } do
+	for _, tab in {
+		{ "history", "History" }, { "todo", "Todo" }, { "changes", "Changes" }, { "servers", "Servers" }, { "scratch", "Scratch" },
+	} do
 		tabs[#tabs + 1] = button(tab[2], "select-" .. tab[1], { on = mode == tab[1] })
 	end
 	return ui.col({
 		ui.node("row", { role = "omp-sidebar-header" }, {
-			ui.row(tabs),
+			ui.node("buttons", { label = "View" }, tabs),
 			button("", "hide-sidebar", { icon = "sidebar", title = "Hide OMP sidebar", aria = "Hide OMP sidebar" }),
 		}),
 		ui.rule(""),
@@ -75,8 +89,12 @@ local function checklist(node: TspNode?): { any }?
 	return nil
 end
 
+local function no_session(): Node
+	return ui.node("empty", { icon = "app-omp", title = "No OMP session in this tab", text = "Run omp here to follow it." })
+end
+
 local function todo_view(cx: Cx, agent: AgentBlock?): Node
-	if not agent then return ui.text("No OMP session in this tab.") end
+	if not agent then return no_session() end
 	local surface = cx.session:surface(agent.pane, { root = "dock", nodes = 160 })
 	-- A rooted surface read returns the requested subtree as main, even for dock.
 	local phases = if type(surface) == "table" then checklist(surface.main) else nil
@@ -126,7 +144,7 @@ local function servers_view(state: ServerData?): Node
 			for _, control in managed_buttons(record) do buttons[#buttons + 1] = control end
 		end
 		add(ui.node("row", { role = "omp-sidebar-line" }, {
-			ui.row({ ui.badge(":" .. server.port, "ok"), ui.text(if record then record.name else server.command) }),
+			ui.row({ ui.badge(":" .. server.port, "success"), ui.text(if record then record.name else server.command) }),
 			ui.row(buttons),
 		}))
 	end
@@ -344,6 +362,7 @@ local function scratch_view(state: Scratch): Node
 					icon = "square", aria = "Complete: " .. task.label, title = "Complete task",
 				}),
 				button(task.label, "scratch-jump-" .. address, { variant = "quiet", title = task.label }),
+				button("", "scratch-send-" .. address, { icon = "send", title = "Send to OMP", aria = "Send to OMP: " .. task.label }),
 			}))
 		end
 	else
@@ -526,10 +545,11 @@ local function source(cx: Cx, tab: number, focused: number?): AgentBlock?
 	for _, agent in cx.agents:list() do
 		if agent.state == "exited" or cx.session:tab_of(agent.pane) ~= tab then continue end
 		local pane = cx.session:pane(agent.pane)
-		local command = if type(agent.command) == "string" then agent.command else ""
-		local program = command:match("^%s*(%S+)") or ""
-		program = program:match("[^/]+$") or program
-		if not pane or (pane.program ~= "omp" and pane.program ~= "oh-my-pi"
+		local command = if type(agent.command) == "string" then agent.command else nil
+		local program = if command then command:match("^%s*(%S+)") or "" else nil
+		program = if program then program:match("[^/]+$") or program else nil
+		-- An agent listed without a command is a shell running omp; restored after a restart, its pane reports the shell.
+		if not pane or (program and pane.program ~= "omp" and pane.program ~= "oh-my-pi"
 			and program ~= "omp" and program ~= "oh-my-pi") then continue end
 		if agent.pane == focused then return agent end
 		first = first or agent
@@ -560,22 +580,44 @@ local function read_history(cx: Cx, agent: AgentBlock?): { Row }?
 	return rows
 end
 
+local STATES = {
+	working = { "Working", "pending" }, waiting_input = { "Needs you", "warning" }, idle = { "Idle", "muted" },
+}
+
+-- The sidebar's bottom bar: the tab's omp session, whichever view shows.
+local function status_bar(agent: AgentBlock?): Node
+	if not agent then return ui.node("text", { text = "No OMP session in this tab", tone = "muted" }) end
+	local state = STATES[agent.state]
+	local status = { ui.badge(state[1], state[2]) }
+	-- Unknown metadata is tern.json.null, not nil.
+	if type(agent.model) == "string" then table.insert(status, ui.node("text", { text = agent.model, tone = "muted" })) end
+	local controls = { button("Focus", "focus-omp") }
+	if agent.state == "working" then table.insert(controls, 1, button("Stop", "stop-omp", { icon = "stop" })) end
+	return ui.node("row", { justify = "between", align = "center" }, { ui.row(status), ui.row(controls) })
+end
+
+local function set_dock(cx: Cx, sidebar: number, agent: AgentBlock?)
+	local key = if agent then `{sidebar}:{agent.pane}:{agent.state}:{tostring(agent.model)}` else tostring(sidebar)
+	if key == dock_key then return end
+	dock_key = key
+	cx.canvas:set(sidebar, { dock = status_bar(agent) })
+end
+
+-- Prompts and the reply are omp's own chat messages, newest first.
 local function history_view(rows: { Row }?, times: { any }?): Node
-	if not rows then return ui.text("No OMP session in this tab.") end
-	local count = #rows
-	local label = if count == 0 then "No prompts yet" elseif count == 1 then "1 recent prompt" else `{count} recent prompts`
-	local children = { ui.row({ ui.text(label), ui.button("Focus OMP", { actions = { click = "focus-omp" } }) }) }
+	if not rows then return no_session() end
+	local children = {}
+	if #rows == 0 then table.insert(children, ui.node("empty", { icon = "message", title = "No prompts yet" })) end
 	for i, row in rows do
-		table.insert(children, ui.rule(""))
 		local time = times and times[i]
-		if type(time) == "string" then
-			table.insert(children, ui.node("text", { text = time, tone = "muted" }))
-		end
-		table.insert(children, ui.text(clip(row.prompt, 1000)))
+		table.insert(children, ui.node("message", {
+			side = "end", time = if type(time) == "string" then time else nil, actions = { { act = "copy" } },
+		}, { ui.text(clip(row.prompt, 1000)) }))
 		local reply = row.reply
 		if reply then
-			table.insert(children, ui.text("Last completed reply"))
-			table.insert(children, ui.md(clip(reply, 8000)))
+			table.insert(children, ui.node("message", {
+				author = "omp", actions = { { act = "copy" } }, reveal = "always",
+			}, { ui.md(clip(reply, 8000)) }))
 		end
 	end
 	return ui.col(children)
@@ -661,8 +703,8 @@ local function poll_view(mode: string?)
 	local current = poll
 	if current and current.mode == mode then return end
 	if current then current.timer:cancel(); poll = nil end
-	if mode ~= "todo" and mode ~= "servers" and mode ~= "scratch" then return end
-	local delay = if mode == "servers" then 5000 else 1000
+	local delay = if mode then ({ todo = 1000, scratch = 1000, changes = 3000, servers = 5000 })[mode] else nil
+	if not delay then return end
 	poll = { mode = mode :: string, timer = tern.timer(delay, function(cx: Cx?)
 		poll = nil
 		if cx then refresh(cx) end
@@ -853,13 +895,72 @@ local function open_project(cx: Cx, label: string, app: string)
 	if not started then cx:toast("error", "Focus a terminal in a project first") end
 end
 
+local CHANGE_TONES = { added = "success", deleted = "error", modified = "info" }
+
+-- The view, and the repo-relative path each row's button opens.
+local function changes_view(status: GitStatus?, err: string?): (Node, { string })
+	local paths: { string } = {}
+	if not status then
+		return ui.node("empty", { icon = "diff", title = "Could not read changes", text = err, tone = "error" }), paths
+	end
+	local children = {}
+	local function section(label: string, files: { GitFile }, staged: boolean)
+		if #files == 0 then return end
+		table.insert(children, ui.rule(`{label} ({#files})`))
+		for _, file in files do
+			table.insert(paths, file.path)
+			local kind = file.conflict or (if staged then file.staged else file.unstaged) or ""
+			local stat = if staged then file.staged_stat else file.unstaged_stat
+			local name = file.path:match("[^/]+/?$") or file.path
+			local facts = {}
+			if stat then
+				table.insert(facts, ui.text({ ui.span("+" .. stat[1], "success"), ui.span(" −" .. stat[2], "error") }))
+			end
+			table.insert(facts, ui.badge(kind, CHANGE_TONES[kind] or "neutral"))
+			table.insert(children, ui.node("row", { justify = "between", align = "center" }, {
+				ui.row({
+					button(name, "open-change-" .. #paths, { variant = "quiet", title = file.path }),
+					ui.node("text", { text = file.path:sub(1, #file.path - #name), tone = "muted" }),
+				}),
+				ui.row(facts),
+			}))
+		end
+	end
+	section("Conflicts", status.conflicts, false)
+	section("Staged", status.staged, true)
+	section("Changes", status.unstaged, false)
+	if #paths == 0 then
+		return ui.node("empty", { icon = "check", title = "No changes", text = "The working tree is clean." }), paths
+	end
+	table.insert(children, 1, ui.node("row", { justify = "between", align = "center" }, {
+		ui.text(if #paths == 1 then "1 changed file" else `{#paths} changed files`),
+		button("Open Git", "open-git", { icon = "branch" }),
+	}))
+	return ui.col(children), paths
+end
+
+local function scan_changes(cx: Cx, sidebar: number, target: number?, update: Update)
+	local request = revision
+	local started = target and project_root(cx, target, function(current, root)
+		current.git:status(root):next(function(status, err, latest)
+			if not latest or request ~= revision then return end
+			local body, paths = changes_view(status, err)
+			change_state = { pane = sidebar, root = root, paths = paths }
+			update(latest, body)
+		end)
+	end)
+	if not started then
+		update(cx, ui.node("empty", { icon = "diff", title = "No project here", text = "Focus a terminal in a project." }))
+	end
+end
+
 local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, agent: AgentBlock?, target: number?, rows: { Row }?, just_opened: boolean)
 	local function update(current: Cx, body: Node)
 		if current.session:tab_of(sidebar) == tab then
 			current.canvas:set(sidebar, { view = view(mode, body) })
 		end
 	end
-	-- Covers view switches and plugin reloads, which reset the selected view.
+	-- Covers view switches and plugin reloads.
 	if mode ~= "scratch" then
 		local docked = docked_scratch(cx, tab, sidebar)
 		if docked then close_scratch(cx, docked) end
@@ -889,9 +990,20 @@ local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, 
 			read_scratch(current, tab, state)
 		end)
 		if not started then update(cx, ui.text("Focus a terminal in a project to open its scratch pad.")) end
+	elseif mode == "changes" then
+		scan_changes(cx, sidebar, target, update)
 	else
 		scan_servers(cx, sidebar, target, update)
 	end
+end
+
+local function schedule()
+	if queued then return end
+	queued = true
+	tern.timer(120, function(cx: Cx?)
+		queued = false
+		if cx then refresh(cx) end
+	end)
 end
 
 refresh = function(cx: Cx)
@@ -904,14 +1016,16 @@ refresh = function(cx: Cx)
 		shown = nil
 	end
 	local sidebar: number? = nil
+	local listed: { [number]: boolean } = {}
 	for _, canvas in cx.canvas:list() do
+		listed[canvas.pane] = true
 		if canvas.owner ~= OWNER then continue end
 		local owner_tab = cx.session:tab_of(canvas.pane)
 		local layout = if owner_tab then cx.session:layout(owner_tab) else nil
 		if layout and layout.root.pane == canvas.pane and #layout.floats == 0 then
 			cx.layout:close(canvas.pane)
 		elseif owner_tab == tab then
-			sidebar = canvas.pane
+			if sidebar then cx.layout:close(canvas.pane) else sidebar = canvas.pane end
 		end
 	end
 	if not tab then poll_view(nil); return end
@@ -934,8 +1048,17 @@ refresh = function(cx: Cx)
 		if not current or current.pane ~= sidebar or not current.width then
 			shown = { tab = tab, pane = sidebar, width = if width then apply_width(cx, tab, sidebar) else nil }
 		end
+		set_dock(cx, sidebar, agent)
 		request_view(cx, sidebar, tab, mode, agent, target, rows, false)
 		return
+	end
+	-- A canvas pane can show before its state arrives (after a restart, or just opened); it may be the sidebar,
+	-- so opening now would add a second.
+	for _, pane in cx.session:panes() do
+		if pane.block == "tern.canvas" and pane.tab == tab and not listed[pane.pane] then
+			schedule()
+			return
+		end
 	end
 	local layout = cx.session:layout(tab)
 	if not layout then return end
@@ -945,7 +1068,8 @@ refresh = function(cx: Cx)
 		target = upper_right(layout.root), dir = "right", ratio = saved_width(), focus = false,
 		view = view(mode, if mode == "history" then history_view(rows)
 			elseif mode == "todo" then todo_view(cx, agent)
-			elseif mode == "scratch" then ui.col({}) else servers_view()),
+			elseif mode == "servers" then servers_view() else ui.col({})),
+		dock = status_bar(agent),
 	})
 	if not pane then
 		cx:toast("error", "Could not open OMP History", err)
@@ -954,15 +1078,6 @@ refresh = function(cx: Cx)
 	mounted[tab] = true
 	shown = { tab = tab, pane = pane, width = layout_share(cx, tab, pane) }
 	request_view(cx, pane, tab, mode, agent, target, rows, true)
-end
-
-local function schedule()
-	if queued then return end
-	queued = true
-	tern.timer(120, function(cx: Cx?)
-		queued = false
-		if cx then refresh(cx) end
-	end)
 end
 
 local function toggle(cx: Cx)
@@ -981,6 +1096,8 @@ local function toggle(cx: Cx)
 		end
 		shown = nil
 		server_state = nil
+		change_state = nil
+		dock_key = nil
 		table.clear(mounted)
 		table.clear(scratches)
 	else
@@ -1055,7 +1172,10 @@ end)
 tern.on("tab_closed", function(event: { tab: number })
 	mounted[event.tab] = nil
 	preferred[event.tab] = nil
-	selected[event.tab] = nil
+	if selected[event.tab] then
+		selected[event.tab] = nil
+		save_views()
+	end
 	scratches[event.tab] = nil
 	work[event.tab] = nil
 end)
@@ -1064,6 +1184,21 @@ end)
 local function refocus(cx: Cx, tab: number)
 	local pane = work[tab]
 	if pane and cx.session:tab_of(pane) == tab then cx.layout:focus(pane) end
+end
+
+local function send_task(cx: Cx, tab: number, state: Scratch, version: number?, line: number?)
+	local agent = source(cx, tab, nil)
+	if not agent then cx:toast("error", "No OMP session in this tab"); return end
+	local scan = state.scan
+	if not scan or version ~= state.version then return end
+	for _, task in scan.open do
+		if task.line == line then
+			-- ask raises while another prompt is still queued, or when this omp can't take one.
+			local sent, err = pcall(function() cx.agents:ask(agent.pane, task.label) end)
+			if not sent then cx:toast("error", "Could not send to OMP", tostring(err)) end
+			return
+		end
+	end
 end
 
 tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
@@ -1075,9 +1210,13 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 	elseif event.act == "focus-omp" then
 		local agent = source(cx, tab, cx.session:focused())
 		if agent then cx.layout:focus(agent.pane) end
-	elseif event.act == "select-history" or event.act == "select-todo" or event.act == "select-servers"
-		or event.act == "select-scratch" then
+	elseif event.act == "stop-omp" then
+		local agent = source(cx, tab, nil)
+		if agent then cx.agents:interrupt(agent.pane) end
+		refocus(cx, tab)
+	elseif event.act:match("^select%-") then
 		selected[tab] = event.act:sub(8)
+		save_views()
 		server_state = nil
 		-- Scratch moves focus into its editor itself.
 		if selected[tab] ~= "scratch" then refocus(cx, tab) end
@@ -1092,9 +1231,28 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		-- Show deliberately focuses the server's output.
 		if handled and not event.act:match("^show%-output") then refocus(cx, tab) end
 		return handled
+	elseif selected[tab] == "changes" then
+		local state = change_state
+		if not state or state.pane ~= event.pane then return false end
+		if event.act == "open-git" then
+			cx.git:open(state.root):next(function(_pane, err, current)
+				if err and current then current:toast("error", "Could not open Git", err) end
+			end)
+			return true
+		end
+		local path = state.paths[tonumber(event.act:match("^open%-change%-(%d+)$")) or 0]
+		if not path then return false end
+		local full = state.root .. "/" .. path
+		if tern.fs.exists(full) then cx:open(full) else cx:toast("info", "That file is gone", path) end
 	elseif selected[tab] == "scratch" then
 		local state = scratches[tab]
-		return state ~= nil and state.sidebar == event.pane and scratch_action(cx, tab, state, event.act)
+		if not state or state.sidebar ~= event.pane then return false end
+		local version, line = event.act:match("^scratch%-send%-(%d+)%-(%d+)$")
+		if version then
+			send_task(cx, tab, state, tonumber(version), tonumber(line))
+			return true
+		end
+		return scratch_action(cx, tab, state, event.act)
 	else
 		return false
 	end
