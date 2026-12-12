@@ -99,17 +99,6 @@ def project_root(cwd):
     raise RuntimeError(git.stderr.strip() or "Could not resolve Git root.")
 
 
-def local_root(pane_id):
-    panes = tern_cli("inspect")["panes"]
-    pane = next((p for p in panes if p["pane"] == pane_id), None)
-    if not pane or not pane.get("cwd"):
-        raise RuntimeError("Focus a local terminal in a project.")
-    if any(hop.get("method") != "local" for hop in pane.get("identity", {}).get("hops", [])):
-        raise RuntimeError("Dev servers are listed for local panes only.")
-    cwd = Path(pane["cwd"]).resolve(strict=True)
-    return project_root(cwd)
-
-
 def stop(root, expected):
     if not any(all(row[key] == expected[key] for key in ("pid", "port", "birth"))
                for row in listeners(root, expected["pid"])):
@@ -148,8 +137,8 @@ def managed_listeners(rows, panes):
     return attach_panes(rows, owners, parents)
 
 
-def main(pane_id, action):
-    root = local_root(pane_id)
+def main(cwd, action):
+    root = project_root(Path(cwd).resolve(strict=True))
     if action == "root":
         return {"root": str(root)}
     if action == "stop":
@@ -168,6 +157,6 @@ if __name__ == "__main__":
         if sys.argv[1] == "--count":
             json.dump({"count": len(listeners(Path(sys.argv[2])))}, sys.stdout)
         else:
-            json.dump(main(int(sys.argv[1]), sys.argv[2]), sys.stdout)
+            json.dump(main(sys.argv[1], sys.argv[2]), sys.stdout)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         json.dump({"error": str(error)}, sys.stdout)

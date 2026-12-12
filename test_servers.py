@@ -24,11 +24,12 @@ class ServerTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 servers.project_root(root)
 
-    def test_remote_path_is_not_used_locally(self):
-        pane = {"pane": 42, "cwd": "/", "identity": {"hops": [{"method": "ssh"}]}}
-        with patch.object(servers, "tern_cli", return_value={"panes": [pane]}):
-            with self.assertRaisesRegex(RuntimeError, "local panes only"):
-                servers.local_root(42)
+    def test_stop_rechecks_the_current_project(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(servers, "stop") as stop, \
+             patch.object(json, "load", return_value={"root": "/other"}):
+            with self.assertRaisesRegex(RuntimeError, "project changed"):
+                servers.main(folder, "stop")
+            stop.assert_not_called()
 
     def test_scripts_use_project_manager_and_quote_names(self):
         with tempfile.TemporaryDirectory() as directory:

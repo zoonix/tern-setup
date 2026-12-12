@@ -68,6 +68,8 @@ assert(paste_prompts(cx, b, {'hello'}) and sent[1] == 2)
 sent = nil
 run_when_ready(cx, 1, 'npm run dev', true)
 assert(not sent and errorText == 'Server terminal is busy')
+assert(local_cwd(cx, 1) == '/one' and not local_cwd(cx, 2) and not local_cwd(cx, 99))
+assert(not local_host({kind='local', identity={hops={{method='local'}, {method='ssh'}}}}))
 project_root(cx, 2, function(_, root, err) errorText = err; assert(not root) end)
 assert(errorText == 'Focus a local terminal in a project.')
 close_scratch(cx, 9)

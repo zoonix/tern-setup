@@ -55,9 +55,25 @@ local function pane_host(cx: Cx, pane: number): ManagedHost?
 	return nil
 end
 
+local function local_host(host: ManagedHost?): boolean
+	if not host or host.kind ~= "local" then return false end
+	local hops = if host.identity then host.identity.hops else nil
+	if hops then
+		for _, hop in hops do
+			if hop.method ~= "local" then return false end
+		end
+	end
+	return true
+end
+
 local function is_local(cx: Cx, pane: number): boolean
-	local host = pane_host(cx, pane)
-	return host ~= nil and host.kind == "local"
+	return local_host(pane_host(cx, pane))
+end
+
+local function local_cwd(cx: Cx, pane: number?): string?
+	local info = if pane and is_local(cx, pane) then cx.session:pane(pane) else nil
+	if info and info.cwd and info.cwd:sub(1, 1) == "/" then return info.cwd end
+	return nil
 end
 
 local function failure(message: string): ServerData
@@ -305,7 +321,7 @@ local function refresh_project(cx: Cx, sidebar: number, target: number?, mode: s
 	if not p or p.sidebar ~= sidebar or p.target ~= target or p.cwd ~= cwd then
 		clear_project()
 		local host = pane_host(cx, target)
-		local on_device = host ~= nil and host.kind == "local"
+		local on_device = local_host(host)
 		local name = if on_device then "Local" elseif host then host.name else "Unknown host"
 		local fresh: Project = { sidebar = sidebar, target = target, cwd = cwd, root = cwd, host = name, is_local = on_device,
 			git_due = 0, servers_due = 0 }
@@ -419,9 +435,8 @@ end
 
 -- Never interpret a remote cwd as a local path. A failed Git lookup isn't necessarily a non-repo.
 local function project_root(cx: Cx, pane: number, done: (Cx, string?, string?) -> ())
-	local info = cx.session:pane(pane)
-	local cwd = if info then info.cwd else nil
-	if not cwd or cwd == "" or not is_local(cx, pane) then
+	local cwd = local_cwd(cx, pane)
+	if not cwd then
 		done(cx, nil, "Focus a local terminal in a project.")
 		return
 	end
@@ -431,8 +446,7 @@ local function project_root(cx: Cx, pane: number, done: (Cx, string?, string?) -
 		return
 	end
 	local function resolved(current: Cx, root: string?, err: string?)
-		local latest = current.session:pane(pane)
-		if not latest or latest.cwd ~= cwd or not is_local(current, pane) then
+		if local_cwd(current, pane) ~= cwd then
 			done(current, nil, "The project changed. Try again.")
 			return
 		end
@@ -442,7 +456,8 @@ local function project_root(cx: Cx, pane: number, done: (Cx, string?, string?) -
 	cx.git:repo(pane):next(function(repo, err, current)
 		if not current then return end
 		if repo then resolved(current, repo.root); return end
-		if not local_helper({ "/usr/bin/python3", "servers.py", tostring(pane), "root" }, "", function(latest, result)
+		if local_cwd(current, pane) ~= cwd then resolved(current, nil, err); return end
+		if not local_helper({ "/usr/bin/python3", "servers.py", cwd, "root" }, "", function(latest, result)
 			resolved(latest, result and result.root, (result and result.error) or err)
 		end) then resolved(current, nil, err) end
 	end)
@@ -1309,7 +1324,8 @@ local function scan_servers(cx: Cx, sidebar: number, target: number?, update: Up
 		server_state = { pane = sidebar, target = target, data = result }
 		update(current, servers_view(result))
 	end
-	if not target or not is_local(cx, target) then
+	local cwd = local_cwd(cx, target)
+	if not cwd then
 		show(cx, failure("Focus a local terminal in a project."))
 		return
 	end
@@ -1324,7 +1340,7 @@ local function scan_servers(cx: Cx, sidebar: number, target: number?, update: Up
 		table.insert(panes, tonumber(id) :: number)
 	end
 	scanning = true
-	if not local_helper({ "/usr/bin/python3", "servers.py", tostring(target), "scan" }, tern.json.encode(owned), show) then
+	if not local_helper({ "/usr/bin/python3", "servers.py", cwd, "scan" }, tern.json.encode(owned), show) then
 		show(cx, nil)
 	end
 end
@@ -1427,8 +1443,13 @@ local function server_action(cx: Cx, event: CanvasAction): boolean
 	n = tonumber(event.act:match("^stop%-server%-(%d+)$"))
 	server = if n then data.listeners[n] else nil
 	if not server then return false end
+	local cwd = local_cwd(cx, target)
+	if not cwd then
+		cx:toast("error", "Focus a local terminal in a project.")
+		return true
+	end
 	local input = tern.json.encode({ root = root, pid = server.pid, port = server.port, birth = server.birth })
-	local started = local_helper({ "/usr/bin/python3", "servers.py", tostring(target), "stop" }, input, function(current, result)
+	local started = local_helper({ "/usr/bin/python3", "servers.py", cwd, "stop" }, input, function(current, result)
 		if not result or result.error then
 			current:toast("error", "Could not stop server", result and result.error)
 		end
