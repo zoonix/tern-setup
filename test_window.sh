@@ -190,11 +190,78 @@ cx.prompt = function(_, opts)
     assert(opts.value == 'plan this')
     return {next=function(_, callback) callback('edited task',nil,cx) end}
 end
-click('history-task-' .. tern.sha256('plan\nthis'))
+local function action(message, name)
+    for _, item in message.p.actions do
+        if item.act:find('history-' .. name .. '-', 1, true) == 1 then return item.act end
+    end
+    error('Missing action: ' .. name)
+end
+local prompt = history_view(read_history(cx, a)).c[2]
+click(action(prompt, 'task'))
 read('notes', nil, cx)
 assert(appended[1] == scratch_path('/one') and appended[2] == '\n- [ ] edited task\n')
 saved(true,nil,cx)
 assert(toast == 'success')
+sent = nil
+surface.main.c[1].p.text = 'existing draft'
+click(action(prompt, 'reuse'))
+assert(not sent and errorText == "OMP's prompt has a draft")
+surface.main.c[1].p.text = ''
+click(action(prompt, 'reuse'))
+assert(sent[1] == 1 and sent[2] == '\27[200~plan\nthis\27[201~' and focused == 1)
+local long = string.rep('a', READER_BYTES - 1) .. '界\n- [ ] Find.Me'
+local messages = {{role='user',text='find.me'}, {role='assistant',text='findXme'}, {role='assistant',text=long}}
+cx.agents.transcript = function(_, pane, opts)
+    assert(pane == 1 and opts.last == 1000)
+    return messages
+end
+local old_refresh = refresh
+local rendered
+refresh = function() rendered = history_view({}).c end
+cx.prompt = function() return {next=function(_, cb) cb(' FIND.me ', nil, cx) end} end
+click('history-search')
+assert(#history.results == 2 and rendered[3].c[1]:find('Find.Me',1,true) and rendered[4].c[1] == 'find.me')
+click(action(rendered[3], 'copy'))
+assert(copied == long)
+click(action(rendered[3], 'note'))
+read('notes\n',nil,cx)
+assert(appended[2]:find('> - [ ] Find.Me', 1, true) and #scan_scratch(appended[2]).open == 0)
+saved(true,nil,cx)
+click(action(rendered[3], 'expand'))
+local tail = rendered[2].c[1]
+assert(tail == '界\n- [ ] Find.Me')
+click('history-prev')
+assert(rendered[2].c[1] .. tail == long)
+click('history-back')
+assert(rendered[4].c[1] == 'find.me')
+click('history-clear')
+assert(not history.results and not history.query)
+local many = {}
+for i = 1, 45 do many[i] = {role='user', text='query ' .. i} end
+history.results = search_history(many, 'query')
+click('page-next')
+assert(rendered[4].c[1] == 'query 5' and rendered[#rendered].c[1] == 'query 1')
+click('history-clear')
+assert(#search_history(many, 'not present') == 0)
+history = new_history(0)
+cx.agents.transcript = function() return {} end
+history_view(read_history(cx, a))
+local resumed = string.rep('hello ', 200)
+refresh = function(current) rendered = history_view(read_history(current,a)).c end
+timers[#timers](cx)
+assert(rendered[2].k == 'empty')
+cx.agents.transcript = function() return {{role='user',text=resumed}} end
+timers[#timers](cx)
+assert(#rendered[2].c[1] < #resumed)
+click(action(rendered[2], 'expand'))
+assert(rendered[2].c[1] == resumed)
+local reuse = action(rendered[2], 'reuse')
+sent = nil
+preferred[1] = 2
+click(reuse)
+assert(not sent)
+preferred[1] = 1
+refresh = old_refresh
 local opened
 cx.board = {boards=function() return {next=function(_, callback)
     callback({{path='/one/TODO.md'}, {path='/one-other/TODO.md'}},nil,cx)

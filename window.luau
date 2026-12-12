@@ -964,9 +964,50 @@ local function source(cx: Cx, tab: number, focused: number?, choices: { PickItem
 	return last or first
 end
 
+type HistoryMessage = { text: string, prompt: boolean, match: number? }
+type History = {
+	pane: number, query: string?, results: { HistoryMessage }?, visible: { [string]: HistoryMessage },
+	expanded: HistoryMessage?, page: number,
+}
+local function new_history(pane: number): History
+	return { pane = pane, visible = {}, page = 0 }
+end
+local history = new_history(0)
+
+-- Search once per query, not on each focus, timestamp or agent update.
+local function search_history(messages: { AgentMessage }, query: string): { HistoryMessage }
+	local matches = {}
+	local needle = query:lower()
+	for i = #messages, 1, -1 do
+		local message = messages[i]
+		local at = message.text:lower():find(needle, 1, true)
+		if at and message.text ~= "" then
+			table.insert(matches, { text = message.text, prompt = message.role == "user", match = at })
+		end
+	end
+	return matches
+end
+
 local function read_history(cx: Cx, agent: AgentBlock?): { Row }?
 	if not agent then return nil end
+	local opening = history.pane ~= agent.pane
+	if opening then history = new_history(agent.pane) end
+	if history.results or history.expanded then return {} end
 	local messages = cx.agents:transcript(agent.pane, { last = 60 })
+	-- An idle, resumed agent can appear before its transcript, with no later state event.
+	if opening and #messages == 0 then
+		local state = history
+		local delay = 500
+		local function on_ready(current: Cx?)
+			if not current or state ~= history or state.results or next(state.visible) then return end
+			refresh(current)
+			if state == history and not next(state.visible) and delay < 4000 then
+				delay *= 2
+				tern.timer(delay, on_ready)
+			end
+		end
+		tern.timer(delay, on_ready)
+	end
 	local rows: { Row } = {}
 	local reply: string?, shown_reply = nil, false
 	local pending = agent.state ~= "idle"
@@ -1113,68 +1154,110 @@ local function set_dock(cx: Cx, sidebar: number, agent: AgentBlock?)
 	cx.canvas:set(sidebar, { dock = status_bar(agent) })
 end
 
--- Prompts and the reply are omp's own chat messages, newest first.
-local function message_actions(text: string)
-	return {
-		{ act = "copy" },
-		{ act = "history-task-" .. tern.sha256(text), icon = "plus", title = "Save as Scratch task" },
-	}
+local function append_message(cx: Cx, root: string, content: string, kind: string)
+	local path = scratch_path(root)
+	local function append(after: Cx)
+		after.docs:read(path):next(function(live, err, ready)
+			if not ready then return end
+			if not live then ready:toast("error", "Could not read Scratch", err); return end
+			local prefix = if live == "" or live:sub(-1) == "\n" then "" else "\n"
+			ready.docs:append(path, prefix .. content .. "\n"):next(function(result, failure, updated)
+				if not updated then return end
+				if not result then updated:toast("error", "Could not add " .. kind, failure); return end
+				updated.docs:save(path):next(function(saved, problem, final)
+					if not final then return end
+					if saved then final:toast("success", "Saved " .. kind .. " to Scratch", root)
+					else final:toast("error", "Could not save Scratch", problem) end
+				end)
+			end)
+		end)
+	end
+	if canonical and tern.fs.exists(path) then append(cx) else prepare_scratch(cx, root, append) end
 end
 
-local function save_message(cx: Cx, tab: number, digest: string)
-	local agent = source(cx, tab, nil)
-	if not agent or preferred[tab] ~= agent.pane then return end
-	local rows = read_history(cx, agent)
-	if not rows then return end
-	local message: string? = nil
-	for _, row in rows do
-		if tern.sha256(row.prompt) == digest then message = row.prompt; break end
-		if row.reply and tern.sha256(row.reply) == digest then message = row.reply; break end
-	end
-	if not message then cx:toast("info", "History changed. Select the message again."); return end
-	local value = message:gsub("%s+", " "):match("^%s*(.-)%s*$")
+local function save_message(cx: Cx, agent: AgentBlock, message: HistoryMessage, task: boolean)
 	project_root(cx, agent.pane, function(current, root, reason)
 		if not root then current:toast("error", "Could not find the agent's project", reason); return end
+		if not task then
+			-- Quote every line so sample checklists never become actionable tasks.
+			local author = if message.prompt then "You" else "OMP"
+			local body = message.text:gsub("\r\n?", "\n"):gsub("\n", "\n> ")
+			append_message(current, root, `> **{author}**\n> {body}`, "note")
+			return
+		end
+		local value = message.text:gsub("%s+", " "):match("^%s*(.-)%s*$")
 		current:prompt({ placeholder = "Scratch task", value = value, action = "add" }):next(function(text, _, latest)
 			local label = if text then text:gsub("%c", " "):match("^%s*(.-)%s*$") else nil
-			if not latest or not label or label == "" then return end
-			local function append(after: Cx)
-				local path = scratch_path(root)
-				after.docs:read(path):next(function(live, err, ready)
-					if not ready then return end
-					if not live then ready:toast("error", "Could not read Scratch", err); return end
-					local prefix = if live == "" or live:sub(-1) == "\n" then "" else "\n"
-					ready.docs:append(path, prefix .. "- [ ] " .. label .. "\n"):next(function(result, failure, updated)
-						if not updated then return end
-						if not result then updated:toast("error", "Could not add task", failure); return end
-						updated.docs:save(path):next(function(saved, problem, final)
-							if not final then return end
-							if saved then final:toast("success", "Saved task to Scratch", root)
-							else final:toast("error", "Could not save Scratch", problem) end
-						end)
-					end)
-				end)
-			end
-			if canonical and tern.fs.exists(scratch_path(root)) then append(latest)
-			else prepare_scratch(latest, root, append) end
+			if latest and label and label ~= "" then append_message(latest, root, "- [ ] " .. label, "task") end
 		end)
 	end)
 end
 
+-- Stay under the canvas byte limit even when JSON escapes every character.
+local READER_BYTES = 24000
+local function history_message(message: HistoryMessage, time: any): Node
+	local text, prompt = message.text, message.prompt
+	local id = `{history.pane}-{if prompt then "p" else "r"}-{tern.sha256(text)}`
+	history.visible[id] = message
+	local actions = {
+		{ act = "history-copy-" .. id, icon = "copy", title = "Copy full text" },
+		{ act = "history-note-" .. id, icon = "file", title = "Save as Scratch note" },
+		{ act = "history-task-" .. id, icon = "plus", title = "Save as Scratch task" },
+	}
+	if prompt then
+		table.insert(actions, { act = "history-reuse-" .. id, icon = "arrow-left", title = "Reuse in OMP without sending" })
+	end
+	local part = text
+	if history.expanded then
+		local first = utf8.offset(text, 0, history.page * READER_BYTES + 1) or 1
+		local last = utf8.offset(text, 0, math.min(#text, (history.page + 1) * READER_BYTES) + 1) or #text + 1
+		part = text:sub(first, last - 1)
+	else
+		local limit = if message.match then 600 elseif prompt then 1000 else 8000
+		if #text > limit then
+			local start = math.max(1, (message.match or 1) - 100)
+			local first = utf8.offset(text, 0, start) or 1
+			part = (if first > 1 then "…" else "") .. clip(text:sub(first, first + limit + 3), limit)
+			table.insert(actions, { act = "history-expand-" .. id, icon = "expand", title = "Read full message" })
+		end
+	end
+	return ui.node("message", {
+		side = if prompt then "end" else nil, author = if prompt then nil else "omp",
+		time = if type(time) == "string" then time else nil, actions = actions,
+		reveal = if prompt then nil else "always",
+	}, { if prompt or message.match or #text > READER_BYTES then ui.text(part) else ui.md(part) })
+end
+
 local function history_view(rows: { Row }?, times: { any }?): Node
+	table.clear(history.visible)
 	if not rows then return no_session() end
-	local children = {}
-	if #rows == 0 then table.insert(children, ui.node("empty", { icon = "message", title = "No prompts yet" })) end
-	for i, row in rows do
-		local time = times and times[i]
-		table.insert(children, ui.node("message", {
-			side = "end", time = if type(time) == "string" then time else nil, actions = message_actions(row.prompt),
-		}, { ui.text(clip(row.prompt, 1000)) }))
-		local reply = row.reply
-		if reply then
-			table.insert(children, ui.node("message", {
-				author = "omp", actions = message_actions(reply), reveal = "always",
-			}, { ui.md(clip(reply, 8000)) }))
+	local expanded = history.expanded
+	if expanded then
+		local controls = { button("Back", "history-back") }
+		local pages = math.ceil(#expanded.text / READER_BYTES)
+		if pages > 1 then
+			table.insert(controls, button("Previous", "history-prev", { disabled = history.page == 0 }))
+			table.insert(controls, ui.text(`{history.page + 1}/{pages}`))
+			table.insert(controls, button("Next", "history-next", { disabled = history.page + 1 >= pages }))
+		end
+		return ui.col({ ui.row(controls), history_message(expanded, nil) })
+	end
+	local results = history.results
+	local tools = { button("Search", "history-search", { icon = "search", title = "Search the latest 1,000 messages" }) }
+	if results then table.insert(tools, button("Clear", "history-clear")) end
+	local children = { ui.row(tools) }
+	if results then
+		local count = if #results == 1 then "1 match" else `{#results} matches`
+		table.insert(children, ui.text(`{count} · {clip(history.query or "", 64)}`))
+		pagination(children, #results)
+		for i = offset + 1, math.min(#results, offset + PAGE) do
+			table.insert(children, history_message(results[i], nil))
+		end
+	else
+		if #rows == 0 then table.insert(children, ui.node("empty", { icon = "message", title = "No prompts yet" })) end
+		for i, row in rows do
+			table.insert(children, history_message({ text = row.prompt, prompt = true }, times and times[i]))
+			if row.reply then table.insert(children, history_message({ text = row.reply, prompt = false }, nil)) end
 		end
 	end
 	return ui.col(children)
@@ -1748,6 +1831,9 @@ refresh = function(cx: Cx)
 	end
 	local mode = selected[tab] or "history"
 	local context = if agent and (mode == "history" or mode == "todo") then agent.pane else target
+	if (mode ~= "history" or not agent) and history.pane ~= 0 then
+		history = new_history(0)
+	end
 	local rows = if mode == "history" then read_history(cx, agent) else nil
 	local info = if target then cx.session:pane(target) else nil
 	local next_scope = `{tab}:{sidebar}:{mode}:{target}:{if agent then agent.pane else 0}:{if info then info.cwd else ""}`
@@ -1810,6 +1896,7 @@ local function toggle(cx: Cx)
 		clear_project()
 		remember_width(cx)
 		tern.kv.set("enabled", false)
+		history = new_history(0)
 		poll_view(nil)
 		for _, canvas in cx.canvas:list() do
 			if canvas.owner == OWNER then
@@ -1954,10 +2041,10 @@ local function refocus(cx: Cx, tab: number)
 	if pane and cx.session:tab_of(pane) == tab then cx.layout:focus(pane) end
 end
 
--- Submits prompts or slash commands to the tab's omp session by pasting each into its prompt; false when it can't.
+-- Paste into an empty composer. History reuse omits the final Enter.
 -- `cx.agents:ask` won't do: a slash command starts no turn, so Tern keeps it as the pending prompt and refuses
 -- every later one.
-local function paste_prompts(cx: Cx, agent: AgentBlock, prompts: { string }): boolean
+local function paste_prompts(cx: Cx, agent: AgentBlock, prompts: { string }, draft_only: boolean?): boolean
 	local tab = cx.session:tab_of(agent.pane)
 	if not tab or preferred[tab] ~= agent.pane then
 		cx:toast("error", "OMP session changed. Try again.")
@@ -1976,10 +2063,55 @@ local function paste_prompts(cx: Cx, agent: AgentBlock, prompts: { string }): bo
 	local keys = {}
 	for _, prompt in prompts do
 		-- Bracketed, so the text lands whole; control characters could end the paste early.
-		table.insert(keys, "\27[200~" .. (prompt:gsub("%c", " ")) .. "\27[201~\r")
+		local text = if draft_only then prompt:gsub("\r\n?", "\n"):gsub("[%z\1-\8\11-\31\127]", " ") else prompt:gsub("%c", " ")
+		table.insert(keys, "\27[200~" .. text .. "\27[201~" .. (if draft_only then "" else "\r"))
 	end
 	cx:run(agent.pane, table.concat(keys))
 	return true
+end
+
+local function history_action(cx: Cx, tab: number, act: string)
+	local agent = source(cx, tab, nil)
+	if not agent or preferred[tab] ~= agent.pane or history.pane ~= agent.pane then return end
+	if act == "history-search" then
+		local state = history
+		cx:prompt({ placeholder = "Search prompts and replies", value = state.query, icon = "search", action = "search" }):next(function(input, _, current)
+			if not current or not input or history ~= state or preferred[tab] ~= agent.pane
+				or current.session:tab_of(agent.pane) ~= tab then return end
+			local query = input:match("^%s*(.-)%s*$") or ""
+			state.query = if query ~= "" then query else nil
+			state.results = if query ~= "" then search_history(current.agents:transcript(agent.pane, { last = 1000 }), query) else nil
+			offset = 0
+			refresh(current)
+		end)
+		return
+	elseif act == "history-clear" then
+		history.query, history.results, offset = nil, nil, 0
+	elseif act == "history-back" then
+		history.expanded = nil
+	elseif act == "history-next" or act == "history-prev" then
+		local expanded = history.expanded
+		if not expanded then return end
+		history.page = math.clamp(history.page + (if act == "history-next" then 1 else -1), 0, math.ceil(#expanded.text / READER_BYTES) - 1)
+	else
+		local action, id = act:match("^history%-(%a+)%-(.+)$")
+		local message = if id then history.visible[id] else nil
+		if not message then cx:toast("info", "History changed. Select the message again."); return end
+		if action == "expand" then
+			history.expanded = message
+			history.page = math.floor(((message.match or 1) - 1) / READER_BYTES)
+		elseif action == "copy" then
+			cx:copy(message.text)
+			return
+		elseif action == "reuse" and message.prompt then
+			if paste_prompts(cx, agent, { message.text }, true) then focus_agent(cx, agent.pane) end
+			return
+		elseif action == "task" or action == "note" then
+			save_message(cx, agent, message, action == "task")
+			return
+		else return end
+	end
+	refresh(cx)
 end
 
 local function confirm_tasks(cx: Cx, agent: AgentBlock, expected: { [string]: boolean })
@@ -2134,8 +2266,8 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		else
 			refresh(cx)
 		end
-	elseif event.act:match("^history%-task%-") and (selected[tab] or "history") == "history" then
-		save_message(cx, tab, event.act:sub(#"history-task-" + 1))
+	elseif event.act:match("^history%-") and (selected[tab] or "history") == "history" then
+		history_action(cx, tab, event.act)
 	elseif event.act == "new-agent" then
 		refocus(cx, tab)
 		cx:command("new_agent_block")
