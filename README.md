@@ -10,9 +10,11 @@ OMP Sidebar adds a resizable right-hand pane to Tern and leaves the built-in Fil
 
 A bar along the bottom shows in every view whether the tab’s OMP session is working, idle, or waiting for you, and its model. **Stop** interrupts the current turn and **Focus** jumps to the session. Each tab remembers its selected view across reloads and restarts.
 
-The scratch pad autosaves to `scratch.md` in the Git root (or the project folder outside Git). New pads are listed in the repository’s `.git/info/exclude` without touching `.gitignore`. Switching away or hiding the sidebar saves and closes the editor.
+Scratch autosaves outside the checkout, in Tern’s `plugin-data/omp-sidebar/scratch/<project-hash>/scratch.md`, keyed by the local Git root or folder. These are ordinary local files, not encrypted. In an empty pad, **Import scratch.md** copies the original project note without changing it. If you move a project, its old pad stays under the previous path’s hash. Switching away or hiding the sidebar saves and closes the editor.
 
-Clicking the sidebar hands focus back to the pane you were working in, so the Files pane stays on your project.
+Click the project name in the bottom bar to choose an OMP session in the tab. Scratch only exchanges tasks with a session in the same local project. If OMP hides its checklist, **To OMP** asks before sending without duplicate checks. A sent update is confirmed only when the checklist shows it. Use **Previous** and **Next** for long lists.
+
+The Scratch editor lives in Tern’s data folder, so Files may follow it there while you edit. Focus your terminal to return to the project. Scratch, Changes, Servers and external editor launchers require a local project.
 
 ## Install
 
@@ -41,7 +43,8 @@ Check the Lua against the API your Tern ships, and run the helper tests. [`luau-
 ```sh
 tern plugin types .
 luau-lsp analyze --platform=standard --definitions=@tern=tern.d.luau window.luau
-python3 -m unittest test_servers
+python3 -m unittest test_servers test_prompt_times
+./test_window.sh  # requires the standalone luau interpreter
 ```
 
 `tern.d.luau` is generated per Tern version and is Git-ignored.

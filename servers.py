@@ -69,7 +69,7 @@ def listeners(root, pid=None):
             commands[process] = value
         elif tag == "n" and commands.get(process, "").lower() not in AGENTS:
             port = value.rsplit(":", 1)[-1]
-            if port.isdecimal() and 0 < int(port) < 49152:
+            if port.isdecimal() and 0 < int(port) <= 65535:
                 pairs.add((int(port), process))
     if not pairs:
         return []
@@ -88,6 +88,17 @@ def tern_cli(*args):
     return json.loads(output(tern, *args, "--json"))
 
 
+def project_root(cwd):
+    git = subprocess.run(["/usr/bin/git", "-C", cwd, "rev-parse", "--show-toplevel"],
+                         capture_output=True, text=True, timeout=3, env={**os.environ, "LC_ALL": "C"})
+    if not git.returncode:
+        return Path(git.stdout.removesuffix("\n")).resolve(strict=True)
+    if git.stderr.startswith("fatal: not a git repository") and not any(
+            os.path.lexists(folder / ".git") for folder in (cwd, *cwd.parents)):
+        return cwd
+    raise RuntimeError(git.stderr.strip() or "Could not resolve Git root.")
+
+
 def local_root(pane_id):
     panes = tern_cli("inspect")["panes"]
     pane = next((p for p in panes if p["pane"] == pane_id), None)
@@ -96,9 +107,7 @@ def local_root(pane_id):
     if any(hop.get("method") != "local" for hop in pane.get("identity", {}).get("hops", [])):
         raise RuntimeError("Dev servers are listed for local panes only.")
     cwd = Path(pane["cwd"]).resolve(strict=True)
-    git = subprocess.run(["/usr/bin/git", "-C", cwd, "rev-parse", "--show-toplevel"],
-                         capture_output=True, text=True, timeout=3)
-    return Path(git.stdout.strip()).resolve() if git.returncode == 0 else cwd
+    return project_root(cwd)
 
 
 def stop(root, expected):
@@ -141,6 +150,8 @@ def managed_listeners(rows, panes):
 
 def main(pane_id, action):
     root = local_root(pane_id)
+    if action == "root":
+        return {"root": str(root)}
     if action == "stop":
         expected = json.load(sys.stdin)
         if str(root) != expected["root"]:

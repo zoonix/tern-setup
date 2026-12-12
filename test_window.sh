@@ -1,0 +1,91 @@
+#!/bin/sh
+# Exercise the plugin's private functions in one Luau chunk without touching a live window.
+set -eu
+file=$(mktemp)
+trap 'rm -f "$file"' EXIT
+cat > "$file" <<'LUA'
+local events, store, timers = {}, {}, {}
+local function ignore() end
+local function node(k, p, c) return { k = k, p = p, c = c } end
+local ui = { node = node, col = function(c) return node('col', nil, c) end,
+    row = function(c) return node('row', nil, c) end, text = tostring, rule = tostring,
+    button = function(label, p) return node('button', p) end, badge = tostring, span = tostring }
+local tern = { ui = ui, plugin = { data = '/plugin-data' }, chrome = { widget = ignore },
+    command = ignore, on = function(name, fn) events[name] = fn end,
+    timer = function(_, fn) table.insert(timers, fn) end, now = function() return 0 end,
+    sha256 = function(s) return tostring(#s) end,
+    kv = { get = function(k) return store[k] end, set = function(k,v) store[k] = v end } }
+LUA
+cat window.luau >> "$file"
+printf '\n' >> "$file"
+cat >> "$file" <<'LUA'
+local pad = scan_scratch('```md\n- [ ] example\n- [x] example\n```\n- [ ] real\r\n- [X] finished')
+assert(#pad.open == 1 and pad.open[1].label == 'real' and pad.count == 1 and pad.done[6])
+assert(quoted('say "hello" \\ path') == '"say \\"hello\\" \\\\ path"')
+assert(scratch_path('/repo') ~= '/repo/scratch.md')
+selected[1] = 'todo'; save_view(1)
+selected[2] = 'servers'; save_view(2)
+selected = {}; load_view(1); load_view(2)
+assert(selected[1] == 'todo' and selected[2] == 'servers')
+local files = {}
+for i = 1, 1000 do files[i] = {path = 'file' .. i, unstaged = 'modified'} end
+local status = { conflicts = {}, staged = {{path = 'index'}}, unstaged = files }
+local _, paths = changes_view(status)
+assert(#paths == PAGE and paths[1] == 'index')
+offset = PAGE
+_, paths = changes_view(status)
+assert(paths[1] == 'file' .. PAGE and #paths == PAGE)
+offset = 0
+local a, b = { pane = 1, command = 'omp', cwd = '/one' }, { pane = 2, command = 'omp', cwd = '/two' }
+local sent, errorText, surface, saved, read, appended, toast
+local cx
+cx = {
+    agents = { list = function() return {a,b} end },
+    hosts = { list = function() return {{kind='local',panes={1}}, {kind='remote',panes={2}}} end },
+    session = { tab_of = function() return 1 end, layout = ignore,
+        surface = function() return surface end,
+        pane = function(_, id) return {cwd = '/one', path = '/note', at_prompt = false, running = {line='unrelated'}} end },
+    run = function(_, pane, text) sent = {pane, text} end,
+    toast = function(_, level, text) toast = level; errorText = text end,
+    docs = { read = function() return {next = function(_, fn) read = fn end} end,
+        save = function() return {next = function(_, fn) saved = fn end} end,
+        append = function(_, path, text)
+            appended = {path, text}
+            return {next=function(_, fn) fn({}, nil, cx) end}
+        end },
+    canvas = {set = ignore}, layout = {close = function() error('closed after failed save') end},
+}
+preferred[1] = 2
+assert(source(cx, 1, nil) == b and source(cx, 1, 1) == a)
+assert(not paste_prompts(cx, a, {'wrong destination'}) and not sent)
+assert(omp_phases(cx, 1) == nil)
+surface = {main = {k='editor', p={sendable=true, text='draft'}}}
+assert(not paste_prompts(cx, b, {'do not overwrite'}) and not sent)
+surface.main.p.text = ''
+assert(paste_prompts(cx, b, {'hello'}) and sent[1] == 2)
+sent = nil
+run_when_ready(cx, 1, 'npm run dev', true)
+assert(not sent and errorText == 'Server terminal is busy')
+project_root(cx, 2, function(_, root, err) errorText = err; assert(not root) end)
+assert(errorText == 'Focus a local terminal in a project.')
+close_scratch(cx, 9)
+saved(false, 'disk full', cx)
+assert(errorText == 'Could not save the scratch pad')
+local state = {root='/one', sidebar=9, tasks=true, version=0}
+scratches[1] = state; selected[1] = 'scratch'
+set_scratch(state, '- [ ] first')
+scratch_action(cx, 1, state, 'scratch-check-' .. state.version .. '-1')
+read('external change', nil, cx)
+assert(state.text == 'external change' and not appended)
+scratch_action(cx, 1, state, 'scratch-append', '- [ ] second')
+read('new typing', nil, cx)
+assert(appended[1] == scratch_path('/one') and appended[2] == '\n- [ ] second\n')
+read_scratch(cx, 1, state); scratches[1] = nil
+read('stale', nil, cx); assert(state.text == 'new typing' .. appended[2])
+confirm_tasks(cx, a, {hello=false}); assert(toast == 'info')
+table.remove(timers)(cx); assert(toast == 'info')
+surface.main = {k='checklist',p={phases={{items={{text='Hello',status='pending'}}}}}}
+table.remove(timers)(cx); assert(toast == 'success')
+print('Window regression checks passed')
+LUA
+luau "$file"

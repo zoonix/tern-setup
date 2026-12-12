@@ -9,6 +9,27 @@ import servers
 
 
 class ServerTests(unittest.TestCase):
+    def test_high_ports_and_invalid_ports(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            sockets = "p13\ncnode\n" + "".join(f"n*:{p}\n" for p in (0, 49151, 49152, 65535, 65536))
+            with patch.object(servers, "output", side_effect=[sockets, f"p13\nn{root}\n", "13 today\n"]):
+                self.assertEqual([row["port"] for row in servers.listeners(root)], [49151, 49152, 65535])
+
+    def test_only_non_repositories_fall_back_to_the_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            self.assertEqual(servers.project_root(root), root)
+            (root / ".git").write_text("invalid")
+            with self.assertRaises(RuntimeError):
+                servers.project_root(root)
+
+    def test_remote_path_is_not_used_locally(self):
+        pane = {"pane": 42, "cwd": "/", "identity": {"hops": [{"method": "ssh"}]}}
+        with patch.object(servers, "tern_cli", return_value={"panes": [pane]}):
+            with self.assertRaisesRegex(RuntimeError, "local panes only"):
+                servers.local_root(42)
+
     def test_scripts_use_project_manager_and_quote_names(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

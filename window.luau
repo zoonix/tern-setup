@@ -16,25 +16,25 @@ local preferred: { [number]: number } = {}
 local shown: { tab: number, pane: number, width: number? }? = nil
 local queued = false
 local revision = 0
--- shortcut: views of tabs closed while Tern was not running stay in the store; prune if it ever grows.
+local scope = ""
+local todo_key = ""
+local scanning = false
+local changes_request = 0
 local selected: { [number]: string } = {}
-for id, mode in (tern.kv.get("views") or {}) :: { [string]: string } do
-	local tab = tonumber(id)
-	if tab then selected[tab] = mode end
-end
--- Tabs whose Scratch shows its task list. A project that holds a linked plugin reloads it on every pad save,
--- which would otherwise drop the list back to the pad.
 local listing: { [number]: boolean } = {}
-for id in (tern.kv.get("task-lists") or {}) :: { [string]: boolean } do
-	local tab = tonumber(id)
-	if tab then listing[tab] = true end
+local function load_view(tab: number)
+	if selected[tab] then return end
+	local id = tostring(tab)
+	local value = tern.kv.get("view:" .. id)
+	if value then
+		selected[tab], listing[tab] = value.mode, value.tasks
+	else
+		selected[tab] = (tern.kv.get("views") or {})[id] or "history"
+		listing[tab] = (tern.kv.get("task-lists") or {})[id]
+	end
 end
-local function save_views()
-	local views, lists = {}, {}
-	for tab, mode in selected do views[tostring(tab)] = mode end
-	for tab in listing do lists[tostring(tab)] = true end
-	tern.kv.set("views", views)
-	tern.kv.set("task-lists", lists)
+local function save_view(tab: number)
+	tern.kv.set("view:" .. tostring(tab), { mode = selected[tab], tasks = listing[tab] == true })
 end
 local dock_key: string? = nil
 local change_state: { pane: number, root: string, paths: { string } }? = nil
@@ -43,8 +43,14 @@ local poll: { mode: string, timer: TimerHandle }? = nil
 local refresh: (cx: Cx) -> ()
 local pending: { [number]: boolean } = {}
 local work: { [number]: number } = {} -- the terminal or agent pane last focused in each tab
--- shortcut: a folder's Git root is cached for the window's life; a reload picks up a new `git init`.
-local roots: { [string]: string } = {}
+local roots: { [string]: { path: string, expires: number } } = {}
+
+local function is_local(cx: Cx, pane: number): boolean
+	for _, host in cx.hosts:list() do
+		if table.find(host.panes, pane) then return host.kind == "local" end
+	end
+	return false
+end
 
 local function failure(message: string): ServerData
 	return { error = message, scripts = {}, listeners = {}, managed = {} }
@@ -66,6 +72,24 @@ local function button(label: string, action: string, props: ButtonProps?): Node
 	p.size = "sm"
 	p.actions = { click = action }
 	return ui.button(label, p)
+end
+
+local function clip(text: string, limit: number): string
+	if #text <= limit then return text end
+	local boundary = utf8.offset(text, 0, limit + 1)
+	return string.sub(text, 1, (boundary or limit + 1) - 1) .. "…"
+end
+
+-- Keep both the row count and repeated labels within the canvas node and byte limits.
+local PAGE = 40
+local offset = 0
+local function pagination(children: { Node }, total: number)
+	if total <= PAGE and offset == 0 then return end
+	table.insert(children, ui.row({
+		button("Previous", "page-prev", { disabled = offset == 0 }),
+		ui.text(`{math.min(total, offset + 1)}–{math.min(total, offset + PAGE)} of {total}`),
+		button("Next", "page-next", { disabled = offset + PAGE >= total }),
+	}))
 end
 
 local function view(mode: string, body: Node): Node
@@ -119,10 +143,10 @@ local function composer_text(node: TspNode?): string?
 	return nil
 end
 
-local function omp_phases(cx: Cx, pane: number): { any }
-	local surface = cx.session:surface(pane, { root = "dock", nodes = 160 })
-	-- A rooted surface read returns the requested subtree as main, even for dock.
-	return (if type(surface) == "table" then checklist(surface.main) else nil) or {}
+local function omp_phases(cx: Cx, pane: number): { any }?
+	local surface = cx.session:surface(pane, { root = "dock", nodes = 400 })
+	-- OMP omits the checklist for both hidden and empty plans.
+	return if type(surface) == "table" then checklist(surface.main) else nil
 end
 
 -- One argument of an omp slash command, which reads `\` and `"` as escapes.
@@ -131,12 +155,12 @@ local function quoted(text: string): string
 end
 
 -- Rows rather than the native checklist, whose items take no clicks.
-local function todo_view(cx: Cx, agent: AgentBlock?): Node
+local function todo_view(agent: AgentBlock?, phases: { any }?): Node
 	if not agent then return no_session() end
-	local phases = omp_phases(cx, agent.pane)
 	local add = button("Add", "todo-add", { icon = "plus" })
-	if #phases == 0 then
-		return ui.node("empty", { icon = "list-checks", title = "No OMP todos yet" }, { add })
+	if not phases or #phases == 0 then
+		return ui.node("empty", { icon = "list-checks", title = if phases then "No OMP todos yet" else "No visible OMP checklist",
+			text = "Add a task or show the plan in OMP." }, { add })
 	end
 	local children: { Node } = {}
 	local total, closed = 0, 0
@@ -147,20 +171,23 @@ local function todo_view(cx: Cx, agent: AgentBlock?): Node
 			local text = if type(item.text) == "string" then item.text else ""
 			local settled = item.status == "done" or item.status == "dropped"
 			if settled then finished += 1 end
+			total += 1
+			if total <= offset or total > offset + PAGE then continue end
+			local label = clip(text, 160)
 			table.insert(rows, ui.row({
 				if settled then button("", "todo-noop", { icon = if item.status == "done" then "check" else "minus", disabled = true })
-					-- A name's text after `=` arrives as the action's value.
-					else button("", "todo-done=" .. text, { icon = "square", title = "Mark done", aria = "Mark done: " .. text }),
-				ui.text({ ui.span(text, if settled then "muted" elseif item.status == "active" then "strong" else nil) }),
+					else button("", "todo-done=" .. tern.sha256(text), { icon = "square", title = "Mark done", aria = "Mark done: " .. label }),
+				ui.text({ ui.span(label, if settled then "muted" elseif item.status == "active" then "strong" else nil) }),
 			}))
 		end
-		total += #rows
 		closed += finished
-		local title = if type(phase.title) == "string" then phase.title .. " " else ""
-		table.insert(children, ui.rule(`{title}{finished}/{#rows}`))
+		if #rows == 0 then continue end
+		local title = if type(phase.title) == "string" then clip(phase.title, 100) .. " " else ""
+		table.insert(children, ui.rule(`{title}{finished}/{#phase.items}`))
 		table.move(rows, 1, #rows, #children + 1, children)
 	end
 	table.insert(children, 1, ui.node("row", { justify = "between", align = "center" }, { ui.text(`{closed}/{total} done`), add }))
+	pagination(children, total)
 	return ui.col(children)
 end
 
@@ -188,7 +215,7 @@ local function servers_view(state: ServerData?): Node
 	local children = { ui.row({ ui.text("Dev servers"), button("Refresh", "servers-refresh") }) }
 	local function add(node: Node) children[#children + 1] = node end
 	if not state or state.error then
-		add(ui.text(state and state.error or "Looking for servers and scripts…"))
+		add(ui.text(clip(state and state.error or "Looking for servers and scripts…", 512)))
 		return ui.col(children)
 	end
 	add(ui.rule("Listening"))
@@ -198,22 +225,28 @@ local function servers_view(state: ServerData?): Node
 		by_pane[record.pane] = record
 		started[record.name] = true
 	end
+	local total = 0
+	local function visible(): boolean
+		total += 1
+		return total > offset and total <= offset + PAGE
+	end
 	for i, server in state.listeners do
-		local buttons = { button("Open", "open-server-" .. i), button("Stop", "stop-server-" .. i) }
 		local record = if server.pane then by_pane[server.pane] else nil
+		if record then listening[record.pane] = true end
+		if not visible() then continue end
+		local buttons = { button("Open", "open-server-" .. i), button("Stop", "stop-server-" .. i) }
 		if record then
-			listening[record.pane] = true
 			for _, control in managed_buttons(record) do buttons[#buttons + 1] = control end
 		end
 		add(ui.node("row", { role = "omp-sidebar-line" }, {
-			ui.row({ ui.badge(":" .. server.port, "success"), ui.text(if record then record.name else server.command) }),
+			ui.row({ ui.badge(":" .. server.port, "success"), ui.text(clip(if record then record.name else server.command, 160)) }),
 			ui.row(buttons),
 		}))
 	end
 	for _, record in state.managed do
-		if not listening[record.pane] then
+		if not listening[record.pane] and visible() then
 			add(ui.node("row", { role = "omp-sidebar-line" }, {
-				ui.text(record.name .. if pending[record.pane] then " · starting…" else " · not listening"),
+				ui.text(clip(record.name, 160) .. if pending[record.pane] then " · starting…" else " · not listening"),
 				ui.row(managed_buttons(record)),
 			}))
 		end
@@ -221,39 +254,79 @@ local function servers_view(state: ServerData?): Node
 	add(ui.rule("Scripts"))
 	if #state.scripts == 0 then add(ui.text("No package.json or composer.json scripts here.")) end
 	for i, script in state.scripts do
+		if not visible() then continue end
 		add(ui.node("row", { role = "omp-sidebar-line" }, {
-			ui.col({ ui.text(script.name), ui.node("text", { text = script.command, tone = "muted" }) }),
+			ui.col({ ui.text(clip(script.name, 160)), ui.node("text", { text = clip(script.command, 240), tone = "muted" }) }),
 			if started[script.name] then ui.text("Started") else button("Start", "start-script-" .. i),
 		}))
 	end
+	pagination(children, total)
 	return ui.col(children)
 end
 
--- Calls done with the pane's Git root, or its folder when it isn't a repository; false without a folder.
-local function project_root(cx: Cx, pane: number, done: (cx: Cx, root: string) -> ()): boolean
+-- Never interpret a remote cwd as a local path. A failed Git lookup isn't necessarily a non-repo.
+local function project_root(cx: Cx, pane: number, done: (Cx, string?, string?) -> ())
 	local info = cx.session:pane(pane)
 	local cwd = if info then info.cwd else nil
-	if not cwd or cwd == "" then return false end
-	local known = roots[cwd]
-	if known then
-		done(cx, known)
-		return true
+	if not cwd or cwd == "" or not is_local(cx, pane) then
+		done(cx, nil, "Focus a local terminal in a project.")
+		return
 	end
-	cx.git:repo(pane):next(function(repo, _err, current)
+	local known = roots[cwd]
+	if known and known.expires > tern.now() then
+		done(cx, known.path)
+		return
+	end
+	local function resolved(current: Cx, root: string?, err: string?)
+		local latest = current.session:pane(pane)
+		if not latest or latest.cwd ~= cwd or not is_local(current, pane) then
+			done(current, nil, "The project changed. Try again.")
+			return
+		end
+		if root then roots[cwd] = { path = root, expires = tern.now() + 30000 } end
+		done(current, root, err)
+	end
+	cx.git:repo(pane):next(function(repo, err, current)
 		if not current then return end
-		local root = if repo then repo.root else cwd
-		roots[cwd] = root
-		done(current, root)
+		if repo then resolved(current, repo.root); return end
+		if not local_helper({ "/usr/bin/python3", "servers.py", tostring(pane), "root" }, "", function(latest, result)
+			resolved(latest, result and result.root, (result and result.error) or err)
+		end) then resolved(current, nil, err) end
 	end)
-	return true
 end
 
--- Each project keeps its note at its root, so the Files pane stays on the project while you type.
-local SCRATCH_NAME = "scratch.md"
+local scratch_dir = tern.plugin.data .. "/scratch/"
+local preparing: { [string]: boolean } = {}
+local canonical = false
+local function scratch_path(root: string): string
+	return scratch_dir .. tern.sha256(root) .. "/scratch.md"
+end
 
-local function is_scratch(info: PaneInfo?): boolean
-	local path = if info and info.kind == "file" then info.path else nil
-	return path ~= nil and path:sub(-#SCRATCH_NAME - 1) == "/" .. SCRATCH_NAME
+-- Match Tern's canonical editor paths even when the data folder is reached through a symlink.
+local function prepare_scratch(cx: Cx, root: string, update: Update)
+	if preparing[root] then return end
+	preparing[root] = true
+	local ok = pcall(function()
+		tern.process.run({ "/bin/sh", "-c", [[
+umask 077
+cd "$TERN_PLUGIN_DATA" && mkdir -p "scratch/$1" && cd scratch &&
+    : >> "$1/scratch.md" && pwd -P
+]], "sh", tern.sha256(root) }, { timeout_ms = 5000 }, function(result: ProcessResult, current: Cx?)
+			preparing[root] = nil
+			if not current then return end
+			if result.status ~= 0 then
+				current:toast("error", "Could not prepare Scratch", result.stderr)
+				return
+			end
+			scratch_dir = result.stdout:gsub("\n$", "") .. "/"
+			canonical = true
+			refresh(current)
+		end)
+	end)
+	if not ok then
+		preparing[root] = nil
+		update(cx, ui.text("Could not prepare Scratch storage."))
+	end
 end
 
 local function file_pane(cx: Cx, path: string): PaneInfo?
@@ -263,7 +336,6 @@ local function file_pane(cx: Cx, path: string): PaneInfo?
 	return nil
 end
 
--- The split holding this sidebar's tab strip above another pane, and that pane.
 local function under_sidebar(cx: Cx, tab: number, sidebar: number): (TabTree?, number?)
 	local layout = cx.session:layout(tab)
 	if not layout then return nil, nil end
@@ -276,10 +348,12 @@ local function under_sidebar(cx: Cx, tab: number, sidebar: number): (TabTree?, n
 	return split, if split then split[2].pane else nil
 end
 
--- The scratch editor sitting directly under this sidebar's tab strip, or nil.
+-- Only manage our own editor, never a project's existing scratch.md.
 local function docked_scratch(cx: Cx, tab: number, sidebar: number): number?
 	local _, id = under_sidebar(cx, tab, sidebar)
-	return if id and is_scratch(cx.session:pane(id)) then id else nil
+	local info = if id then cx.session:pane(id) else nil
+	local path = if info and info.kind == "file" then info.path else nil
+	return if path and path:sub(1, #scratch_dir) == scratch_dir then id else nil
 end
 
 -- Saves first so the last keystrokes never wait on auto-save; a failed save keeps the editor open.
@@ -301,36 +375,19 @@ local function close_scratch(cx: Cx, pane: number, done: ((Cx, boolean) -> ())?)
 	end)
 end
 
--- Keeps the note out of Git through the repository's own exclude file, never its .gitignore.
-local function exclude_scratch(root: string)
-	pcall(function()
-		tern.process.run({ "/bin/sh", "-c", [[
-cd "$1" && f=$(git rev-parse --git-path info/exclude) || exit 0
-mkdir -p "$(dirname "$f")" && { grep -qxF "/$2" "$f" 2>/dev/null || printf '/%s\n' "$2" >> "$f"; }
-]], "sh", root, SCRATCH_NAME }, { timeout_ms = 5000 }, function() end)
-	end)
-end
-
 -- The scratch pad is Tern's own file editor (auto-save, undo, paste) docked under the tab strip.
 local function dock_scratch(cx: Cx, sidebar: number, tab: number, root: string, line: number?): number?
-	local path = root .. "/" .. SCRATCH_NAME
+	local path = scratch_path(root)
 	local docked = docked_scratch(cx, tab, sidebar)
 	local info = if docked then cx.session:pane(docked) else nil
 	if not info or info.path ~= path then
-		-- Another project's note: save and close it, then bring this project's.
-		if docked then close_scratch(cx, docked) end
+		-- Wait for a confirmed save before replacing the editor.
+		if docked then close_scratch(cx, docked); return nil end
 		local pane = file_pane(cx, path)
 		local id
 		if pane then
 			id = pane.pane
 		else
-			if not tern.fs.exists(path) then
-				if not pcall(tern.fs.write, path, "") then
-					cx:toast("error", "Could not create " .. SCRATCH_NAME, root)
-					return nil
-				end
-				exclude_scratch(root)
-			end
 			id = cx.docs:open(path, { how = "below", line = line })
 		end
 		if not cx.layout:move(id, sidebar, "down", { focus = true }) then
@@ -352,7 +409,7 @@ end
 type ScratchTask = { line: number, status: number, label: string }
 type ScratchScan = { lines: { string }, open: { ScratchTask }, done: { [number]: boolean }, count: number, fenced: { [number]: boolean } }
 type Scratch = {
-	root: string, sidebar: number, text: string?, scan: ScratchScan?, tasks: boolean,
+	root: string, sidebar: number, text: string?, scan: ScratchScan?, tasks: boolean, rendered: number?,
 	version: number, busy: boolean?, reading: boolean?, saving: boolean?, save_error: boolean?,
 	undo: { before: string, after: string }?,
 }
@@ -420,6 +477,9 @@ local function scratch_view(state: Scratch): Node
 			table.insert(controls, button(`Clear completed ({scan.count})`, "scratch-clear"))
 		end
 		table.insert(controls, add)
+		if state.text == "" and tern.fs.exists(state.root .. "/scratch.md") then
+			table.insert(controls, button("Import scratch.md", "scratch-import", { title = "Copy this project's scratch.md into the empty pad" }))
+		end
 	end
 	local undo = if state.undo then button("Undo", "scratch-undo") else nil
 	if undo and state.tasks then table.insert(controls, undo) end
@@ -428,16 +488,19 @@ local function scratch_view(state: Scratch): Node
 		table.insert(children, ui.text("Could not read the scratch pad."))
 	elseif state.tasks then
 		if #scan.open == 0 then table.insert(children, ui.text("No open tasks")) end
-		for _, task in scan.open do
+		for i = offset + 1, math.min(#scan.open, offset + PAGE) do
+			local task = scan.open[i]
 			local address = `{state.version}-{task.line}`
+			local label = clip(task.label, 160)
 			table.insert(children, ui.row({
 				button("", "scratch-check-" .. address, {
-					icon = "square", aria = "Complete: " .. task.label, title = "Complete task",
+					icon = "square", aria = "Complete: " .. label, title = "Complete task",
 				}),
-				button(task.label, "scratch-jump-" .. address, { variant = "quiet", title = task.label }),
-				button("", "scratch-send-" .. address, { icon = "send", title = "Send to OMP", aria = "Send to OMP: " .. task.label }),
+				button(label, "scratch-jump-" .. address, { variant = "quiet", title = label }),
+				button("", "scratch-send-" .. address, { icon = "send", title = "Send to OMP", aria = "Send to OMP: " .. label }),
 			}))
 		end
+		pagination(children, #scan.open)
 	else
 		local actions = { button("Turn into task", "scratch-convert") }
 		table.move(bridge, 1, #bridge, #actions + 1, actions)
@@ -463,11 +526,13 @@ local function read_scratch(cx: Cx, tab: number, state: Scratch)
 	if state.reading or state.busy then return end
 	state.reading = true
 	local version = state.version
-	local path = state.root .. "/" .. SCRATCH_NAME
+	local path = scratch_path(state.root)
 	cx.docs:read(path):next(function(text, _err, current)
 		state.reading = nil
 		if not current or scratches[tab] ~= state or state.busy or state.version ~= version or selected[tab] ~= "scratch"
 			or current.session:tab_of(state.sidebar) ~= tab then return end
+		if text and text == state.text then return end
+		state.rendered = revision
 		if text then
 			set_scratch(state, text)
 		else
@@ -482,7 +547,7 @@ local function scratch_action(cx: Cx, tab: number, state: Scratch, act: string, 
 	if not act:match("^scratch%-") then return false end
 	local scan, before = state.scan, state.text
 	if not scan or before == nil or state.busy then return true end
-	local path = state.root .. "/" .. SCRATCH_NAME
+	local path = scratch_path(state.root)
 	local side = state.sidebar
 	local docked = docked_scratch(cx, tab, side)
 	local function show(current: Cx)
@@ -493,7 +558,7 @@ local function scratch_action(cx: Cx, tab: number, state: Scratch, act: string, 
 	local function back(current: Cx, line: number?)
 		state.tasks = false
 		listing[tab] = nil
-		save_views()
+		save_view(tab)
 		show(current)
 		local pane = dock_scratch(current, side, tab, state.root, line)
 		if pane then current.layout:focus(pane) end
@@ -507,7 +572,7 @@ local function scratch_action(cx: Cx, tab: number, state: Scratch, act: string, 
 				or current.session:tab_of(side) ~= tab then return end
 			state.tasks = true
 			listing[tab] = true
-			save_views()
+			save_view(tab)
 			show(current)
 			read_scratch(current, tab, state)
 		end)
@@ -527,8 +592,20 @@ local function scratch_action(cx: Cx, tab: number, state: Scratch, act: string, 
 	local after: string?
 	local cursor: number?
 	local append: string?
+	if act == "scratch-import" and before == "" and not state.tasks then
+		state.busy = true
+		cx.docs:read(state.root .. "/scratch.md"):next(function(note, err, current)
+			state.busy = nil
+			if not current or scratches[tab] ~= state or selected[tab] ~= "scratch" then return end
+			if not note then current:toast("error", "Could not import scratch.md", err); return end
+			scratch_action(current, tab, state, "scratch-copy", note)
+		end)
+		return true
+	end
 	if act == "scratch-append" and text then
 		append = text
+	elseif act == "scratch-copy" and before == "" then
+		after = text
 	elseif act == "scratch-clear" and not state.tasks and scan.count > 0 then
 		local kept = {}
 		for i, text in scan.lines do
@@ -610,8 +687,8 @@ local function scratch_action(cx: Cx, tab: number, state: Scratch, act: string, 
 			end
 		end
 		-- A literal replacement fails rather than dropping new edits inside the snapshot.
-		if live == "" then
-			current.docs:write(path, replacement):next(changed)
+		if append or live == "" then
+			current.docs:append(path, replacement:sub(#live + 1)):next(changed)
 		else
 			current.docs:edit(path, { find = live, replace = replacement }):next(changed)
 		end
@@ -619,13 +696,7 @@ local function scratch_action(cx: Cx, tab: number, state: Scratch, act: string, 
 	return true
 end
 
-local function clip(text: string, limit: number): string
-	if #text <= limit then return text end
-	local boundary = utf8.offset(text, 0, limit + 1)
-	return string.sub(text, 1, (boundary or limit + 1) - 1) .. "…"
-end
-
-local function source(cx: Cx, tab: number, focused: number?): AgentBlock?
+local function source(cx: Cx, tab: number, focused: number?, choices: { PickItem }?): AgentBlock?
 	local first: AgentBlock?, last: AgentBlock?
 	for _, agent in cx.agents:list() do
 		if agent.state == "exited" or cx.session:tab_of(agent.pane) ~= tab then continue end
@@ -636,7 +707,10 @@ local function source(cx: Cx, tab: number, focused: number?): AgentBlock?
 		-- An agent listed without a command is a shell running omp; restored after a restart, its pane reports the shell.
 		if not pane or (program and pane.program ~= "omp" and pane.program ~= "oh-my-pi"
 			and program ~= "omp" and program ~= "oh-my-pi") then continue end
-		if agent.pane == focused then return agent end
+		if choices then
+			table.insert(choices, { label = agent.cwd, detail = `Pane {agent.pane} · {agent.state}`,
+				pane = agent.pane, current = preferred[tab] == agent.pane })
+		elseif agent.pane == focused then return agent end
 		first = first or agent
 		if agent.pane == preferred[tab] then last = agent end
 	end
@@ -675,14 +749,18 @@ local function status_bar(agent: AgentBlock?): Node
 	local state = STATES[agent.state]
 	local status = { ui.badge(state[1], state[2]) }
 	-- Unknown metadata is tern.json.null, not nil.
-	if type(agent.model) == "string" then table.insert(status, ui.node("text", { text = agent.model, tone = "muted" })) end
+	local folder = agent.cwd:match("[^/]+$") or agent.cwd
+	table.insert(status, button(clip(folder, 24), "choose-omp", {
+		title = clip(`Choose OMP session · {agent.cwd} · pane {agent.pane}`, 240), variant = "quiet",
+	}))
+	if type(agent.model) == "string" then table.insert(status, ui.node("text", { text = clip(agent.model, 48), tone = "muted" })) end
 	local controls = { button("Focus", "focus-omp") }
 	if agent.state == "working" then table.insert(controls, 1, button("Stop", "stop-omp", { icon = "stop" })) end
 	return ui.node("row", { justify = "between", align = "center" }, { ui.row(status), ui.row(controls) })
 end
 
 local function set_dock(cx: Cx, sidebar: number, agent: AgentBlock?)
-	local key = if agent then `{sidebar}:{agent.pane}:{agent.state}:{tostring(agent.model)}` else tostring(sidebar)
+	local key = if agent then `{sidebar}:{agent.pane}:{agent.cwd}:{agent.state}:{tostring(agent.model)}` else tostring(sidebar)
 	if key == dock_key then return end
 	dock_key = key
 	cx.canvas:set(sidebar, { dock = status_bar(agent) })
@@ -708,6 +786,8 @@ local function history_view(rows: { Row }?, times: { any }?): Node
 	return ui.col(children)
 end
 
+local history_cache: { key: string, times: { any }?, expires: number }? = nil
+local history_pending: string? = nil
 local function history_times(cx: Cx, agent: AgentBlock?, rows: { Row }?, update: Update, just_opened: boolean)
 	if not agent or not rows or #rows == 0 then
 		if not just_opened then update(cx, history_view(rows)) end
@@ -719,21 +799,32 @@ local function history_times(cx: Cx, agent: AgentBlock?, rows: { Row }?, update:
 		local text = row.prompt:gsub(utf8.char(0xF03E) .. "%s*#%d+", ""):gsub("%s+$", "")
 		hashes[i] = tern.sha256(text)
 	end
-	local request = revision
+	local key = tostring(agent.pane) .. ":" .. table.concat(hashes)
+	local cache = history_cache
+	if cache and cache.key == key and cache.expires > tern.now() then
+		update(cx, history_view(rows, cache.times))
+		return
+	end
+	if not just_opened then update(cx, history_view(rows)) end
+	if history_pending == key or not is_local(cx, agent.pane) then return end
+	history_pending = key
 	local started = pcall(function()
 		tern.process.run({ "/usr/bin/python3", "prompt-times.py", tostring(agent.pane) }, {
 			stdin = tern.json.encode(hashes), timeout_ms = 2500,
 		}, function(result: ProcessResult, current: Cx?)
-			if not current or request ~= revision then return end
+			if history_pending ~= key then return end
+			history_pending = nil
+			if not current then return end
 			local times
 			if result.status == 0 then
 				local ok, decoded = pcall(tern.json.decode, result.stdout)
 				if ok and type(decoded) == "table" then times = decoded end
 			end
-			update(current, history_view(rows, times))
+			history_cache = { key = key, times = times, expires = tern.now() + (if times and times[1] and type(times[1]) == "string" then 60000 else 3000) }
+			refresh(current)
 		end)
 	end)
-	if not started and not just_opened then update(cx, history_view(rows)) end
+	if not started then history_pending = nil end
 end
 
 local function upper_right(tree: TabTree): number
@@ -788,7 +879,7 @@ local function poll_view(mode: string?)
 	local current = poll
 	if current and current.mode == mode then return end
 	if current then current.timer:cancel(); poll = nil end
-	local delay = if mode then ({ todo = 1000, scratch = 1000, changes = 3000, servers = 5000 })[mode] else nil
+	local delay = if mode then ({ todo = 1000, scratch = 1000, changes = 10000, servers = 5000 })[mode] else nil
 	if not delay then return end
 	poll = { mode = mode :: string, timer = tern.timer(delay, function(cx: Cx?)
 		poll = nil
@@ -811,9 +902,11 @@ local function workspace_pane(cx: Cx, tab: number, focused: number?, agent: Agen
 end
 
 local function scan_servers(cx: Cx, sidebar: number, target: number?, update: Update)
+	if scanning then return end
 	local request = revision
 	local function show(current: Cx, data: ServerData?)
-		if request ~= revision then return end
+		scanning = false
+		if request ~= revision then refresh(current); return end
 		local result = data or failure("Could not read local dev servers.")
 		if result.root then
 			result.managed = {}
@@ -832,7 +925,7 @@ local function scan_servers(cx: Cx, sidebar: number, target: number?, update: Up
 		server_state = { pane = sidebar, target = target, data = result }
 		update(current, servers_view(result))
 	end
-	if not target then
+	if not target or not is_local(cx, target) then
 		show(cx, failure("Focus a local terminal in a project."))
 		return
 	end
@@ -846,6 +939,7 @@ local function scan_servers(cx: Cx, sidebar: number, target: number?, update: Up
 		if not panes then panes = {}; owned[record.root] = panes end
 		table.insert(panes, tonumber(id) :: number)
 	end
+	scanning = true
 	if not local_helper({ "/usr/bin/python3", "servers.py", tostring(target), "scan" }, tern.json.encode(owned), show) then
 		show(cx, nil)
 	end
@@ -964,7 +1058,9 @@ local function open_project(cx: Cx, label: string, app: string)
 	local focused = cx.session:focused()
 	local tab = if focused then cx.session:tab_of(focused) else nil
 	local pane = tab and workspace_pane(cx, tab, focused, source(cx, tab, focused))
-	local started = pane and project_root(cx, pane, function(current, root)
+	if not pane then cx:toast("error", "Focus a local terminal in a project."); return end
+	project_root(cx, pane, function(current, root, err)
+		if not root then current:toast("error", "Could not open " .. label, err); return end
 		-- Desktop's CLI starts a new instance to pass arguments when the app is already open.
 		local argv = if app == "GitHub Desktop"
 			then { "/usr/bin/open", "-n", "-a", app, "--args", "--cli-open=" .. root }
@@ -977,7 +1073,6 @@ local function open_project(cx: Cx, label: string, app: string)
 		end)
 		if not ok then current:toast("error", message) end
 	end)
-	if not started then cx:toast("error", "Focus a terminal in a project first") end
 end
 
 local CHANGE_TONES = { added = "success", deleted = "error", modified = "info" }
@@ -989,10 +1084,14 @@ local function changes_view(status: GitStatus?, err: string?): (Node, { string }
 		return ui.node("empty", { icon = "diff", title = "Could not read changes", text = err, tone = "error" }), paths
 	end
 	local children = {}
+	local total = 0
 	local function section(label: string, files: { GitFile }, staged: boolean)
-		if #files == 0 then return end
+		local start = total
+		total += #files
+		if #files == 0 or total <= offset or start >= offset + PAGE then return end
 		table.insert(children, ui.rule(`{label} ({#files})`))
-		for _, file in files do
+		for i = math.max(1, offset + 1 - start), math.min(#files, offset + PAGE - start) do
+			local file = files[i]
 			table.insert(paths, file.path)
 			local kind = file.conflict or (if staged then file.staged else file.unstaged) or ""
 			local stat = if staged then file.staged_stat else file.unstaged_stat
@@ -1004,8 +1103,8 @@ local function changes_view(status: GitStatus?, err: string?): (Node, { string }
 			table.insert(facts, ui.badge(kind, CHANGE_TONES[kind] or "neutral"))
 			table.insert(children, ui.node("row", { justify = "between", align = "center" }, {
 				ui.row({
-					button(name, "open-change-" .. #paths, { variant = "quiet", title = file.path }),
-					ui.node("text", { text = file.path:sub(1, #file.path - #name), tone = "muted" }),
+					button(clip(name, 120), "open-change-" .. #paths, { variant = "quiet", title = clip(file.path, 240) }),
+					ui.node("text", { text = clip(file.path:sub(1, #file.path - #name), 120), tone = "muted" }),
 				}),
 				ui.row(facts),
 			}))
@@ -1014,29 +1113,32 @@ local function changes_view(status: GitStatus?, err: string?): (Node, { string }
 	section("Conflicts", status.conflicts, false)
 	section("Staged", status.staged, true)
 	section("Changes", status.unstaged, false)
-	if #paths == 0 then
+	if total == 0 then
 		return ui.node("empty", { icon = "check", title = "No changes", text = "The working tree is clean." }), paths
 	end
 	table.insert(children, 1, ui.node("row", { justify = "between", align = "center" }, {
-		ui.text(if #paths == 1 then "1 changed file" else `{#paths} changed files`),
+		ui.text(if total == 1 then "1 change" else `{total} changes`),
 		button("Open Git", "open-git", { icon = "branch" }),
 	}))
+	pagination(children, total)
 	return ui.col(children), paths
 end
 
 local function scan_changes(cx: Cx, sidebar: number, target: number?, update: Update)
+	changes_request += 1
+	local serial = changes_request
 	local request = revision
-	local started = target and project_root(cx, target, function(current, root)
+	if not target then update(cx, ui.text("Focus a local terminal in a project.")); return end
+	project_root(cx, target, function(current, root, reason)
+		if request ~= revision or serial ~= changes_request then return end
+		if not root then update(current, ui.text(clip(reason or "Could not resolve project.", 512))); return end
 		current.git:status(root):next(function(status, err, latest)
-			if not latest or request ~= revision then return end
+			if not latest or request ~= revision or serial ~= changes_request then return end
 			local body, paths = changes_view(status, err)
 			change_state = { pane = sidebar, root = root, paths = paths }
 			update(latest, body)
 		end)
 	end)
-	if not started then
-		update(cx, ui.node("empty", { icon = "diff", title = "No project here", text = "Focus a terminal in a project." }))
-	end
 end
 
 local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, agent: AgentBlock?, target: number?, rows: { Row }?, just_opened: boolean)
@@ -1053,28 +1155,56 @@ local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, 
 	if mode == "history" then
 		history_times(cx, agent, rows, update, just_opened)
 	elseif mode == "todo" then
-		if not just_opened then update(cx, todo_view(cx, agent)) end
+		local phases = if agent then omp_phases(cx, agent.pane) else nil
+		local key = `{offset}:` .. (if phases then tern.json.encode(phases) else "missing")
+		if key ~= todo_key then
+			update(cx, todo_view(agent, phases))
+			todo_key = key
+		end
 	elseif mode == "scratch" then
 		local request = revision
-		local started = target and project_root(cx, target, function(current, root)
+		if not target then
+			scratches[tab] = nil
+			local old = docked_scratch(cx, tab, sidebar)
+			if old then close_scratch(cx, old) end
+			update(cx, ui.text("Focus a local terminal in a project."))
+			return
+		end
+		project_root(cx, target, function(current, root, err)
 			if request ~= revision or selected[tab] ~= "scratch" or current.session:tab_of(sidebar) ~= tab then return end
+			if not root then
+				scratches[tab] = nil
+				local old = docked_scratch(current, tab, sidebar)
+				if old then close_scratch(current, old) end
+				update(current, ui.text(err or "Could not resolve project."))
+				return
+			end
 			local state = scratches[tab]
 			if not state or state.root ~= root or state.sidebar ~= sidebar then
+				if not canonical or not tern.fs.exists(scratch_path(root)) then
+					scratches[tab] = nil
+					update(current, ui.text("Opening scratch pad…"))
+					prepare_scratch(current, root, update)
+					return
+				end
 				local fresh: Scratch = { root = root, sidebar = sidebar, tasks = listing[tab] == true, version = 0 }
 				scratches[tab] = fresh
 				state = fresh
 				update(current, ui.text("Opening scratch pad…"))
 			end
+			if state.text and state.rendered ~= revision then
+				update(current, scratch_view(state))
+				state.rendered = revision
+			end
 			if not state.tasks and not state.busy then
 				local pane = dock_scratch(current, sidebar, tab, root)
 				local file = if pane then current.session:read(pane, { lines = 1 }) else nil
 				if type(file) == "table" and file.kind == "file" and file.dirty then
-					save_scratch(current, state, root .. "/" .. SCRATCH_NAME)
+					save_scratch(current, state, scratch_path(root))
 				end
 			end
 			read_scratch(current, tab, state)
 		end)
-		if not started then update(cx, ui.text("Focus a terminal in a project to open its scratch pad.")) end
 	elseif mode == "changes" then
 		scan_changes(cx, sidebar, target, update)
 	else
@@ -1092,7 +1222,6 @@ local function schedule()
 end
 
 refresh = function(cx: Cx)
-	revision += 1
 	if tern.kv.get("enabled") ~= true then poll_view(nil); return end
 	local focused = cx.session:focused()
 	local tab = if focused then cx.session:tab_of(focused) else nil
@@ -1114,14 +1243,24 @@ refresh = function(cx: Cx)
 		end
 	end
 	if not tab then poll_view(nil); return end
-	local agent = source(cx, tab, focused)
-	if agent then preferred[tab] = agent.pane end
+	local agent = source(cx, tab, if preferred[tab] then nil else focused)
+	if agent then preferred[tab] = agent.pane else preferred[tab] = nil end
 	local target = workspace_pane(cx, tab, focused, agent)
 	-- Seeds the work pane before any focus event, e.g. right after a reload.
 	if target and (target == focused or not work[tab]) then work[tab] = target end
 	if not sidebar and (not target or mounted[tab]) then poll_view(nil); return end
+	load_view(tab)
 	local mode = selected[tab] or "history"
 	local rows = if mode == "history" then read_history(cx, agent) else nil
+	local info = if target then cx.session:pane(target) else nil
+	local next_scope = `{tab}:{sidebar}:{mode}:{target}:{if agent then agent.pane else 0}:{if info then info.cwd else ""}`
+	if scope ~= next_scope then
+		scope = next_scope
+		revision += 1
+		offset = 0
+		todo_key = ""
+		change_state, server_state = nil, nil
+	end
 	poll_view(mode)
 	if sidebar then
 		local width = layout_share(cx, tab, sidebar)
@@ -1152,7 +1291,7 @@ refresh = function(cx: Cx)
 		title = TITLE,
 		target = upper_right(layout.root), dir = "right", ratio = saved_width(), focus = false,
 		view = view(mode, if mode == "history" then history_view(rows)
-			elseif mode == "todo" then todo_view(cx, agent)
+			elseif mode == "todo" then ui.text("Reading OMP checklist…")
 			elseif mode == "servers" then servers_view() else ui.col({})),
 		dock = status_bar(agent),
 	})
@@ -1168,6 +1307,7 @@ end
 local function toggle(cx: Cx)
 	if tern.kv.get("enabled") == true then
 		revision += 1
+		scope = ""
 		remember_width(cx)
 		tern.kv.set("enabled", false)
 		poll_view(nil)
@@ -1238,11 +1378,20 @@ tern.on("window_start", refresh)
 schedule()
 tern.on("focus", function(event: { pane: number, tab: number }, cx: Cx)
 	local info = cx.session:pane(event.pane)
-	if info and (info.kind == "terminal" or info.kind == "agent") then work[event.tab] = event.pane end
+	if info and (info.kind == "terminal" or info.kind == "agent") then
+		work[event.tab] = event.pane
+		local agent = source(cx, event.tab, event.pane)
+		if agent and agent.pane == event.pane then preferred[event.tab] = agent.pane end
+	end
 	schedule()
 end)
-for _, event in { "agent_state", "agent_finished" } do
-	tern.on(event, schedule)
+for _, name in { "agent_state", "agent_finished", "cwd", "command_finished" } do
+	tern.on(name, function(event: { pane: number }, cx: Cx)
+		local tab = cx.session:tab_of(event.pane)
+		if not tab or not shown or shown.tab ~= tab then return end
+		if name == "command_finished" and selected[tab] ~= "changes" then return end
+		schedule()
+	end)
 end
 tern.on("pane_closed", function(event: { pane: number })
 	pending[event.pane] = nil
@@ -1257,11 +1406,9 @@ end)
 tern.on("tab_closed", function(event: { tab: number })
 	mounted[event.tab] = nil
 	preferred[event.tab] = nil
-	if selected[event.tab] or listing[event.tab] then
-		selected[event.tab] = nil
-		listing[event.tab] = nil
-		save_views()
-	end
+	selected[event.tab] = nil
+	listing[event.tab] = nil
+	tern.kv.set("view:" .. tostring(event.tab), nil)
 	scratches[event.tab] = nil
 	work[event.tab] = nil
 end)
@@ -1275,9 +1422,12 @@ end
 -- Submits prompts or slash commands to the tab's omp session by pasting each into its prompt; false when it can't.
 -- `cx.agents:ask` won't do: a slash command starts no turn, so Tern keeps it as the pending prompt and refuses
 -- every later one.
-local function paste_prompts(cx: Cx, tab: number, prompts: { string }): boolean
-	local agent = source(cx, tab, nil)
-	if not agent then cx:toast("error", "No OMP session in this tab"); return false end
+local function paste_prompts(cx: Cx, agent: AgentBlock, prompts: { string }): boolean
+	local tab = cx.session:tab_of(agent.pane)
+	if not tab or preferred[tab] ~= agent.pane then
+		cx:toast("error", "OMP session changed. Try again.")
+		return false
+	end
 	local surface = cx.session:surface(agent.pane, { root = "dock", nodes = 400 })
 	local draft = if type(surface) == "table" then composer_text(surface.main) else nil
 	if not draft then
@@ -1297,24 +1447,70 @@ local function paste_prompts(cx: Cx, tab: number, prompts: { string }): boolean
 	return true
 end
 
-local function send_task(cx: Cx, tab: number, state: Scratch, version: number?, line: number?)
+local function confirm_tasks(cx: Cx, agent: AgentBlock, expected: { [string]: boolean })
+	local pane = agent.pane
+	local deadline = tern.now() + 4000
+	cx:toast("info", "Sent to OMP", "Checking the task list…")
+	local function check(current: Cx?)
+		if not current or not current.session:pane(pane) then return end
+		local phases = omp_phases(current, pane)
+		if phases then
+			for _, phase in phases do
+				for _, item in phase.items or {} do
+					if type(item.text) == "string" then
+						local key = item.text:lower()
+						if expected[key] == false or (expected[key] and item.status == "done") then expected[key] = nil end
+					end
+				end
+			end
+		end
+		if not next(expected) then
+			current:toast("success", "OMP task update confirmed")
+			schedule()
+		elseif tern.now() < deadline then
+			tern.timer(400, check)
+		else
+			current:toast("info", "Could not confirm every task", "Check OMP before sending again.")
+		end
+	end
+	tern.timer(250, check)
+end
+
+local function send_task(cx: Cx, agent: AgentBlock, state: Scratch, version: number?, line: number?)
 	local scan = state.scan
 	if not scan or version ~= state.version then return end
 	for _, task in scan.open do
 		if task.line == line then
-			paste_prompts(cx, tab, { task.label })
+			if task.label:match("^%s*/") then
+				cx:toast("error", "A task starting with / could run an OMP command.")
+				return
+			end
+			paste_prompts(cx, agent, { task.label })
 			return
 		end
 	end
 end
 
 -- Adds the pad's open tasks that OMP's todo list lacks, under a Scratch phase.
-local function push_tasks(cx: Cx, tab: number, state: Scratch)
+local function push_tasks(cx: Cx, agent: AgentBlock, state: Scratch, allow_hidden: boolean?)
 	local scan = state.scan
-	local agent = source(cx, tab, nil)
-	if not scan or not agent then cx:toast("error", "No OMP session in this tab"); return end
+	if not scan then return end
+	local phases = omp_phases(cx, agent.pane)
+	if not phases and not allow_hidden then
+		local version = state.version
+		local request = revision
+		cx:pick({ placeholder = "No visible checklist. Cannot check for duplicates.", items = {
+			{ label = "Cancel" }, { label = "Send anyway", send = true },
+		} }):next(function(choice, _, current)
+			if current and choice and choice.send and version == state.version and request == revision then
+				push_tasks(current, agent, state, true)
+			end
+		end)
+		return
+	end
 	local have: { [string]: boolean } = {}
-	for _, phase in omp_phases(cx, agent.pane) do
+	local expected: { [string]: boolean } = {}
+	for _, phase in phases or ({} :: { any }) do
 		for _, item in phase.items or {} do
 			if type(item.text) == "string" then have[item.text:lower()] = true end
 		end
@@ -1324,25 +1520,27 @@ local function push_tasks(cx: Cx, tab: number, state: Scratch)
 		local key = task.label:lower()
 		if not have[key] then
 			have[key] = true
+			expected[key] = false
 			table.insert(commands, "/todo append Scratch " .. quoted(task.label))
 		end
 	end
 	if #commands == 0 then
 		cx:toast("info", "Nothing to add", "OMP's todo list already has every open task.")
-	elseif paste_prompts(cx, tab, commands) then
-		cx:toast("success", if #commands == 1 then "Added 1 task to OMP's todo list" else `Added {#commands} tasks to OMP's todo list`)
+	elseif paste_prompts(cx, agent, commands) then
+		confirm_tasks(cx, agent, expected)
 	end
 end
 
 -- Appends OMP's unfinished todos that the pad lacks as open tasks.
-local function pull_tasks(cx: Cx, tab: number, state: Scratch)
+local function pull_tasks(cx: Cx, tab: number, agent: AgentBlock, state: Scratch)
 	local scan = state.scan
-	local agent = source(cx, tab, nil)
-	if not scan or not agent then cx:toast("error", "No OMP session in this tab"); return end
+	if not scan then return end
+	local phases = omp_phases(cx, agent.pane)
+	if not phases then cx:toast("info", "No visible OMP checklist", "Show the plan in OMP and try again."); return end
 	local have: { [string]: boolean } = {}
 	for _, task in scan.open do have[task.label:lower()] = true end
 	local lines = {}
-	for _, phase in omp_phases(cx, agent.pane) do
+	for _, phase in phases do
 		for _, item in phase.items or {} do
 			local text = if type(item.text) == "string" then item.text else ""
 			if text ~= "" and item.status ~= "done" and item.status ~= "dropped" and not have[text:lower()] then
@@ -1362,29 +1560,68 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 	if event.owner ~= OWNER then return false end
 	local tab = cx.session:tab_of(event.pane)
 	if not tab then return false end
-	if event.act == "hide-sidebar" then
+	if event.act == "page-prev" or event.act == "page-next" then
+		offset = math.max(0, offset + (if event.act == "page-next" then PAGE else -PAGE))
+		local state = scratches[tab]
+		if selected[tab] == "scratch" and state then
+			cx.canvas:set(event.pane, { view = view("scratch", scratch_view(state)) })
+		elseif selected[tab] == "servers" and server_state then
+			cx.canvas:set(event.pane, { view = view("servers", servers_view(server_state.data)) })
+		else
+			refresh(cx)
+		end
+	elseif event.act == "hide-sidebar" then
 		toggle(cx)
+	elseif event.act == "choose-omp" then
+		local choices: { PickItem } = {}
+		source(cx, tab, nil, choices)
+		if #choices == 0 then return true end
+		cx:pick({ placeholder = "Choose an OMP session", items = choices }):next(function(choice, _, current)
+			if current and choice and current.session:tab_of(choice.pane) == tab then
+				preferred[tab] = choice.pane
+				refresh(current)
+			end
+		end)
 	elseif event.act == "focus-omp" then
 		local agent = source(cx, tab, cx.session:focused())
 		if agent then cx.layout:focus(agent.pane) end
 	elseif event.act == "stop-omp" then
 		local agent = source(cx, tab, nil)
-		if agent then cx.agents:interrupt(agent.pane) end
+		if agent and agent.pane == preferred[tab] and agent.state == "working" then cx.agents:interrupt(agent.pane) end
 		refocus(cx, tab)
-	-- A bare `/todo done` would close every item.
-	elseif event.act == "todo-done" and event.value and event.value:find("%S") then
-		paste_prompts(cx, tab, { "/todo done " .. event.value })
-		refocus(cx, tab)
+	elseif event.act == "todo-done" and event.value then
+		local agent = source(cx, tab, nil)
+		if not agent or preferred[tab] ~= agent.pane then return true end
+		-- OMP fuzzy-matches the raw remainder for done; only append tokenizes quotes.
+		local phases = omp_phases(cx, agent.pane)
+		if not phases then cx:toast("info", "No visible OMP checklist"); return true end
+		for _, phase in phases do
+			for _, item in phase.items or {} do
+				local text = item.text
+				if type(text) == "string" and text:find("%S") and not text:find("%c") and tern.sha256(text) == event.value then
+					if paste_prompts(cx, agent, { "/todo done " .. text }) then
+						confirm_tasks(cx, agent, { [text:lower()] = true })
+					end
+					refocus(cx, tab)
+					return true
+				end
+			end
+		end
+		cx:toast("info", "Task changed or unavailable. Check OMP.")
 	elseif event.act == "todo-add" then
+		local agent = source(cx, tab, nil)
+		if not agent then return true end
 		cx:prompt({ placeholder = "New todo", icon = "plus", action = "add" }):next(function(text, _err, current)
-			if not current or not text or not text:find("%S") then return end
-			-- One quoted argument appends to the last phase.
-			paste_prompts(current, tab, { "/todo append " .. quoted(text) })
+			local task = if text then text:match("^%s*(.-)%s*$") else nil
+			if not current or not task or task == "" or current.session:tab_of(agent.pane) ~= tab then return end
+			if paste_prompts(current, agent, { "/todo append " .. quoted(task) }) then
+				confirm_tasks(current, agent, { [task:lower()] = false })
+			end
 			refocus(current, tab)
 		end)
 	elseif event.act:match("^select%-") then
 		selected[tab] = event.act:sub(8)
-		save_views()
+		save_view(tab)
 		server_state = nil
 		-- Scratch moves focus into its editor itself.
 		if selected[tab] ~= "scratch" then refocus(cx, tab) end
@@ -1416,14 +1653,20 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		local state = scratches[tab]
 		if not state or state.sidebar ~= event.pane then return false end
 		local version, line = event.act:match("^scratch%-send%-(%d+)%-(%d+)$")
-		if version then
-			send_task(cx, tab, state, tonumber(version), tonumber(line))
-			return true
-		elseif event.act == "scratch-push" then
-			push_tasks(cx, tab, state)
-			return true
-		elseif event.act == "scratch-pull" then
-			pull_tasks(cx, tab, state)
+		if version or event.act == "scratch-push" or event.act == "scratch-pull" then
+			local agent = source(cx, tab, nil)
+			if not agent or preferred[tab] ~= agent.pane then cx:toast("error", "Choose an OMP session first."); return true end
+			local request = revision
+			project_root(cx, agent.pane, function(current, root, err)
+				if revision ~= request or scratches[tab] ~= state or preferred[tab] ~= agent.pane then return end
+				if root ~= state.root then
+					current:toast("error", "Scratch and OMP projects differ", err or "Choose an OMP session in " .. state.root)
+					return
+				end
+				if version then send_task(current, agent, state, tonumber(version), tonumber(line))
+				elseif event.act == "scratch-push" then push_tasks(current, agent, state)
+				else pull_tasks(current, tab, agent, state) end
+			end)
 			return true
 		elseif event.act == "scratch-add" then
 			cx:prompt({ placeholder = "New task", icon = "plus", action = "add" }):next(function(text, _err, current)
