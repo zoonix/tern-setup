@@ -93,13 +93,57 @@ local function no_session(): Node
 	return ui.node("empty", { icon = "app-omp", title = "No OMP session in this tab", text = "Run omp here to follow it." })
 end
 
+-- The text in omp's prompt field, or nil while it can't take a prompt.
+local function composer_text(node: TspNode?): string?
+	if not node then return nil end
+	local props: any = node.p
+	if node.k == "editor" and props and props.sendable == true then
+		return if type(props.text) == "string" then props.text else ""
+	end
+	local children = node.c
+	if children then
+		for _, child in children do
+			local text = composer_text(child)
+			if text then return text end
+		end
+	end
+	return nil
+end
+
+-- Rows rather than the native checklist, whose items take no clicks.
 local function todo_view(cx: Cx, agent: AgentBlock?): Node
 	if not agent then return no_session() end
 	local surface = cx.session:surface(agent.pane, { root = "dock", nodes = 160 })
 	-- A rooted surface read returns the requested subtree as main, even for dock.
 	local phases = if type(surface) == "table" then checklist(surface.main) else nil
-	if not phases or #phases == 0 then return ui.text("No OMP todos yet.") end
-	return ui.node("checklist", { mode = "full", key = "omp-todos", phases = phases })
+	local add = button("Add", "todo-add", { icon = "plus" })
+	if not phases or #phases == 0 then
+		return ui.node("empty", { icon = "list-checks", title = "No OMP todos yet" }, { add })
+	end
+	local children: { Node } = {}
+	local total, closed = 0, 0
+	for _, phase in phases do
+		local rows: { Node } = {}
+		local finished = 0
+		for _, item in phase.items or {} do
+			local text = if type(item.text) == "string" then item.text else ""
+			local settled = item.status == "done" or item.status == "dropped"
+			if settled then finished += 1 end
+			table.insert(rows, ui.row({
+				if settled then button("", "todo-noop", { icon = if item.status == "done" then "check" else "minus", disabled = true })
+					-- A name's text after `=` arrives as the action's value.
+					else button("", "todo-done=" .. text, { icon = "square", title = "Mark done", aria = "Mark done: " .. text }),
+				ui.text({ ui.span(text, if settled then "muted" elseif item.status == "active" then "strong" else nil) }),
+			}))
+		end
+		total += #rows
+		closed += finished
+		local title = if type(phase.title) == "string" then phase.title .. " " else ""
+		table.insert(children, ui.rule(`{title}{finished}/{#rows}`))
+		table.move(rows, 1, #rows, #children + 1, children)
+	end
+	table.insert(children, 1, ui.node("row", { justify = "between", align = "center" }, { ui.text(`{closed}/{total} done`), add }))
+	return ui.col(children)
 end
 
 local function local_helper(argv: { string }, stdin: string, done: (cx: Cx, value: any) -> ()): boolean
@@ -1033,7 +1077,7 @@ refresh = function(cx: Cx)
 	if agent then preferred[tab] = agent.pane end
 	local target = workspace_pane(cx, tab, focused, agent)
 	-- Seeds the work pane before any focus event, e.g. right after a reload.
-	if target and target == focused then work[tab] = target end
+	if target and (target == focused or not work[tab]) then work[tab] = target end
 	if not sidebar and (not target or mounted[tab]) then poll_view(nil); return end
 	local mode = selected[tab] or "history"
 	local rows = if mode == "history" then read_history(cx, agent) else nil
@@ -1201,6 +1245,24 @@ local function send_task(cx: Cx, tab: number, state: Scratch, version: number?, 
 	end
 end
 
+-- Runs an omp slash command in the tab's session by pasting it into the prompt. `cx.agents:ask` won't do: a slash
+-- command starts no turn, so Tern keeps it as the pending prompt and refuses every later one.
+local function todo_command(cx: Cx, tab: number, command: string)
+	local agent = source(cx, tab, nil)
+	if not agent then cx:toast("error", "No OMP session in this tab"); return end
+	local surface = cx.session:surface(agent.pane, { root = "dock", nodes = 400 })
+	local draft = if type(surface) == "table" then composer_text(surface.main) else nil
+	if not draft then
+		cx:toast("error", "OMP can't take a command right now")
+	elseif draft ~= "" then
+		-- The paste would join the draft and send both.
+		cx:toast("error", "OMP's prompt has a draft", "Send or clear it, then try again.")
+	else
+		-- Bracketed, so the text lands whole; control characters could end the paste early.
+		cx:run(agent.pane, "\27[200~" .. (command:gsub("%c", " ")) .. "\27[201~\r")
+	end
+end
+
 tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 	if event.owner ~= OWNER then return false end
 	local tab = cx.session:tab_of(event.pane)
@@ -1214,6 +1276,17 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		local agent = source(cx, tab, nil)
 		if agent then cx.agents:interrupt(agent.pane) end
 		refocus(cx, tab)
+	-- A bare `/todo done` would close every item.
+	elseif event.act == "todo-done" and event.value and event.value:find("%S") then
+		todo_command(cx, tab, "/todo done " .. event.value)
+		refocus(cx, tab)
+	elseif event.act == "todo-add" then
+		cx:prompt({ placeholder = "New todo", icon = "plus", action = "add" }):next(function(text, _err, current)
+			if not current or not text or not text:find("%S") then return end
+			-- One quoted argument appends to the last phase; omp reads `\` and `"` as escapes.
+			todo_command(current, tab, '/todo append "' .. text:gsub('[\\"]', "\\%0") .. '"')
+			refocus(current, tab)
+		end)
 	elseif event.act:match("^select%-") then
 		selected[tab] = event.act:sub(8)
 		save_views()
