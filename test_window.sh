@@ -4,13 +4,15 @@ set -eu
 file=$(mktemp)
 trap 'rm -f "$file"' EXIT
 cat > "$file" <<'LUA'
-local events, store, timers = {}, {}, {}
+local events, store, timers, widgets = {}, {}, {}, {}
 local function ignore() end
 local function node(k, p, c) return { k = k, p = p, c = c } end
 local ui = { node = node, col = function(c) return node('col', nil, c) end,
     row = function(c) return node('row', nil, c) end, text = tostring, rule = tostring,
-    button = function(label, p) return node('button', p) end, badge = tostring, span = tostring }
-local tern = { ui = ui, plugin = { data = '/plugin-data' }, chrome = { widget = ignore },
+    button = function(label, p) return node('button', p) end, badge = tostring, span = tostring,
+    progress = function(value, label) return node('progress', {value=value, label=label}) end }
+local tern = { ui = ui, plugin = { data = '/plugin-data' },
+    chrome = { widget = function(id, spec) widgets[id] = spec end, refresh = ignore },
     command = ignore, on = function(name, fn) events[name] = fn end,
     timer = function(_, fn) table.insert(timers, fn) end, now = function() return 0 end,
     sha256 = function(s) return tostring(#s) end,
@@ -86,6 +88,38 @@ confirm_tasks(cx, a, {hello=false}); assert(toast == 'info')
 table.remove(timers)(cx); assert(toast == 'info')
 surface.main = {k='checklist',p={phases={{items={{text='Hello',status='pending'}}}}}}
 table.remove(timers)(cx); assert(toast == 'success')
+local focused = 12
+cx.session.focused = function() return focused end
+cx.layout.focus = function(_, pane) focused = pane end
+local roster = {
+    {pane=14, state='waiting_input'}, {pane=12, state='working'}, {pane=4, state='idle'},
+    {pane=6, state='waiting_input'}, {pane=8, state='exited'},
+}
+cx.agents.list = function() return roster end
+local ordered = live_agents(cx)
+assert(#ordered == 4 and ordered[1].pane == 6 and ordered[2].pane == 14)
+assert(ordered[3].state == 'working' and ordered[4].state == 'idle')
+cx.session.sessions = function() return {{name='Default', tabs={1}}} end
+for _, agent in roster do agent.cwd = '/work/project' end
+surface.main.p.phases[1].items = {{text='Finished',status='done'}, {text='Current task',status='active'}}
+local rows = agent_rows(cx).c
+local found = false
+for _, row in rows do
+    if row == 'Current task' then found = true end
+    if type(row) == 'table' and row.k == 'progress' then
+        assert(row.p.value == 0.5 and row.p.label == '1/2')
+    end
+end
+assert(found)
+events.agent_state({pane=6}, cx)
+assert(widgets.agents.render().text == '2 waiting')
+next_waiting(cx); assert(focused == 6)
+next_waiting(cx); assert(focused == 14)
+next_waiting(cx); assert(focused == 6)
+roster[1].state = 'idle'; roster[4].state = 'exited'
+events.agent_finished({pane=6}, cx)
+assert(widgets.agents.render().command == 'plugin.omp-sidebar.agents')
+next_waiting(cx); assert(focused == 6 and errorText == 'No agents need input.')
 print('Window regression checks passed')
 LUA
 luau "$file"

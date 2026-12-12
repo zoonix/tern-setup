@@ -17,7 +17,7 @@ local shown: { tab: number, pane: number, width: number? }? = nil
 local queued = false
 local revision = 0
 local scope = ""
-local todo_key = ""
+local view_key = ""
 local scanning = false
 local changes_request = 0
 local selected: { [number]: string } = {}
@@ -399,7 +399,7 @@ local function dock_scratch(cx: Cx, sidebar: number, tab: number, root: string, 
 			if not current or docked_scratch(current, tab, sidebar) ~= id then return end
 			current.layout:resize(id, "up", 200)
 			-- Leave room for the two Scratch toolbar rows above the editor.
-			current.layout:resize(id, "up", -3)
+			current.layout:resize(id, "up", -4)
 		end)
 		return id
 	end
@@ -745,18 +745,118 @@ local STATES = {
 
 -- The sidebar's bottom bar: the tab's omp session, whichever view shows.
 local function status_bar(agent: AgentBlock?): Node
-	if not agent then return ui.node("text", { text = "No OMP session in this tab", tone = "muted" }) end
+	local overview = button("Agents", "select-agents", { title = "All agents across sessions" })
+	if not agent then return ui.row({ overview, ui.node("text", { text = "No OMP in this tab", tone = "muted" }) }) end
 	local state = STATES[agent.state]
-	local status = { ui.badge(state[1], state[2]) }
+	local status = { overview, ui.badge(state[1], state[2]) }
 	-- Unknown metadata is tern.json.null, not nil.
 	local folder = agent.cwd:match("[^/]+$") or agent.cwd
-	table.insert(status, button(clip(folder, 24), "choose-omp", {
+	table.insert(status, button(clip(folder, 16), "choose-omp", {
 		title = clip(`Choose OMP session · {agent.cwd} · pane {agent.pane}`, 240), variant = "quiet",
 	}))
-	if type(agent.model) == "string" then table.insert(status, ui.node("text", { text = clip(agent.model, 48), tone = "muted" })) end
 	local controls = { button("Focus", "focus-omp") }
-	if agent.state == "working" then table.insert(controls, 1, button("Stop", "stop-omp", { icon = "stop" })) end
-	return ui.node("row", { justify = "between", align = "center" }, { ui.row(status), ui.row(controls) })
+	if agent.state == "working" then table.insert(controls, 1, button("", "stop-omp", { icon = "stop", title = "Stop", aria = "Stop OMP" })) end
+	local row = ui.node("row", { justify = "between", align = "center" }, { ui.row(status), ui.row(controls) })
+	if type(agent.model) ~= "string" then return row end
+	return ui.col({ row, ui.node("text", { text = clip(agent.model, 48), tone = "muted" }) })
+end
+
+local waiting_count = 0
+local function update_attention(cx: Cx)
+	local count = 0
+	for _, agent in cx.agents:list() do
+		if agent.state == "waiting_input" then count += 1 end
+	end
+	if count ~= waiting_count then
+		waiting_count = count
+		tern.chrome.refresh()
+	end
+end
+
+local priority = { waiting_input = 1, working = 2, idle = 3 }
+local function live_agents(cx: Cx): { AgentBlock }
+	local agents = {}
+	for _, agent in cx.agents:list() do
+		if agent.state ~= "exited" then table.insert(agents, agent) end
+	end
+	table.sort(agents, function(a: AgentBlock, b: AgentBlock)
+		if a.state == b.state then return a.pane < b.pane end
+		return priority[a.state] < priority[b.state]
+	end)
+	return agents
+end
+
+local function focus_agent(cx: Cx, pane: number)
+	local info = cx.session:pane(pane)
+	if not info or info.exited then cx:toast("info", "That agent has exited."); return end
+	if info.parked then
+		local ok, err = cx.layout:unpark(pane)
+		if not ok then cx:toast("error", "Could not show agent", err) end
+		return
+	end
+	cx.layout:focus(pane)
+end
+
+local function next_waiting(cx: Cx)
+	local focused = cx.session:focused()
+	local first: number? = nil
+	local after_focus = false
+	for _, agent in live_agents(cx) do
+		if agent.state ~= "waiting_input" then break end
+		first = first or agent.pane
+		if after_focus then focus_agent(cx, agent.pane); return end
+		after_focus = agent.pane == focused
+	end
+	if first then focus_agent(cx, first) else cx:toast("info", "No agents need input.") end
+end
+
+local function agent_rows(cx: Cx): Node
+	local agents = live_agents(cx)
+	local children = { ui.node("row", { justify = "between", align = "center" }, {
+		ui.text(`Agents ({#agents})`), button("New agent", "new-agent", { icon = "plus" }),
+	}) }
+	if #agents == 0 then
+		table.insert(children, ui.text("No active agents in this window."))
+		return ui.col(children)
+	end
+	local sessions: { [number]: string } = {}
+	for _, session in cx.session:sessions() do
+		for _, tab in session.tabs do sessions[tab] = session.name end
+	end
+	for i = offset + 1, math.min(#agents, offset + PAGE) do
+		local agent = agents[i]
+		local tab = cx.session:tab_of(agent.pane)
+		local session = if tab then sessions[tab] or "Session" else "Parked"
+		local folder = agent.cwd:match("[^/]+$") or agent.cwd
+		local state = STATES[agent.state]
+		table.insert(children, ui.rule(clip(session .. " / " .. folder, 72)))
+		local program = if type(agent.command) == "string" then agent.command:match("^%s*(%S+)") else nil
+		local label = if type(agent.model) == "string" then agent.model
+			elseif program then program:match("[^/]+$") or program else "OMP"
+		table.insert(children, ui.node("row", { justify = "between", align = "center" }, {
+			ui.row({ ui.badge(state[1], state[2]), ui.text(clip(label, 24)) }),
+			button("Focus", "agent-focus-" .. agent.pane, { title = clip(`{agent.cwd} · pane {agent.pane}`, 240) }),
+		}))
+		local total, closed = 0, 0
+		local active: string? = nil
+		local phases = omp_phases(cx, agent.pane)
+		if phases then
+			for _, phase in phases do
+				for _, item in phase.items or {} do
+					total += 1
+					if item.status == "done" or item.status == "dropped" then closed += 1 end
+					if item.status == "active" and type(item.text) == "string" then active = item.text end
+				end
+			end
+		end
+		local message = if agent.state == "working" and active then active else agent.last_message
+		if type(message) == "string" and message ~= "" then
+			table.insert(children, ui.text((clip(message, 180):gsub("%s+", " "))))
+		end
+		if total > 0 then table.insert(children, ui.progress(closed / total, `{closed}/{total}`)) end
+	end
+	pagination(children, #agents)
+	return ui.col(children)
 end
 
 local function set_dock(cx: Cx, sidebar: number, agent: AgentBlock?)
@@ -879,7 +979,7 @@ local function poll_view(mode: string?)
 	local current = poll
 	if current and current.mode == mode then return end
 	if current then current.timer:cancel(); poll = nil end
-	local delay = if mode then ({ todo = 1000, scratch = 1000, changes = 10000, servers = 5000 })[mode] else nil
+	local delay = if mode then ({ agents = 3000, todo = 1000, scratch = 1000, changes = 10000, servers = 5000 })[mode] else nil
 	if not delay then return end
 	poll = { mode = mode :: string, timer = tern.timer(delay, function(cx: Cx?)
 		poll = nil
@@ -1152,14 +1252,21 @@ local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, 
 		local docked = docked_scratch(cx, tab, sidebar)
 		if docked then close_scratch(cx, docked) end
 	end
-	if mode == "history" then
+	if mode == "agents" then
+		local body = agent_rows(cx)
+		local key = tern.json.encode(body)
+		if key ~= view_key then
+			update(cx, body)
+			view_key = key
+		end
+	elseif mode == "history" then
 		history_times(cx, agent, rows, update, just_opened)
 	elseif mode == "todo" then
 		local phases = if agent then omp_phases(cx, agent.pane) else nil
 		local key = `{offset}:` .. (if phases then tern.json.encode(phases) else "missing")
-		if key ~= todo_key then
+		if key ~= view_key then
 			update(cx, todo_view(agent, phases))
-			todo_key = key
+			view_key = key
 		end
 	elseif mode == "scratch" then
 		local request = revision
@@ -1248,8 +1355,8 @@ refresh = function(cx: Cx)
 	local target = workspace_pane(cx, tab, focused, agent)
 	-- Seeds the work pane before any focus event, e.g. right after a reload.
 	if target and (target == focused or not work[tab]) then work[tab] = target end
-	if not sidebar and (not target or mounted[tab]) then poll_view(nil); return end
 	load_view(tab)
+	if not sidebar and ((not target and selected[tab] ~= "agents") or mounted[tab]) then poll_view(nil); return end
 	local mode = selected[tab] or "history"
 	local rows = if mode == "history" then read_history(cx, agent) else nil
 	local info = if target then cx.session:pane(target) else nil
@@ -1258,7 +1365,7 @@ refresh = function(cx: Cx)
 		scope = next_scope
 		revision += 1
 		offset = 0
-		todo_key = ""
+		view_key = ""
 		change_state, server_state = nil, nil
 	end
 	poll_view(mode)
@@ -1334,6 +1441,32 @@ end
 
 tern.command({ id = "toggle", title = "Toggle OMP sidebar", icon = "sidebar", run = toggle })
 
+local function show_agents(cx: Cx)
+	local focused = cx.session:focused()
+	local tab = if focused then cx.session:tab_of(focused) else nil
+	if not tab then return end
+	load_view(tab)
+	selected[tab] = "agents"
+	save_view(tab)
+	mounted[tab] = nil
+	if tern.kv.get("enabled") ~= true then toggle(cx) else refresh(cx) end
+end
+
+tern.command({ id = "agents", title = "Show agent control center", icon = "app-omp", run = show_agents })
+tern.command({ id = "next-waiting", title = "Next waiting agent", icon = "app-omp", run = next_waiting })
+tern.chrome.widget("agents", {
+	name = "Agent attention",
+	description = "Focus the next waiting agent, or open the agent control center",
+	icon = "app-omp",
+	render = function(): WidgetView
+		if waiting_count > 0 then
+			return { text = `{waiting_count} waiting`, tone = "warning", title = "Next waiting agent",
+				command = "plugin.omp-sidebar.next-waiting" }
+		end
+		return { text = "Agents", title = "Show agent control center", command = "plugin.omp-sidebar.agents" }
+	end,
+})
+
 tern.chrome.widget("toggle", {
 	name = TITLE,
 	description = "Show or hide the right-hand OMP sidebar",
@@ -1374,6 +1507,9 @@ for _, launcher in {
 end
 
 tern.on("window_start", refresh)
+tern.timer(120, function(cx: Cx?)
+	if cx then update_attention(cx) end
+end)
 -- A window reload skips window_start for plugins that already ran it, so redraw from here too.
 schedule()
 tern.on("focus", function(event: { pane: number, tab: number }, cx: Cx)
@@ -1387,13 +1523,16 @@ tern.on("focus", function(event: { pane: number, tab: number }, cx: Cx)
 end)
 for _, name in { "agent_state", "agent_finished", "cwd", "command_finished" } do
 	tern.on(name, function(event: { pane: number }, cx: Cx)
+		if name == "agent_state" or name == "agent_finished" then update_attention(cx) end
+		if shown and selected[shown.tab] == "agents" and name ~= "command_finished" then schedule(); return end
 		local tab = cx.session:tab_of(event.pane)
 		if not tab or not shown or shown.tab ~= tab then return end
 		if name == "command_finished" and selected[tab] ~= "changes" then return end
 		schedule()
 	end)
 end
-tern.on("pane_closed", function(event: { pane: number })
+tern.on("pane_closed", function(event: { pane: number }, cx: Cx)
+	if waiting_count > 0 then update_attention(cx) end
 	pending[event.pane] = nil
 	local records: { [string]: Record }? = tern.kv.get("server-panes")
 	local id = tostring(event.pane)
@@ -1570,6 +1709,19 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		else
 			refresh(cx)
 		end
+	elseif event.act == "new-agent" then
+		refocus(cx, tab)
+		cx:command("new_agent_block")
+	elseif event.act:match("^agent%-focus%-%d+$") then
+		local pane = tonumber(event.act:match("%d+$"))
+		for _, agent in cx.agents:list() do
+			if agent.pane == pane and agent.state ~= "exited" then
+				focus_agent(cx, agent.pane)
+				return true
+			end
+		end
+		cx:toast("info", "That agent has exited.")
+		refresh(cx)
 	elseif event.act == "hide-sidebar" then
 		toggle(cx)
 	elseif event.act == "choose-omp" then

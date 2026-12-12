@@ -10,6 +10,10 @@ OMP Sidebar adds a resizable right-hand pane to Tern and leaves the built-in Fil
 
 A bar along the bottom shows in every view whether the tab’s OMP session is working, idle, or waiting for you, and its model. **Stop** interrupts the current turn and **Focus** jumps to the session. Each tab remembers its selected view across reloads and restarts.
 
+Click **Agents** in the bottom bar or run **Show agent control center** in the palette. The overview lists live agents across all sessions in this window, with waiting agents first. It shows the current task or latest assistant message and checklist progress when available. **Focus** jumps to that pane. **New agent** opens Tern’s configured agent in the current tab.
+
+Add **Agent attention** in **Edit widgets…** to see how many agents need input even with the sidebar hidden. Click the count or run **Next waiting agent** to cycle through them. When nobody is waiting, the widget opens the overview.
+
 Scratch autosaves outside the checkout, in Tern’s `plugin-data/omp-sidebar/scratch/<project-hash>/scratch.md`, keyed by the local Git root or folder. These are ordinary local files, not encrypted. In an empty pad, **Import scratch.md** copies the original project note without changing it. If you move a project, its old pad stays under the previous path’s hash. Switching away or hiding the sidebar saves and closes the editor.
 
 Click the project name in the bottom bar to choose an OMP session in the tab. Scratch only exchanges tasks with a session in the same local project. If OMP hides its checklist, **To OMP** asks before sending without duplicate checks. A sent update is confirmed only when the checklist shows it. Use **Previous** and **Next** for long lists.
