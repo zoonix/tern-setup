@@ -4,7 +4,7 @@ set -eu
 file=$(mktemp)
 trap 'rm -f "$file"' EXIT
 cat > "$file" <<'LUA'
-local events, store, timers, widgets = {}, {}, {}, {}
+local events, store, timers, widgets, commands = {}, {}, {}, {}, {}
 local function ignore() end
 local function node(k, p, c) return { k = k, p = p, c = c } end
 local ui = { node = node, col = function(c) return node('col', nil, c) end,
@@ -13,7 +13,7 @@ local ui = { node = node, col = function(c) return node('col', nil, c) end,
     progress = function(value, label) return node('progress', {value=value, label=label}) end }
 local tern = { ui = ui, plugin = { data = '/plugin-data' },
     chrome = { widget = function(id, spec) widgets[id] = spec end, refresh = ignore },
-    command = ignore, on = function(name, fn) events[name] = fn end,
+    command = function(spec) commands[spec.id] = spec.run end, on = function(name, fn) events[name] = fn end,
     timer = function(_, fn) table.insert(timers, fn) end, now = function() return 0 end,
     sha256 = function(s) return tostring(#s) end,
     kv = { get = function(k) return store[k] end, set = function(k,v) store[k] = v end } }
@@ -320,6 +320,40 @@ collapsed = false
 refresh_project(cx,9,2,'history')
 pending({root='/stale'},nil,cx)
 assert(project.host == 'Build' and project.root ~= '/stale' and #project_header(project).c == 1)
+focused = 1
+cx.session.pane = function(_, id) return {kind='terminal', cwd=if id == 1 then '/one' else '/two'} end
+cx.agents.list = function() return {} end
+local answer
+cx.prompt = function(_, opts)
+    assert(opts.placeholder:find('one', 1, true))
+    return {next=function(_, callback) answer=callback end}
+end
+read = nil
+commands['quick-add'](cx)
+answer(nil,nil,cx)
+assert(not read and not store.enabled)
+commands['quick-add'](cx)
+answer('  ',nil,cx)
+assert(not read)
+commands['quick-add'](cx)
+answer('  check keyboard shortcuts  ',nil,cx)
+read('existing note',nil,cx)
+assert(appended[1] == scratch_path('/one') and appended[2] == '\n- [ ] check keyboard shortcuts\n')
+saved(true,nil,cx)
+assert(not store.enabled)
+focused, answer = 2, nil
+commands['quick-add'](cx)
+assert(not answer and errorText == 'Focus a local terminal in a project.')
+focused = 1
+local openedMode
+refresh = function() openedMode = selected[1] end
+for _, mode in {'history','todo','changes','servers','scratch','agents'} do
+    commands[mode](cx)
+    assert(store.enabled and openedMode == mode and store['view:1'].mode == mode and selected[2] == 'servers')
+end
+shown, work[1], focused = {tab=1,pane=9}, 1, 9
+commands.history(cx)
+assert(focused == 1)
 print('Window regression checks passed')
 LUA
 luau "$file"

@@ -185,11 +185,13 @@ local function line_totals(status: GitStatus): (number, number)
 	return added, removed
 end
 
+local VIEWS = {
+	{ "history", "History" }, { "todo", "Todo" }, { "changes", "Changes" }, { "servers", "Servers" }, { "scratch", "Scratch" },
+}
+
 local function view(mode: string, body: Node): Node
 	local tabs = {}
-	for _, tab in {
-		{ "history", "History" }, { "todo", "Todo" }, { "changes", "Changes" }, { "servers", "Servers" }, { "scratch", "Scratch" },
-	} do
+	for _, tab in VIEWS do
 		tabs[#tabs + 1] = button(tab[2], "select-" .. tab[1], { on = mode == tab[1] })
 	end
 	return ui.col({
@@ -1175,6 +1177,14 @@ local function append_message(cx: Cx, root: string, content: string, kind: strin
 	if canonical and tern.fs.exists(path) then append(cx) else prepare_scratch(cx, root, append) end
 end
 
+local function prompt_project_task(cx: Cx, root: string, value: string?)
+	local folder = root:match("[^/]+$") or root
+	cx:prompt({ placeholder = "Scratch task · " .. clip(folder, 60), value = value, icon = "plus", action = "add" }):next(function(text, _, current)
+		local label = if text then text:gsub("%c", " "):match("^%s*(.-)%s*$") else nil
+		if current and label and label ~= "" then append_message(current, root, "- [ ] " .. label, "task") end
+	end)
+end
+
 local function save_message(cx: Cx, agent: AgentBlock, message: HistoryMessage, task: boolean)
 	project_root(cx, agent.pane, function(current, root, reason)
 		if not root then current:toast("error", "Could not find the agent's project", reason); return end
@@ -1186,10 +1196,7 @@ local function save_message(cx: Cx, agent: AgentBlock, message: HistoryMessage, 
 			return
 		end
 		local value = message.text:gsub("%s+", " "):match("^%s*(.-)%s*$")
-		current:prompt({ placeholder = "Scratch task", value = value, action = "add" }):next(function(text, _, latest)
-			local label = if text then text:gsub("%c", " "):match("^%s*(.-)%s*$") else nil
-			if latest and label and label ~= "" then append_message(latest, root, "- [ ] " .. label, "task") end
-		end)
+		prompt_project_task(current, root, value)
 	end)
 end
 
@@ -1542,13 +1549,19 @@ local function server_action(cx: Cx, event: CanvasAction): boolean
 	return true
 end
 
-local function open_project(cx: Cx, label: string, app: string)
+local function with_project(cx: Cx, done: (Cx, string) -> ())
 	local focused = cx.session:focused()
 	local tab = if focused then cx.session:tab_of(focused) else nil
 	local pane = tab and workspace_pane(cx, tab, focused, source(cx, tab, focused))
 	if not pane then cx:toast("error", "Focus a local terminal in a project."); return end
 	project_root(cx, pane, function(current, root, err)
-		if not root then current:toast("error", "Could not open " .. label, err); return end
+		if not root then current:toast("error", clip(err or "Could not resolve project", 512)); return end
+		done(current, root)
+	end)
+end
+
+local function open_project(cx: Cx, label: string, app: string)
+	with_project(cx, function(current, root)
 		-- Desktop's CLI starts a new instance to pass arguments when the app is already open.
 		local argv = if app == "GitHub Desktop"
 			then { "/usr/bin/open", "-n", "-a", app, "--args", "--cli-open=" .. root }
@@ -1922,19 +1935,44 @@ end
 
 tern.command({ id = "toggle", title = "Toggle OMP sidebar", icon = "sidebar", run = toggle })
 
-local function show_agents(cx: Cx)
+local function refocus(cx: Cx, tab: number)
+	local pane = work[tab]
+	if pane and cx.session:tab_of(pane) == tab then cx.layout:focus(pane) end
+end
+
+local function show_view(cx: Cx, mode: string)
 	local focused = cx.session:focused()
 	local tab = if focused then cx.session:tab_of(focused) else nil
 	if not tab then return end
 	load_view(tab)
-	selected[tab] = "agents"
+	selected[tab] = mode
 	save_view(tab)
+	local sidebar = shown
+	if mode ~= "scratch" and sidebar and sidebar.tab == tab
+		and (focused == sidebar.pane or focused == docked_scratch(cx, tab, sidebar.pane)) then
+		refocus(cx, tab)
+	end
 	mounted[tab] = nil
 	if tern.kv.get("enabled") ~= true then toggle(cx) else refresh(cx) end
 end
 
-tern.command({ id = "agents", title = "Show agent control center", icon = "app-omp", run = show_agents })
-tern.command({ id = "next-waiting", title = "Next waiting agent", icon = "app-omp", run = next_waiting })
+for index, tab in VIEWS do
+	tern.command({
+		id = tab[1], title = "Show OMP " .. tab[2], icon = "sidebar", keys = { "ctrl+cmd+" .. index },
+		run = function(cx: Cx) show_view(cx, tab[1]) end,
+	})
+end
+tern.command({
+	id = "agents", title = "Show agent control center", icon = "app-omp",
+	run = function(cx: Cx) show_view(cx, "agents") end,
+})
+tern.command({
+	id = "next-waiting", title = "Next waiting agent", icon = "app-omp", keys = { "ctrl+cmd+j" }, run = next_waiting,
+})
+tern.command({
+	id = "quick-add", title = "Quick-add Scratch task", icon = "plus", keys = { "ctrl+cmd+a" },
+	run = function(cx: Cx) with_project(cx, prompt_project_task) end,
+})
 tern.chrome.widget("agents", {
 	name = "Agent attention",
 	description = "Focus the next waiting agent, or open the agent control center",
@@ -2035,12 +2073,6 @@ tern.on("tab_closed", function(event: { tab: number })
 	scratches[event.tab] = nil
 	work[event.tab] = nil
 end)
-
--- Clicks focus the sidebar, and the Files pane follows focus, so hand focus back to the work pane.
-local function refocus(cx: Cx, tab: number)
-	local pane = work[tab]
-	if pane and cx.session:tab_of(pane) == tab then cx.layout:focus(pane) end
-end
 
 -- Paste into an empty composer. History reuse omits the final Enter.
 -- `cx.agents:ask` won't do: a slash command starts no turn, so Tern keeps it as the pending prompt and refuses

@@ -31,6 +31,22 @@ Click the project name in the bottom bar to choose an OMP session in the tab. Sc
 
 The Scratch editor lives in Tern’s data folder, so Files may follow it there while you edit. Focus your terminal to return to the project. Scratch, Changes, Servers and external editor launchers require a local project.
 
+## Keyboard shortcuts
+
+| Shortcut | Command palette | Action ID |
+| --- | --- | --- |
+| ⌃⌘1 | Show OMP History | `plugin.omp-sidebar.history` |
+| ⌃⌘2 | Show OMP Todo | `plugin.omp-sidebar.todo` |
+| ⌃⌘3 | Show OMP Changes | `plugin.omp-sidebar.changes` |
+| ⌃⌘4 | Show OMP Servers | `plugin.omp-sidebar.servers` |
+| ⌃⌘5 | Show OMP Scratch | `plugin.omp-sidebar.scratch` |
+| ⌃⌘J | Next waiting agent | `plugin.omp-sidebar.next-waiting` |
+| ⌃⌘A | Quick-add Scratch task | `plugin.omp-sidebar.quick-add` |
+
+Hold Control and Command together. View shortcuts open the sidebar if hidden. Quick-add appends a task to the local workspace project’s Scratch pad without switching views or sending anything to OMP. The prompt names the project. Press Enter to save or Escape to cancel.
+
+Tern skips shortcuts already used by a preset. To customize them, use the action IDs in [Tern’s `keybinds` settings](https://docs.stencil.so/tern/guides/commands.md#plugin-actions-in-settingsjson).
+
 ## Install
 
 From this checkout, with Tern installed:
