@@ -144,12 +144,43 @@ click('copy-patch')
 assert(copied == patch)
 local displayed = patch_view(change_state.preview).c
 assert(displayed[#displayed].k == 'diff' and #displayed[#displayed].p.text < #patch)
-click('diff-change-2')
-assert(change_state.preview == nil)
-selected[1], preferred[1], scratches[1] = 'scratch', 1, state
-roots['/one'] = {path='/one', expires=100}
+preferred[1] = 1
 a.state = 'idle'
 cx.agents.list = function() return {a} end
+tern.json = {encode=function(s) return string.format('%q',s) end}
+local resolve
+cx.git.repo = function() return {next=function(_, callback) resolve=callback end} end
+sent = nil
+click('review-patch')
+click('diff-change-2')
+assert(change_state.preview == nil)
+resolve({root='/one'},nil,cx)
+assert(not sent)
+click('diff-change-2')
+requests[3].callback(patch,nil,cx)
+roots['/one'] = {path='/other', expires=100}
+click('review-patch')
+assert(not sent and errorText == 'Changes and OMP projects differ')
+roots['/one'] = {path='/one', expires=100}
+a.state = 'working'
+click('review-patch')
+assert(not sent)
+a.state = 'idle'
+surface.main = {k='editor',p={text='draft',sendable=true}}
+click('review-patch')
+assert(not sent and errorText == "OMP's prompt has a draft")
+surface.main.p.text = ''
+click('review-patch')
+assert(sent[1] == 1 and sent[2]:find('index to working tree',1,true) and sent[2]:find('"same.lua"',1,true))
+assert(sent[2]:sub(-1) == '\r' and not sent[2]:find('newnew',1,true) and focused == 1)
+sent = nil
+click('diff-change-1')
+click('review-patch')
+assert(not sent)
+requests[4].callback('staged patch',nil,cx)
+click('review-patch')
+assert(sent[2]:find('HEAD to index',1,true) and not sent[2]:find('working tree',1,true))
+selected[1], scratches[1] = 'scratch', state
 local phases = {{items={{text='Existing', status='active'}}}}
 surface.main = {k='row', c={{k='editor',p={text='',sendable=true}}, {k='checklist',p={phases=phases}}}}
 set_scratch(state, '- [x] done\n- [ ] first\n- [ ] existing\n- [ ] last')
