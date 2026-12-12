@@ -48,11 +48,16 @@ local pending: { [number]: boolean } = {}
 local work: { [number]: number } = {} -- the terminal or agent pane last focused in each tab
 local roots: { [string]: { path: string, expires: number } } = {}
 
-local function is_local(cx: Cx, pane: number): boolean
+local function pane_host(cx: Cx, pane: number): ManagedHost?
 	for _, host in cx.hosts:list() do
-		if table.find(host.panes, pane) then return host.kind == "local" end
+		if table.find(host.panes, pane) then return host end
 	end
-	return false
+	return nil
+end
+
+local function is_local(cx: Cx, pane: number): boolean
+	local host = pane_host(cx, pane)
+	return host ~= nil and host.kind == "local"
 end
 
 local function failure(message: string): ServerData
@@ -95,6 +100,75 @@ local function pagination(children: { Node }, total: number)
 	}))
 end
 
+type Project = {
+	sidebar: number, target: number, cwd: string, root: string, host: string, is_local: boolean,
+	repo: GitRepo?, added: number?, removed: number?, servers: number?,
+	git_due: number, servers_due: number, timer: TimerHandle?,
+}
+local project: Project? = nil
+local collapsed = tern.kv.get("project-collapsed") == true
+
+local function project_header(p: Project?): Node
+	local items: { Node } = {}
+	if p then
+		local name = p.root:match("[^/]+/?$") or p.root
+		local title = if collapsed then "Expand project" else "Collapse project"
+		table.insert(items, ui.node("row", { role = "omp-sidebar-line" }, {
+			button((if collapsed then "▸ " else "▾ ") .. clip(name, 26), "toggle-project", {
+				variant = "quiet", title = title .. " · " .. clip(p.root, 400), aria = title .. ": " .. clip(name, 80),
+			}),
+			ui.badge(clip(p.host, 18), if p.is_local then "neutral" else "info"),
+		}))
+		if not collapsed and p.is_local then
+			local facts = {}
+			local repo = p.repo
+			if repo then
+				local branch = if type(repo.branch) == "string" and repo.branch ~= "" then repo.branch
+					elseif type(repo.head) == "string" then repo.head:sub(1, 8) else "HEAD"
+				local ahead = if repo.ahead > 0 then ` ↑{repo.ahead}` else ""
+				local behind = if repo.behind > 0 then ` ↓{repo.behind}` else ""
+				table.insert(facts, ui.node("text", {
+					text = clip(branch, 20) .. ahead .. behind, title = clip(branch, 256), tone = "accent",
+				}))
+			end
+			if p.added and p.removed then
+				table.insert(facts, ui.text({ ui.span(`+{p.added}`, "success"), ui.span(` −{p.removed}`, "error") }))
+			end
+			if p.servers then
+				table.insert(facts, button(if p.servers == 1 then "1 server" else `{p.servers} servers`, "project-servers", {
+					variant = "quiet", title = "Local TCP listeners in this project",
+				}))
+			end
+			if #facts > 0 then table.insert(items, ui.node("row", { role = "omp-sidebar-line" }, facts)) end
+		end
+	end
+	return ui.node("col", { key = "project" }, items)
+end
+
+local function header_patch(p: Project?): CanvasChange
+	local nodes: { [string]: Node | false } = { project = project_header(p) }
+	return { set = nodes }
+end
+
+local function paint_project(cx: Cx, p: Project)
+	if project == p and cx.session:pane(p.sidebar) then
+		cx.canvas:set(p.sidebar, header_patch(p))
+	end
+end
+
+local function line_totals(status: GitStatus): (number, number)
+	local added, removed = 0, 0
+	for _, file in status.staged do
+		local stat = file.staged_stat
+		if stat then added += stat[1]; removed += stat[2] end
+	end
+	for _, file in status.unstaged do
+		local stat = file.unstaged_stat
+		if stat then added += stat[1]; removed += stat[2] end
+	end
+	return added, removed
+end
+
 local function view(mode: string, body: Node): Node
 	local tabs = {}
 	for _, tab in {
@@ -103,6 +177,7 @@ local function view(mode: string, body: Node): Node
 		tabs[#tabs + 1] = button(tab[2], "select-" .. tab[1], { on = mode == tab[1] })
 	end
 	return ui.col({
+		project_header(project),
 		ui.node("row", { role = "omp-sidebar-header" }, {
 			ui.node("buttons", { label = "View" }, tabs),
 			button("", "hide-sidebar", { icon = "sidebar", title = "Hide OMP sidebar", aria = "Hide OMP sidebar" }),
@@ -202,6 +277,81 @@ local function local_helper(argv: { string }, stdin: string, done: (cx: Cx, valu
 			local decoded, value = pcall(tern.json.decode, result.stdout)
 			done(current, if decoded and type(value) == "table" then value else nil)
 		end)
+	end)
+end
+
+local function clear_project()
+	if project and project.timer then project.timer:cancel() end
+	project = nil
+end
+
+local function update_totals(cx: Cx, p: Project, status: GitStatus?)
+	local added, removed
+	if status then added, removed = line_totals(status) end
+	if p.added == added and p.removed == removed then return end
+	p.added, p.removed = added, removed
+	paint_project(cx, p)
+end
+
+local function refresh_project(cx: Cx, sidebar: number, target: number?, mode: string)
+	local info = if target then cx.session:pane(target) else nil
+	local cwd = if info then info.cwd else nil
+	if not target or not cwd or cwd == "" then
+		clear_project()
+		cx.canvas:set(sidebar, header_patch(nil))
+		return
+	end
+	local p = project
+	if not p or p.sidebar ~= sidebar or p.target ~= target or p.cwd ~= cwd then
+		clear_project()
+		local host = pane_host(cx, target)
+		local on_device = host ~= nil and host.kind == "local"
+		local name = if on_device then "Local" elseif host then host.name else "Unknown host"
+		local fresh: Project = { sidebar = sidebar, target = target, cwd = cwd, root = cwd, host = name, is_local = on_device,
+			git_due = 0, servers_due = 0 }
+		project = fresh
+		paint_project(cx, fresh)
+	end
+	local active = assert(project)
+	if not active.is_local then return end
+	local now = tern.now()
+	if not collapsed and not active.timer then
+		active.timer = tern.timer(15000, function(current: Cx?)
+			active.timer = nil
+			if not current or project ~= active or not shown or shown.pane ~= sidebar then return end
+			refresh_project(current, sidebar, target, selected[shown.tab] or "history")
+		end)
+	end
+	if now < active.git_due or (collapsed and active.git_due ~= 0) then return end
+	local due = now + 15000
+	active.git_due = due
+	cx.git:repo(target):next(function(repo, _, current)
+		if not current or project ~= active or active.git_due ~= due or not current.session:pane(sidebar) then return end
+		local root = if repo then repo.root else cwd
+		if root ~= active.root then
+			active.servers, active.added, active.removed = nil, nil, nil
+			active.servers_due = 0
+		end
+		active.root, active.repo = root, repo
+		if repo then roots[cwd] = { path = root, expires = tern.now() + 30000 } end
+		if not repo then active.added, active.removed = nil, nil end
+		paint_project(current, active)
+		if collapsed then return end
+		if repo and mode ~= "changes" then
+			current.git:status(root):next(function(status, _, latest)
+				if latest and project == active and active.repo == repo then update_totals(latest, active, status) end
+			end)
+		end
+		if mode ~= "servers" and now >= active.servers_due then
+			active.servers_due = now + 30000
+			local_helper({ "/usr/bin/python3", "servers.py", "--count", root }, "", function(latest, result)
+				if project ~= active or active.root ~= root then return end
+				local count = if result then result.count else nil
+				if active.servers == count then return end
+				active.servers = count
+				paint_project(latest, active)
+			end)
+		end
 	end)
 end
 
@@ -401,8 +551,8 @@ local function dock_scratch(cx: Cx, sidebar: number, tab: number, root: string, 
 		tern.timer(150, function(current: Cx?)
 			if not current or docked_scratch(current, tab, sidebar) ~= id then return end
 			current.layout:resize(id, "up", 200)
-			-- Leave room for the Scratch toolbar and session dock.
-			current.layout:resize(id, "up", -6)
+			-- Leave room for the project header, Scratch toolbar and session dock.
+			current.layout:resize(id, "up", if collapsed then -7 else -9)
 		end)
 		return id
 	end
@@ -1151,6 +1301,11 @@ local function scan_servers(cx: Cx, sidebar: number, target: number?, update: Up
 			end
 			table.sort(result.managed, function(a, b) return a.pane < b.pane end)
 		end
+		local header = project
+		if header and header.sidebar == sidebar and header.target == target and result.root then
+			header.servers = #result.listeners
+			header.servers_due = tern.now() + 30000
+		end
 		server_state = { pane = sidebar, target = target, data = result }
 		update(current, servers_view(result))
 	end
@@ -1410,6 +1565,10 @@ local function scan_changes(cx: Cx, sidebar: number, target: number?, update: Up
 		end
 		current.git:status(root):next(function(status, err, latest)
 			if not latest or request ~= revision or serial ~= changes_request then return end
+			local header = project
+			if header and header.sidebar == sidebar and header.target == target then
+				update_totals(latest, header, status)
+			end
 			if not status then
 				change_state = nil
 				update(latest, ui.node("empty", { icon = "diff", title = "Could not read changes", text = err, tone = "error" }))
@@ -1535,7 +1694,7 @@ local function schedule()
 end
 
 refresh = function(cx: Cx)
-	if tern.kv.get("enabled") ~= true then poll_view(nil); return end
+	if tern.kv.get("enabled") ~= true then clear_project(); poll_view(nil); return end
 	local focused = cx.session:focused()
 	local tab = if focused then cx.session:tab_of(focused) else nil
 	if shown and shown.tab ~= tab then
@@ -1555,15 +1714,19 @@ refresh = function(cx: Cx)
 			if sidebar then cx.layout:close(canvas.pane) else sidebar = canvas.pane end
 		end
 	end
-	if not tab then poll_view(nil); return end
+	if not tab then clear_project(); poll_view(nil); return end
 	local agent = source(cx, tab, if preferred[tab] then nil else focused)
 	if agent then preferred[tab] = agent.pane else preferred[tab] = nil end
 	local target = workspace_pane(cx, tab, focused, agent)
 	-- Seeds the work pane before any focus event, e.g. right after a reload.
 	if target and (target == focused or not work[tab]) then work[tab] = target end
 	load_view(tab)
-	if not sidebar and ((not target and selected[tab] ~= "agents") or mounted[tab]) then poll_view(nil); return end
+	if not sidebar then
+		clear_project()
+		if (not target and selected[tab] ~= "agents") or mounted[tab] then poll_view(nil); return end
+	end
 	local mode = selected[tab] or "history"
+	local context = if agent and (mode == "history" or mode == "todo") then agent.pane else target
 	local rows = if mode == "history" then read_history(cx, agent) else nil
 	local info = if target then cx.session:pane(target) else nil
 	local next_scope = `{tab}:{sidebar}:{mode}:{target}:{if agent then agent.pane else 0}:{if info then info.cwd else ""}`
@@ -1585,6 +1748,7 @@ refresh = function(cx: Cx)
 		if not current or current.pane ~= sidebar or not current.width then
 			shown = { tab = tab, pane = sidebar, width = if width then apply_width(cx, tab, sidebar) else nil }
 		end
+		refresh_project(cx, sidebar, context, mode)
 		set_dock(cx, sidebar, agent)
 		request_view(cx, sidebar, tab, mode, agent, target, rows, false)
 		return
@@ -1614,6 +1778,7 @@ refresh = function(cx: Cx)
 	end
 	mounted[tab] = true
 	shown = { tab = tab, pane = pane, width = layout_share(cx, tab, pane) }
+	refresh_project(cx, pane, context, mode)
 	request_view(cx, pane, tab, mode, agent, target, rows, true)
 end
 
@@ -1621,6 +1786,7 @@ local function toggle(cx: Cx)
 	if tern.kv.get("enabled") == true then
 		revision += 1
 		scope = ""
+		clear_project()
 		remember_width(cx)
 		tern.kv.set("enabled", false)
 		poll_view(nil)
@@ -1733,7 +1899,10 @@ for _, name in { "agent_state", "agent_finished", "cwd", "command_finished" } do
 		if shown and selected[shown.tab] == "agents" and name ~= "command_finished" then schedule(); return end
 		local tab = cx.session:tab_of(event.pane)
 		if not tab or not shown or shown.tab ~= tab then return end
-		if name == "command_finished" and selected[tab] ~= "changes" then return end
+		if name == "command_finished" then
+			if project and project.target == event.pane and not collapsed then project.git_due = 0
+			elseif selected[tab] ~= "changes" then return end
+		end
 		schedule()
 	end)
 end
@@ -1925,7 +2094,16 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 	if event.owner ~= OWNER then return false end
 	local tab = cx.session:tab_of(event.pane)
 	if not tab then return false end
-	if event.act == "page-prev" or event.act == "page-next" then
+	if event.act == "toggle-project" then
+		local header = project
+		if not header or header.sidebar ~= event.pane then return true end
+		collapsed = not collapsed
+		tern.kv.set("project-collapsed", collapsed)
+		if header.timer then header.timer:cancel(); header.timer = nil end
+		if not collapsed then header.git_due = 0 end
+		paint_project(cx, header)
+		refresh_project(cx, header.sidebar, header.target, selected[tab] or "history")
+	elseif event.act == "page-prev" or event.act == "page-next" then
 		offset = math.max(0, offset + (if event.act == "page-next" then PAGE else -PAGE))
 		local state = scratches[tab]
 		if selected[tab] == "scratch" and state then
@@ -1999,8 +2177,15 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 			end
 			refocus(current, tab)
 		end)
-	elseif event.act:match("^select%-") then
-		selected[tab] = event.act:sub(8)
+	elseif event.act == "project-servers" or event.act:match("^select%-") then
+		if event.act == "project-servers" then
+			local p = project
+			if not p or p.sidebar ~= event.pane or cx.session:tab_of(p.target) ~= tab then return false end
+			work[tab] = p.target
+			selected[tab] = "servers"
+		else
+			selected[tab] = event.act:sub(8)
+		end
 		save_view(tab)
 		server_state = nil
 		-- Scratch moves focus into its editor itself.

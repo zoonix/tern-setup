@@ -1,6 +1,10 @@
 # Personal Tern setup
 
-OMP Sidebar adds a resizable right-hand pane to Tern and leaves the built-in Files pane alone. Select a view at the top:
+OMP Sidebar adds a resizable right-hand pane to Tern and leaves the built-in Files pane alone. The header identifies the project and host. History and Todo follow the selected OMP agent; other views follow the workspace terminal. Click the project name to collapse or expand details. Tern remembers this choice.
+
+For local projects the header shows the Git branch, commits ahead or behind the upstream, staged plus unstaged line counts, and the number of local TCP listeners. Click the server count to open Servers. Remote panes show the folder and host without local scans.
+
+Select a view at the top:
 
 - **History** follows the active tab’s OMP conversation and shows recent prompts, the last completed reply, and saved prompt timestamps in UTC. Hover a message to copy it.
 - **Todo** shows the selected OMP agent’s live todo list and progress. **Add** appends an item and the box beside an open item marks it done; both run OMP’s own `/todo` command in that session, so send or clear a draft in its prompt first.

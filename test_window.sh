@@ -203,6 +203,23 @@ cx.pick = function(_, opts)
 end
 project_boards(cx, '/one')
 assert(opened == '/one/TODO.md')
+local adds, dels = line_totals({staged={{staged_stat={3,1}}}, unstaged={{unstaged_stat={2,4}}, {}}})
+assert(adds == 5 and dels == 5)
+local pending
+cx.git.repo = function(_, pane)
+    assert(pane == 1)
+    return {next=function(_, callback) pending=callback end}
+end
+cx.hosts.list = function() return {{kind='local',panes={1}}, {kind='remote',name='Build',panes={2}}} end
+refresh_project(cx,9,1,'history')
+project.repo = {branch='main',ahead=2,behind=1}
+assert(project_header(project).c[2].c[1].p.text == 'main ↑2 ↓1')
+collapsed = true
+assert(#project_header(project).c == 1)
+collapsed = false
+refresh_project(cx,9,2,'history')
+pending({root='/stale'},nil,cx)
+assert(project.host == 'Build' and project.root ~= '/stale' and #project_header(project).c == 1)
 print('Window regression checks passed')
 LUA
 luau "$file"

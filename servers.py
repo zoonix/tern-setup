@@ -165,6 +165,9 @@ def main(pane_id, action):
 
 if __name__ == "__main__":
     try:
-        json.dump(main(int(sys.argv[1]), sys.argv[2]), sys.stdout)
+        if sys.argv[1] == "--count":
+            json.dump({"count": len(listeners(Path(sys.argv[2])))}, sys.stdout)
+        else:
+            json.dump(main(int(sys.argv[1]), sys.argv[2]), sys.stdout)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         json.dump({"error": str(error)}, sys.stdout)

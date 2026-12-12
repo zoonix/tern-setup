@@ -1,7 +1,7 @@
 schema = 1
 id = "omp-sidebar"
 name = "OMP Sidebar"
-version = "0.16.0"
+version = "0.17.0"
 description = "Agent control center, OMP history and todos, Git changes, local dev servers, and project notes."
 icon = "sidebar"
 window = "window.luau"
