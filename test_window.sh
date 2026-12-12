@@ -32,11 +32,11 @@ assert(selected[1] == 'todo' and selected[2] == 'servers')
 local files = {}
 for i = 1, 1000 do files[i] = {path = 'file' .. i, unstaged = 'modified'} end
 local status = { conflicts = {}, staged = {{path = 'index'}}, unstaged = files }
-local _, paths = changes_view(status)
-assert(#paths == PAGE and paths[1] == 'index')
+local _, changes = changes_view(status)
+assert(#changes == PAGE and changes[1].path == 'index' and changes[1].staged)
 offset = PAGE
-_, paths = changes_view(status)
-assert(paths[1] == 'file' .. PAGE and #paths == PAGE)
+_, changes = changes_view(status)
+assert(changes[1].path == 'file' .. PAGE and #changes == PAGE)
 offset = 0
 local a, b = { pane = 1, command = 'omp', cwd = '/one' }, { pane = 2, command = 'omp', cwd = '/two' }
 local sent, errorText, surface, saved, read, appended, toast
@@ -120,6 +120,30 @@ roster[1].state = 'idle'; roster[4].state = 'exited'
 events.agent_finished({pane=6}, cx)
 assert(widgets.agents.render().command == 'plugin.omp-sidebar.agents')
 next_waiting(cx); assert(focused == 6 and errorText == 'No agents need input.')
+local both = {path='same.lua', staged='modified', unstaged='modified'}
+local mixed = {conflicts={}, staged={both}, unstaged={both}}
+local _, entries = changes_view(mixed)
+local requests, copied = {}, nil
+ui.diff = function(text, path) return node('diff', {text=text, path=path}) end
+cx.git = {diff=function(_, root, opts)
+    return {next=function(_, callback) table.insert(requests, {opts=opts, callback=callback}) end}
+end}
+cx.copy = function(_, text) copied = text end
+selected[1] = 'changes'
+change_state = {pane=9, root='/one', status=mixed, rows=entries}
+local function click(act) events.canvas_action({owner=OWNER,pane=9,act=act}, cx) end
+click('diff-change-1')
+click('diff-change-2')
+assert(requests[1].opts.staged and not requests[2].opts.staged and requests[2].opts.path == 'same.lua')
+local patch = '@@ -1 +1 @@\n-old\n+' .. string.rep('new', 10000)
+requests[2].callback(patch, nil, cx)
+requests[1].callback('stale', nil, cx)
+click('copy-patch')
+assert(copied == patch)
+local displayed = patch_view(change_state.preview).c
+assert(displayed[#displayed].k == 'diff' and #displayed[#displayed].p.text < #patch)
+click('diff-change-2')
+assert(change_state.preview == nil)
 print('Window regression checks passed')
 LUA
 luau "$file"

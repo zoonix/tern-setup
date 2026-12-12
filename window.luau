@@ -37,7 +37,10 @@ local function save_view(tab: number)
 	tern.kv.set("view:" .. tostring(tab), { mode = selected[tab], tasks = listing[tab] == true })
 end
 local dock_key: string? = nil
-local change_state: { pane: number, root: string, paths: { string } }? = nil
+type Change = { path: string, staged: boolean }
+type Preview = { row: Change, patch: string?, error: string? }
+type Changes = { pane: number, root: string, status: GitStatus, rows: { Change }, preview: Preview? }
+local change_state: Changes? = nil
 local server_state: { pane: number, target: number?, data: ServerData }? = nil
 local poll: { mode: string, timer: TimerHandle }? = nil
 local refresh: (cx: Cx) -> ()
@@ -1177,12 +1180,35 @@ end
 
 local CHANGE_TONES = { added = "success", deleted = "error", modified = "info" }
 
--- The view, and the repo-relative path each row's button opens.
-local function changes_view(status: GitStatus?, err: string?): (Node, { string })
-	local paths: { string } = {}
-	if not status then
-		return ui.node("empty", { icon = "diff", title = "Could not read changes", text = err, tone = "error" }), paths
+local function same_change(a: Change, b: Change): boolean
+	return a.path == b.path and a.staged == b.staged
+end
+
+local function patch_view(preview: Preview): Node
+	local patch = preview.patch
+	if preview.error then return ui.node("text", { tone = "error", text = clip(preview.error, 400) }) end
+	if not patch then return ui.text("Loading diff…") end
+	if patch == "" then return ui.text("No text diff available. Open the file or Git for details.") end
+	local children = { ui.row({
+		ui.text(if preview.row.staged then "Staged" else "Working tree"),
+		button("Copy patch", "copy-patch"),
+	}) }
+	-- Leave room for the list and JSON escaping within the canvas's 256 KiB limit.
+	local text = clip(patch, 20000)
+	if #patch > 20000 then
+		table.insert(children, ui.text("Preview truncated. Copy patch copies the full diff."))
 	end
+	if text:find("\n@@ ", 1, true) or text:sub(1, 3) == "@@ " then
+		table.insert(children, ui.diff(text, clip(preview.row.path, 256)))
+	else
+		-- Binary changes, mode changes and pure renames have metadata but no text hunks.
+		table.insert(children, ui.text(text))
+	end
+	return ui.col(children)
+end
+
+local function changes_view(status: GitStatus, preview: Preview?): (Node, { Change })
+	local rows: { Change } = {}
 	local children = {}
 	local total = 0
 	local function section(label: string, files: { GitFile }, staged: boolean)
@@ -1192,7 +1218,9 @@ local function changes_view(status: GitStatus?, err: string?): (Node, { string }
 		table.insert(children, ui.rule(`{label} ({#files})`))
 		for i = math.max(1, offset + 1 - start), math.min(#files, offset + PAGE - start) do
 			local file = files[i]
-			table.insert(paths, file.path)
+			local row = { path = file.path, staged = staged }
+			table.insert(rows, row)
+			local expanded = preview and same_change(row, preview.row)
 			local kind = file.conflict or (if staged then file.staged else file.unstaged) or ""
 			local stat = if staged then file.staged_stat else file.unstaged_stat
 			local name = file.path:match("[^/]+/?$") or file.path
@@ -1201,27 +1229,45 @@ local function changes_view(status: GitStatus?, err: string?): (Node, { string }
 				table.insert(facts, ui.text({ ui.span("+" .. stat[1], "success"), ui.span(" −" .. stat[2], "error") }))
 			end
 			table.insert(facts, ui.badge(kind, CHANGE_TONES[kind] or "neutral"))
+			local path = file.path:sub(1, #file.path - #name)
+			if type(file.old_path) == "string" then path = file.old_path .. " → " .. file.path end
+			local labels = { button(clip(name, 120), "open-change-" .. #rows, { variant = "quiet", title = clip(file.path, 240) }) }
+			if path ~= "" then table.insert(labels, ui.node("text", { text = clip(path, 120), tone = "muted" })) end
+			table.insert(facts, button(if expanded then "Hide" else "Diff", "diff-change-" .. #rows, { on = expanded == true }))
 			table.insert(children, ui.node("row", { justify = "between", align = "center" }, {
-				ui.row({
-					button(clip(name, 120), "open-change-" .. #paths, { variant = "quiet", title = clip(file.path, 240) }),
-					ui.node("text", { text = clip(file.path:sub(1, #file.path - #name), 120), tone = "muted" }),
-				}),
-				ui.row(facts),
+				ui.col(labels), ui.row(facts),
 			}))
+			if expanded and preview then table.insert(children, patch_view(preview)) end
 		end
 	end
 	section("Conflicts", status.conflicts, false)
 	section("Staged", status.staged, true)
 	section("Changes", status.unstaged, false)
 	if total == 0 then
-		return ui.node("empty", { icon = "check", title = "No changes", text = "The working tree is clean." }), paths
+		return ui.node("empty", { icon = "check", title = "No changes", text = "The working tree is clean." }), rows
 	end
 	table.insert(children, 1, ui.node("row", { justify = "between", align = "center" }, {
 		ui.text(if total == 1 then "1 change" else `{total} changes`),
 		button("Open Git", "open-git", { icon = "branch" }),
 	}))
 	pagination(children, total)
-	return ui.col(children), paths
+	return ui.col(children), rows
+end
+
+local function draw_changes(cx: Cx, state: Changes)
+	local body, rows = changes_view(state.status, state.preview)
+	state.rows = rows
+	cx.canvas:set(state.pane, { view = view("changes", body) })
+end
+
+local function load_patch(cx: Cx, state: Changes, preview: Preview)
+	local row = preview.row
+	cx.git:diff(state.root, { path = row.path, staged = row.staged }):next(function(patch, err, current)
+		if not current or change_state ~= state or state.preview ~= preview or not current.session:pane(state.pane) then return end
+		if patch == preview.patch and err == preview.error then return end
+		preview.patch, preview.error = patch, err
+		draw_changes(current, state)
+	end)
 end
 
 local function scan_changes(cx: Cx, sidebar: number, target: number?, update: Update)
@@ -1231,12 +1277,33 @@ local function scan_changes(cx: Cx, sidebar: number, target: number?, update: Up
 	if not target then update(cx, ui.text("Focus a local terminal in a project.")); return end
 	project_root(cx, target, function(current, root, reason)
 		if request ~= revision or serial ~= changes_request then return end
-		if not root then update(current, ui.text(clip(reason or "Could not resolve project.", 512))); return end
+		if not root then
+			change_state = nil
+			update(current, ui.text(clip(reason or "Could not resolve project.", 512)))
+			return
+		end
 		current.git:status(root):next(function(status, err, latest)
 			if not latest or request ~= revision or serial ~= changes_request then return end
-			local body, paths = changes_view(status, err)
-			change_state = { pane = sidebar, root = root, paths = paths }
+			if not status then
+				change_state = nil
+				update(latest, ui.node("empty", { icon = "diff", title = "Could not read changes", text = err, tone = "error" }))
+				return
+			end
+			local previous = change_state
+			local preview = if previous and previous.root == root and previous.pane == sidebar then previous.preview else nil
+			local body, rows = changes_view(status, preview)
+			local state: Changes = { pane = sidebar, root = root, status = status, rows = rows }
+			change_state = state
 			update(latest, body)
+			if preview then
+				for _, row in rows do
+					if same_change(row, preview.row) then
+						state.preview = preview
+						load_patch(latest, state, preview)
+						break
+					end
+				end
+			end
 		end)
 	end)
 end
@@ -1797,10 +1864,31 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 			end)
 			return true
 		end
-		local path = state.paths[tonumber(event.act:match("^open%-change%-(%d+)$")) or 0]
-		if not path then return false end
-		local full = state.root .. "/" .. path
-		if tern.fs.exists(full) then cx:open(full) else cx:toast("info", "That file is gone", path) end
+		if event.act == "copy-patch" then
+			local patch = state.preview and state.preview.patch
+			if patch then cx:copy(patch); cx:toast("success", "Patch copied") end
+			return true
+		end
+		local action, index = event.act:match("^(%a+)%-change%-(%d+)$")
+		local row = state.rows[tonumber(index) or 0]
+		if not row then return false end
+		if action == "diff" then
+			local open = state.preview
+			if open and same_change(open.row, row) then
+				state.preview = nil
+				draw_changes(cx, state)
+			else
+				local preview: Preview = { row = row }
+				state.preview = preview
+				draw_changes(cx, state)
+				load_patch(cx, state, preview)
+			end
+		elseif action == "open" then
+			local full = state.root .. "/" .. row.path
+			if tern.fs.exists(full) then cx:open(full) else cx:toast("info", "That file is gone", row.path) end
+		else
+			return false
+		end
 	elseif selected[tab] == "scratch" then
 		local state = scratches[tab]
 		if not state or state.sidebar ~= event.pane then return false end
