@@ -93,14 +93,45 @@ function M.status_bar(agent: AgentBlock?): Node
 end
 
 M.waiting_count = 0
+M.unread = 0
+M.inbox = false
 
-function M.update_attention(cx: Cx)
+-- Keep reply previews in this window only. A pane can finish several turns.
+type Completion = { id: number, pane: number, project: string, failed: boolean, preview: string?, unread: boolean, at: number }
+local completions: { Completion } = {}
+local serial = 0
+
+local function refresh_count()
 	local count = 0
+	for _, item in completions do
+		if item.unread then count += 1 end
+	end
+	M.unread = count
+	tern.chrome.refresh()
+end
+
+function M.update_attention(cx: Cx, finished: AgentFinishedEvent?)
+	local count = 0
+	local completed: AgentBlock? = nil
 	for _, agent in cx.agents:list() do
 		if agent.state == "waiting_input" then count += 1 end
+		if finished and finished.pane == agent.pane then completed = agent end
 	end
-	if count ~= M.waiting_count then
-		M.waiting_count = count
+	local changed = count ~= M.waiting_count
+	M.waiting_count = count
+	if finished and (finished.result == "done" or finished.result == "failed") then
+		local cwd = if completed then completed.cwd else ""
+		local message = if completed then completed.last_message else nil
+		serial += 1
+		table.insert(completions, 1, {
+			id = serial, pane = finished.pane, at = tern.now(), failed = finished.result == "failed",
+			project = Sidebar.clip(cwd:match("[^/]+/?$") or "Agent", 36),
+			preview = if type(message) == "string" then (Sidebar.clip(message, 240):gsub("%s+", " ")) else nil,
+			unread = cx.session:focused() ~= finished.pane,
+		})
+		if #completions > 20 then table.remove(completions) end
+		refresh_count()
+	elseif changed then
 		tern.chrome.refresh()
 	end
 end
@@ -119,15 +150,24 @@ function M.live(cx: Cx): { AgentBlock }
 	return agents
 end
 
-function M.focus(cx: Cx, pane: number)
+function M.focus(cx: Cx, pane: number): boolean
 	local info = cx.session:pane(pane)
-	if not info or info.exited then cx:toast("info", "That agent has exited."); return end
+	if not info or info.exited then cx:toast("info", "That agent has exited."); return false end
 	if info.parked then
 		local ok, err = cx.layout:unpark(pane)
 		if not ok then cx:toast("error", "Could not show agent", err) end
-		return
+		return ok
 	end
 	cx.layout:focus(pane)
+	return true
+end
+
+function M.focus_live(cx: Cx, pane: number): boolean
+	for _, agent in cx.agents:list() do
+		if agent.pane == pane and agent.state ~= "exited" then return M.focus(cx, pane) end
+	end
+	cx:toast("info", "That agent has exited.")
+	return false
 end
 
 function M.next_waiting(cx: Cx)
@@ -143,11 +183,69 @@ function M.next_waiting(cx: Cx)
 	if first then M.focus(cx, first) else cx:toast("info", "No agents need input.") end
 end
 
+function M.inbox_action(cx: Cx, act: string)
+	if act == "inbox-toggle" then
+		M.inbox = not M.inbox
+	else
+		local action, id = act:match("^inbox%-(%a+)%-(%d+)$")
+		for index, item in completions do
+			if item.id ~= tonumber(id) then continue end
+			if action == "dismiss" then
+				table.remove(completions, index)
+			elseif action == "read" then
+				item.unread = false
+			elseif action == "focus" then
+				if M.focus_live(cx, item.pane) then item.unread = false end
+			end
+			refresh_count()
+			break
+		end
+	end
+	Sidebar.refresh(cx)
+end
+
+local function inbox_view(agents: { AgentBlock }): Node
+	local children = { ui.node("row", { justify = "between", align = "center" }, {
+		ui.text(`Inbox ({M.unread} unread)`), Sidebar.button("Live agents", "inbox-toggle"),
+	}) }
+	if #completions == 0 then
+		table.insert(children, ui.text("Completed and failed turns will appear here."))
+	end
+	local live: { [number]: boolean } = {}
+	for _, agent in agents do live[agent.pane] = true end
+	local now = tern.now()
+	for _, item in completions do
+		local mins = math.floor((now - item.at) / 60000)
+		local age = if mins < 1 then "just now" elseif mins < 60 then `{mins}m ago` else `{math.floor(mins / 60)}h ago`
+		local target = `{item.project} · #{item.pane}`
+		table.insert(children, ui.rule(target))
+		local result = if item.failed then "Failed" else "Done"
+		table.insert(children, ui.row({
+			ui.badge(if item.unread then "New · " .. result else result, if item.failed then "error" else "success"),
+			ui.node("text", { text = age, tone = "muted" }),
+		}))
+		if item.preview and item.preview ~= "" then table.insert(children, ui.text(item.preview)) end
+		local actions = {}
+		if live[item.pane] then
+			table.insert(actions, Sidebar.button("Focus", "inbox-focus-" .. item.id, { aria = "Focus " .. target }))
+		end
+		if item.unread then
+			table.insert(actions, Sidebar.button("Mark read", "inbox-read-" .. item.id, { aria = "Mark read · " .. target }))
+		end
+		table.insert(actions, Sidebar.button("Dismiss", "inbox-dismiss-" .. item.id, { variant = "quiet", aria = "Dismiss · " .. target }))
+		table.insert(children, ui.node("row", { wrap = true, gap = "xs" }, actions))
+	end
+	return ui.col(children)
+end
+
 function M.view(cx: Cx): Node
 	local agents = M.live(cx)
+	if M.inbox then return inbox_view(agents) end
 	Sidebar.clamp_page(#agents)
-	local children = { ui.node("row", { justify = "between", align = "center" }, {
-		ui.text(`Agents ({#agents})`), Sidebar.button("New agent", "new-agent", { icon = "plus" }),
+	local children = { ui.node("row", { justify = "between", align = "center", wrap = true }, {
+		ui.text(`Agents ({#agents})`),
+		Sidebar.button(if M.unread > 0 then `Inbox ({M.unread})` else "Inbox", "inbox-toggle"),
+		Sidebar.button("New agent", "new-agent", { icon = "plus" }),
 	}) }
 	if #agents == 0 then
 		table.insert(children, ui.text("No active agents in this window."))

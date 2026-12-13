@@ -310,9 +310,19 @@ for index, tab in Sidebar.VIEWS do
 	tern.command({
 		id = tab[1], title = if agents then "Show agent control center" else "Show OMP " .. tab[2],
 		icon = if agents then "app-omp" else "sidebar", keys = if agents then nil else { "ctrl+cmd+" .. (index - 1) },
-		run = function(cx: Cx) show_view(cx, tab[1]) end,
+		run = function(cx: Cx)
+			if agents then Agents.inbox = false end
+			show_view(cx, tab[1])
+		end,
 	})
 end
+tern.command({
+	id = "inbox", title = "Show agent completion inbox", icon = "app-omp",
+	run = function(cx: Cx)
+		Agents.inbox = true
+		show_view(cx, "agents")
+	end,
+})
 tern.command({
 	id = "next-waiting", title = "Next waiting agent", icon = "app-omp", keys = { "ctrl+cmd+j" }, run = Agents.next_waiting,
 })
@@ -322,12 +332,15 @@ tern.command({
 })
 tern.chrome.widget("agents", {
 	name = "Agent attention",
-	description = "Focus the next waiting agent, or open the agent control center",
+	description = "Focus waiting agents, check unread completions or open the agent control center",
 	icon = "app-omp",
 	render = function(): WidgetView
 		if Agents.waiting_count > 0 then
 			return { text = `{Agents.waiting_count} waiting`, tone = "warning", title = "Next waiting agent",
 				command = "plugin.omp-sidebar.next-waiting" }
+		end
+		if Agents.unread > 0 then
+			return { text = `{Agents.unread} unread`, title = "Show agent completion inbox", command = "plugin.omp-sidebar.inbox" }
 		end
 		return { text = "Agents", title = "Show agent control center", command = "plugin.omp-sidebar.agents" }
 	end,
@@ -388,8 +401,10 @@ tern.on("focus", function(event: { pane: number, tab: number }, cx: Cx)
 	Sidebar.schedule()
 end)
 for _, name in { "agent_state", "agent_finished", "cwd", "command_finished" } do
-	tern.on(name, function(event: { pane: number }, cx: Cx)
-		if name == "agent_state" or name == "agent_finished" then Agents.update_attention(cx) end
+	tern.on(name, function(event: { pane: number, result: string? }, cx: Cx)
+		if name == "agent_state" or name == "agent_finished" then
+			Agents.update_attention(cx, if name == "agent_finished" then event :: AgentFinishedEvent else nil)
+		end
 		if Sidebar.shown and Sidebar.selected[Sidebar.shown.tab] == "agents" and name ~= "command_finished" then Sidebar.schedule(); return end
 		local tab = cx.session:tab_of(event.pane)
 		if not tab or not Sidebar.shown or Sidebar.shown.tab ~= tab then return end
@@ -440,19 +455,14 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		end
 	elseif event.act:match("^history%-") and (Sidebar.selected[tab] or "history") == "history" then
 		History.action(cx, tab, event.act)
+	elseif event.act:match("^inbox%-") and Sidebar.selected[tab] == "agents" then
+		Agents.inbox_action(cx, event.act)
 	elseif event.act == "new-agent" then
 		Sidebar.refocus(cx, tab)
 		cx:command("new_agent_block")
 	elseif event.act:match("^agent%-focus%-%d+$") then
-		local pane = tonumber(event.act:match("%d+$"))
-		for _, agent in cx.agents:list() do
-			if agent.pane == pane and agent.state ~= "exited" then
-				Agents.focus(cx, agent.pane)
-				return true
-			end
-		end
-		cx:toast("info", "That agent has exited.")
-		Sidebar.refresh(cx)
+		local pane = tonumber(event.act:match("%d+$")) :: number
+		if not Agents.focus_live(cx, pane) then Sidebar.refresh(cx) end
 	elseif event.act == "hide-sidebar" then
 		toggle(cx)
 	elseif event.act == "choose-omp" then
@@ -487,6 +497,7 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 			Sidebar.selected[tab] = "servers"
 		else
 			Sidebar.selected[tab] = event.act:sub(8)
+			if Sidebar.selected[tab] == "agents" then Agents.inbox = false end
 		end
 		Sidebar.save_view(tab)
 		Servers.state = nil

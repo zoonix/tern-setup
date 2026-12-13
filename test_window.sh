@@ -158,7 +158,7 @@ Agents.next_waiting(cx); assert(focused == 6)
 Agents.next_waiting(cx); assert(focused == 14)
 Agents.next_waiting(cx); assert(focused == 6)
 roster[1].state = 'idle'; roster[4].state = 'exited'
-events.agent_finished({pane=6}, cx)
+events.agent_finished({pane=6,result='exited'}, cx)
 assert(widgets.agents.render().command == 'plugin.omp-sidebar.agents')
 Agents.next_waiting(cx); assert(focused == 6 and errorText == 'No agents need input.')
 local both = {path='same.lua', staged='modified', unstaged='modified'}
@@ -561,6 +561,49 @@ Sidebar.refresh = function() openedMode = Sidebar.selected[1] end
 for _, mode in {'history','todo','changes','servers','scratch','agents'} do
     commands[mode](cx)
     assert(store['enabled:'] and openedMode == mode and store['view:1'].mode == mode and Sidebar.selected[2] == 'servers')
+end
+do
+    local list = cx.agents.list
+    local worker = {pane=2, state='idle', cwd='/work/app', last_message='first reply'}
+    cx.agents.list = function() return {worker} end
+    commands.inbox(cx)
+    assert(openedMode == 'agents' and Agents.inbox and Agents.unread == 0)
+    events.agent_finished({pane=2,result='done'}, cx)
+    local first = Agents.view(cx).c
+    assert(table.find(first, 'first reply') and widgets.agents.render().text == '1 unread')
+    local actions = first[#first].c
+    local mark, dismiss = actions[2].p.actions.click, actions[3].p.actions.click
+    worker.last_message, worker.state = 'second reply', 'waiting_input'
+    events.agent_finished({pane=2,result='failed'}, cx)
+    assert(widgets.agents.render().command == 'plugin.omp-sidebar.next-waiting')
+    local both = Agents.view(cx).c
+    assert(table.find(both,'second reply') < table.find(both,'first reply'))
+    assert(both[3].c[1] == 'New · Failed')
+    local jump = both[5].c[1].p.actions.click
+    click(mark)
+    assert(Agents.unread == 1 and table.find(Agents.view(cx).c, 'first reply'))
+    click(dismiss)
+    click(dismiss)
+    assert(not table.find(Agents.view(cx).c, 'first reply') and Agents.unread == 1)
+    worker.state = 'exited'
+    events.agent_finished({pane=2,result='closed'}, cx)
+    click(jump)
+    assert(focused == 1 and widgets.agents.render().command == 'plugin.omp-sidebar.inbox')
+    worker.state = 'idle'
+    click(jump)
+    assert(focused == 2 and Agents.unread == 0)
+    events.agent_finished({pane=2,result='done'}, cx)
+    assert(Agents.unread == 0)
+    focused = 1
+    for i=1,21 do
+        worker.last_message = 'completion ' .. i
+        events.agent_finished({pane=2,result='done'}, cx)
+    end
+    local recent = Agents.view(cx).c
+    assert(Agents.unread == 20 and not table.find(recent,'completion 1') and table.find(recent,'completion 2'))
+    click('inbox-toggle')
+    assert(not Agents.inbox)
+    cx.agents.list = list
 end
 do
     windowKey = '2'
