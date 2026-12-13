@@ -17,6 +17,13 @@ local scanning = false
 M.state = nil :: { pane: number, target: number?, data: ServerData }?
 
 local pending: { [number]: boolean } = {}
+-- Shell integration reports a prompt even with an unsent command on the line.
+-- Only a new, never-focused background shell is safe to type into.
+local untouched: { [number]: boolean } = {}
+
+function M.focused(pane: number)
+	untouched[pane] = nil
+end
 local timed_out: Flags = {}
 local preview: number? = nil
 
@@ -59,6 +66,10 @@ local function status(info: PaneInfo, pane: number, command: string): string
 	return if info.at_prompt then "idle" else "waiting for shell"
 end
 
+local function listener_id(root: string, server: Listener): string
+	return tern.sha256(`{root}\0{server.pid}:{server.port}:{server.birth}`)
+end
+
 function M.view(state: ServerData?): Node
 	local children = { ui.row({ ui.text("Dev servers"), Sidebar.button("Refresh", "servers-refresh") }) }
 	local function add(node: Node) children[#children + 1] = node end
@@ -78,10 +89,12 @@ function M.view(state: ServerData?): Node
 		total += 1
 		return total > Sidebar.offset and total <= Sidebar.offset + Sidebar.PAGE
 	end
-	for i, server in state.listeners do
+	local root = state.root :: string
+	for _, server in state.listeners do
 		local record = if server.pane then by_pane[server.pane] else nil
 		if not visible() then continue end
-		local buttons = { Sidebar.button("Open", "open-server-" .. i), Sidebar.button("Stop", "stop-server-" .. i) }
+		local id = listener_id(root, server)
+		local buttons = { Sidebar.button("Open", "open-server-" .. id), Sidebar.button("Stop", "stop-server-" .. id) }
 		add(ui.node("row", { role = "omp-sidebar-line" }, {
 			ui.row({ ui.badge(":" .. server.port, "success"), ui.text(Sidebar.clip(if record then record.name else server.command, 160)) }),
 			ui.row(buttons),
@@ -100,7 +113,6 @@ function M.view(state: ServerData?): Node
 		}))
 		if record.logs then add(ui.text(record.logs)) end
 	end
-	local root = state.root :: string
 	local _, prefs = preferences(root)
 	local count = 0
 	for _, script in state.scripts do
@@ -182,14 +194,29 @@ function M.scan(cx: Cx, sidebar: number, target: number?, update: Sidebar.Update
 	end
 end
 
-function M.run_when_ready(cx: Cx, pane: number, command: string, interrupt: boolean)
+local function launch(cx: Cx, record: Record, previous: number?)
+	local pane = cx.layout:new_tab({ cwd = record.root }, { focus = false })
+	if not pane then
+		cx:toast("error", "Could not start " .. record.name)
+		return
+	end
+	local records: { [string]: Record } = tern.kv.get("server-panes") or {}
+	if previous then records[tostring(previous)] = nil end
+	records[tostring(pane)] = record
+	tern.kv.set("server-panes", records)
+	untouched[pane] = true
+	M.run_when_ready(cx, pane, record, false)
+end
+
+function M.run_when_ready(cx: Cx, pane: number, record: Record, interrupt: boolean)
 	if pending[pane] then return end
 	local info = cx.session:pane(pane)
 	if interrupt then
-		if not info or info.exited then return end
+		if not info then return end
+		if info.exited or info.error then launch(cx, record, pane); return end
 		if not info.at_prompt then
 			local running = info.running
-			if not running or running.line ~= command then
+			if not running or running.line ~= record.command then
 				cx:toast("error", "Server terminal is busy", "Restart only interrupts its own server command.")
 				return
 			end
@@ -205,7 +232,14 @@ function M.run_when_ready(cx: Cx, pane: number, command: string, interrupt: bool
 		local latest = current.session:pane(pane)
 		if latest and latest.at_prompt then
 			pending[pane] = nil
-			current:run(pane, command .. "\r")
+			if untouched[pane] and not latest.focused and current.session:focused() ~= pane then
+				current:run(pane, record.command .. "\r")
+			elseif interrupt then
+				launch(current, record, pane)
+				return
+			else
+				current:toast("info", "Server start canceled: terminal focused")
+			end
 		elseif tern.now() < deadline and (not latest or not latest.exited) then
 			tern.timer(120, run)
 			return
@@ -226,21 +260,17 @@ local function start_script(cx: Cx, root: string, script: Script, records: { [st
 		local pane = tonumber(id) :: number
 		local info = cx.session:pane(pane)
 		if not info or info.exited or info.error then continue end
-		if info.at_prompt and not pending[pane] then
-			M.run_when_ready(cx, pane, command, false)
-		elseif timed_out[id] then
-			continue
+		if pending[pane] then return end
+		if timed_out[id] or info.at_prompt then
+			if untouched[pane] and info.at_prompt and not info.focused and cx.session:focused() ~= pane then
+				M.run_when_ready(cx, pane, record, false)
+			else
+				launch(cx, record, pane)
+			end
 		end
 		return
 	end
-	local pane = cx.layout:new_tab({ cwd = root }, { focus = false })
-	if not pane then
-		cx:toast("error", "Could not start " .. script.name)
-		return
-	end
-	records[tostring(pane)] = { root = root, name = script.name, command = command }
-	tern.kv.set("server-panes", records)
-	M.run_when_ready(cx, pane, command, false)
+	launch(cx, { root = root, name = script.name, command = command }, nil)
 end
 
 local function show_output(cx: Cx, sidebar: number, target: number, pane: number)
@@ -304,19 +334,24 @@ function M.action(cx: Cx, event: CanvasAction): boolean
 			show_output(cx, event.pane, target, pane)
 			Sidebar.refresh(cx)
 		else
-			M.run_when_ready(cx, pane, record.command, true)
+			M.run_when_ready(cx, pane, record, true)
 		end
 		return true
 	end
-	local n = tonumber(event.act:match("^open%-server%-(%d+)$"))
-	local server = if n then data.listeners[n] else nil
-	if server then
+	local verb, token = event.act:match("^(%a+)%-server%-(%x+)$")
+	if verb ~= "open" and verb ~= "stop" then return false end
+	local server: Listener? = nil
+	for _, candidate in data.listeners do
+		if listener_id(root, candidate) == token then server = candidate; break end
+	end
+	if not server then
+		cx:toast("info", "Server changed. Refresh and try again.")
+		return true
+	end
+	if verb == "open" then
 		cx:open("http://localhost:" .. server.port)
 		return true
 	end
-	n = tonumber(event.act:match("^stop%-server%-(%d+)$"))
-	server = if n then data.listeners[n] else nil
-	if not server then return false end
 	local cwd = Sidebar.local_cwd(cx, target)
 	if not cwd then
 		cx:toast("error", "Focus a local terminal in a project.")
@@ -334,6 +369,7 @@ function M.action(cx: Cx, event: CanvasAction): boolean
 end
 
 function M.pane_closed(pane: number)
+	untouched[pane] = nil
 	pending[pane] = nil
 	if preview == pane then preview = nil end
 	timed_out[tostring(pane)] = nil

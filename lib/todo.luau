@@ -12,6 +12,18 @@ function M.quoted(text: string): string
 	return '"' .. text:gsub('[\\"]', "\\%0") .. '"'
 end
 
+-- OMP trims ECMAScript whitespace. A bare /todo done completes the entire list.
+local function whitespace(c: number): boolean
+	return c <= 0x20 or c == 0xA0 or c == 0x1680 or (c >= 0x2000 and c <= 0x200A)
+		or c == 0x2028 or c == 0x2029 or c == 0x202F or c == 0x205F or c == 0x3000 or c == 0xFEFF
+end
+
+local function safe_label(text: string): boolean
+	if text == "" or text:find("%c") then return false end
+	local last = utf8.offset(text, -1) :: number
+	return not whitespace(utf8.codepoint(text)) and not whitespace(utf8.codepoint(text, last))
+end
+
 -- Rows rather than the native checklist, whose items take no clicks.
 
 function M.view(agent: AgentBlock?, phases: { any }?): Node
@@ -35,7 +47,9 @@ function M.view(agent: AgentBlock?, phases: { any }?): Node
 			local label = Sidebar.clip(text, 160)
 			table.insert(rows, ui.row({
 				if settled then Sidebar.button("", "todo-noop", { icon = if item.status == "done" then "check" else "minus", disabled = true })
-					else Sidebar.button("", "todo-done=" .. tern.sha256(text), { icon = "square", title = "Mark done", aria = "Mark done: " .. label }),
+					else Sidebar.button("", "todo-done=" .. tern.sha256(text), {
+						icon = "square", disabled = not safe_label(text), title = "Mark done", aria = "Mark done: " .. label,
+					}),
 				ui.text({ ui.span(label, if settled then "muted" elseif item.status == "active" then "strong" else nil) }),
 			}))
 		end
@@ -78,7 +92,8 @@ function M.confirm_tasks(cx: Cx, agent: AgentBlock, expected: { [string]: boolea
 				for _, item in phase.items or {} do
 					if type(item.text) == "string" then
 						local key = M.task_key(item.text)
-						if expected[key] == false or (expected[key] and item.status == "done") then expected[key] = nil end
+						if expected[key] == false then expected[key] = nil end
+						if expected[item.text] and item.status == "done" then expected[item.text] = nil end
 					end
 				end
 			end
@@ -102,19 +117,27 @@ function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 		-- OMP fuzzy-matches the raw remainder for done; only append tokenizes quotes.
 		local phases = Agents.omp_phases(cx, agent.pane)
 		if not phases then cx:toast("info", "No visible OMP checklist"); return true end
+		local selected: string? = nil
+		local counts: { [string]: number } = {}
 		for _, phase in phases do
 			for _, item in phase.items or {} do
 				local text = item.text
-				if type(text) == "string" and text:find("%S") and not text:find("%c") and tern.sha256(text) == event.value then
-					if Agents.paste_prompts(cx, agent, { "/todo done " .. text }) then
-						M.confirm_tasks(cx, agent, { [M.task_key(text)] = true })
-					end
-					Sidebar.refocus(cx, tab)
-					return true
+				if type(text) ~= "string" then continue end
+				local key = M.task_key(text)
+				counts[key] = (counts[key] or 0) + 1
+				if item.status ~= "done" and item.status ~= "dropped" and tern.sha256(text) == event.value then
+					selected = text
 				end
 			end
 		end
-		cx:toast("info", "Task changed or unavailable. Check OMP.")
+		if not selected or not safe_label(selected) then
+			cx:toast("info", "Task changed or unavailable. Check OMP.")
+		elseif counts[M.task_key(selected)] ~= 1 then
+			cx:toast("info", "Multiple tasks match. Complete this task in OMP.")
+		elseif Agents.paste_prompts(cx, agent, { "/todo done " .. selected }) then
+			M.confirm_tasks(cx, agent, { [selected] = true })
+			Sidebar.refocus(cx, tab)
+		end
 	elseif event.act == "todo-add" then
 		local agent = Agents.source(cx, tab, nil)
 		if not agent then return true end

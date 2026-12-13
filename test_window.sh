@@ -17,7 +17,11 @@ local tern = { ui = ui, plugin = { data = '/plugin-data' },
     chrome = { widget = function(id, spec) widgets[id] = spec end, refresh = ignore },
     command = function(spec) commands[spec.id] = spec.run end, on = function(name, fn) events[name] = fn end,
     timer = function(_, fn) table.insert(timers, fn) end, now = function() return 0 end,
-    sha256 = function(s) return tostring(#s) end,
+    sha256 = function(s)
+        local hash = 0
+        for i = 1, #s do hash = (hash * 31 + s:byte(i)) % 4294967296 end
+        return string.format('%x', hash)
+    end,
     kv = { get = function(k) return store[k] end, set = function(k,v) store[k] = v end } }
 
 -- Standalone Luau modules cannot see the local Tern fixture. Give each its own
@@ -79,7 +83,7 @@ assert(not Agents.paste_prompts(cx, b, {'do not overwrite'}) and not sent)
 surface.main.p.text = ''
 assert(Agents.paste_prompts(cx, b, {'hello'}) and sent[1] == 2)
 sent = nil
-Servers.run_when_ready(cx, 1, 'npm run dev', true)
+Servers.run_when_ready(cx, 1, {command='npm run dev'}, true)
 assert(not sent and errorText == 'Server terminal is busy')
 assert(Sidebar.local_cwd(cx, 1) == '/one' and not Sidebar.local_cwd(cx, 2) and not Sidebar.local_cwd(cx, 99))
 assert(not Sidebar.local_host({kind='local', identity={hops={{method='local'}, {method='ssh'}}}}))
@@ -148,6 +152,18 @@ Sidebar.selected[1] = 'changes'
 Changes.state = {pane=9, root='/one', status=mixed, rows=entries}
 
 local function click(act) events.canvas_action({owner=OWNER,pane=9,act=act}, cx) end
+do
+    local interrupted
+    cx.agents.interrupt = function(_, id) interrupted = id end
+    roster[1].state = 'working'
+    local stop = Agents.status_bar(roster[2]).c[2].c[1].p.actions.click
+    Agents.preferred[1] = roster[1].pane
+    click(stop)
+    assert(not interrupted)
+    Agents.preferred[1] = roster[2].pane
+    click(stop)
+    assert(interrupted == roster[2].pane)
+end
 click('diff-change-1')
 click('diff-change-2')
 assert(requests[1].opts.staged and not requests[2].opts.staged and requests[2].opts.path == 'same.lua')
@@ -197,6 +213,31 @@ assert(sent[2]:find('HEAD to index',1,true) and not sent[2]:find('working tree',
 Sidebar.selected[1], Scratch.by_tab[1] = 'scratch', state
 local phases = {{items={{text='Existing', status='active'}}}}
 surface.main = {k='row', c={{k='editor',p={text='',sendable=true}}, {k='checklist',p={phases=phases}}}}
+do
+    local original = phases[1].items
+    local function complete(label, other)
+        phases[1].items = {{text=label,status='active'}, other}
+        sent = nil
+        events.canvas_action({owner=OWNER,pane=9,act='todo-done',value=tern.sha256(label)}, cx)
+    end
+    for _, label in {'', ' ', '\t', '\u{a0}', '\u{2007}\u{3000}', '\u{feff}', ' padded ', 'a\nb'} do
+        complete(label)
+        assert(not sent)
+    end
+    complete('Check api', {text='Check API',status='done'})
+    assert(not sent)
+    complete('Repeat', {text='Repeat',status='active'})
+    assert(not sent)
+    complete('Check API')
+    assert(sent and sent[2]:find('/todo done Check API',1,true))
+    phases[1].items = {{text='Check api',status='done'}}
+    table.remove(timers)(cx)
+    assert(toast == 'info')
+    phases[1].items = {{text='Check API',status='done'}}
+    table.remove(timers)(cx)
+    assert(toast == 'success')
+    phases[1].items = original
+end
 Scratch.set_text(state, '- [x] done\n- [ ] first\n- [ ] existing\n- [ ] last')
 Scratch.mark_matches(state, phases)
 assert(not state.scan.open[1].in_omp and state.scan.open[2].in_omp)
@@ -218,6 +259,23 @@ local note = 'notes\n- [x] finished\n```\n- [x] example\n```\n- [ ] first'
 Scratch.set_text(state, note)
 local edit
 cx.docs.edit = function(_, path, spec) edit = spec; return {next=ignore} end
+do
+    local layout, pane, inspect = cx.session.layout, cx.session.pane, cx.session.read
+    local editor = {kind='file',path=Scratch.path('/other')}
+    cx.session.layout = function() return {root={split='down',{pane=9},{pane=7}}} end
+    cx.session.pane = function(_, id) if id == 7 then return editor end; return pane(cx,id) end
+    cx.session.read = function() return {kind='file',caret={line=1}} end
+    read = nil
+    click('scratch-convert')
+    assert(not read and not edit)
+    editor.path = Scratch.path('/one')
+    click('scratch-convert')
+    Scratch.by_tab[1] = nil
+    read(note,nil,cx)
+    assert(not edit and not state.busy)
+    Scratch.by_tab[1] = state
+    cx.session.layout, cx.session.pane, cx.session.read = layout, pane, inspect
+end
 click('scratch-archive')
 read(note, nil, cx)
 assert(appended[1] == Scratch.path('/one', true) and appended[2] == '- [x] finished\n')
@@ -386,6 +444,33 @@ cx.run = function(_, id, text)
     panes[id] = {at_prompt=false, running={line=text:sub(1,-2)}}
 end
 local function serverAction(act) assert(Servers.action(cx,{pane=9,act=act})) end
+do
+    local one = {pid=123,port=3000,birth='start1',command='web'}
+    local two = {pid=124,port=4000,birth='start2',command='api'}
+    data.listeners = {one,two}
+    local buttons = Servers.view(data).c[3].c[2].c
+    local open, stop = buttons[1].p.actions.click, buttons[2].p.actions.click
+    local url, stopped
+    cx.open = function(_, value) url=value end
+    local helper, encode = Sidebar.local_helper, tern.json.encode
+    panes[1] = {cwd='/repo'}
+    tern.json.encode = function(value) return value end
+    Sidebar.local_helper = function(_, input) stopped=input; return true end
+    data.listeners = {two,one}
+    serverAction(open)
+    serverAction(stop)
+    assert(url == 'http://localhost:3000' and stopped.pid == 123 and stopped.birth == 'start1')
+    url, stopped = nil, nil
+    one.birth = 'start3'
+    serverAction(open)
+    serverAction(stop)
+    assert(not url and not stopped)
+    one.birth, data.root = 'start1','/other'
+    serverAction(stop)
+    assert(not stopped)
+    data.root, data.listeners = '/repo', {}
+    Sidebar.local_helper, tern.json.encode = helper, encode
+end
 serverAction('pin-b')
 serverAction('include-a')
 assert(#runs == 0 and Servers.view(data).c[6] == 'api')
@@ -403,6 +488,14 @@ data.scripts = {scripts[2]}
 panes[50] = {at_prompt=true}
 serverAction('start-workspace')
 assert(#runs == 2)
+panes[51] = {kind='terminal',at_prompt=true,draft='echo sensitive'}
+events.focus({pane=51,tab=2}, cx)
+serverAction('start-workspace')
+assert(#runs == 3 and panes[51].draft == 'echo sensitive' and panes[52].running)
+panes[52] = {kind='terminal',at_prompt=true,draft='echo sensitive'}
+events.focus({pane=52,tab=2}, cx)
+serverAction('restart-script-52')
+assert(#runs == 4 and panes[52].draft == 'echo sensitive' and panes[53].running)
 print('Window regression checks passed')
 LUA
 luau "$file"

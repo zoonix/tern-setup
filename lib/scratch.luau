@@ -307,6 +307,13 @@ function M.edit(cx: Cx, tab: number, state: Scratch, act: string, text: string?)
 	local path = M.path(state.root)
 	local side = state.sidebar
 	local docked = M.docked(cx, tab, side)
+	if docked then
+		local editor = cx.session:pane(docked)
+		if not editor or editor.path ~= path or closing_scratch[docked] then
+			cx:toast("info", "Wait for the current project's scratch pad to open.")
+			return true
+		end
+	end
 	local function show(current: Cx)
 		if M.by_tab[tab] == state and Sidebar.selected[tab] == "scratch" and current.session:tab_of(side) == tab then
 			current.canvas:set(side, { view = Sidebar.view("scratch", M.view(state)) })
@@ -322,7 +329,7 @@ function M.edit(cx: Cx, tab: number, state: Scratch, act: string, text: string?)
 		if pane then current.layout:focus(pane) end
 	end
 	if act == "scratch-open" and not state.tasks then
-		if not docked or closing_scratch[docked] then return true end
+		if not docked then return true end
 		state.busy = true
 		M.close(cx, docked, function(current, saved)
 			state.busy = nil
@@ -409,6 +416,11 @@ function M.edit(cx: Cx, tab: number, state: Scratch, act: string, text: string?)
 			return
 		end
 		if cursor then
+			if M.by_tab[tab] ~= state or Sidebar.selected[tab] ~= "scratch" or not docked
+				or closing_scratch[docked] or M.docked(current, tab, side) ~= docked then
+				state.busy = nil
+				return
+			end
 			M.set_text(state, live)
 			local latest = state.scan :: ScratchScan
 			local line = latest.lines[cursor]
@@ -627,6 +639,14 @@ function M.show(cx: Cx, sidebar: number, tab: number, agent: AgentBlock?, target
 			return
 		end
 		local state = M.by_tab[tab]
+		local previous = M.docked(current, tab, sidebar)
+		local editor = if previous then current.session:pane(previous) else nil
+		if previous and editor and editor.path ~= M.path(root) then
+			M.by_tab[tab] = nil
+			update(current, ui.text("Waiting for the previous scratch pad to save…"))
+			if not closing_scratch[previous] then M.close(current, previous) end
+			return
+		end
 		if not state or state.root ~= root or state.sidebar ~= sidebar then
 			if not canonical or not tern.fs.exists(M.path(root)) or not tern.fs.exists(M.path(root, true)) then
 				M.by_tab[tab] = nil

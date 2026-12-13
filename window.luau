@@ -358,6 +358,7 @@ end)
 -- A window reload skips window_start for plugins that already ran it, so redraw from here too.
 Sidebar.schedule()
 tern.on("focus", function(event: { pane: number, tab: number }, cx: Cx)
+	Servers.focused(event.pane)
 	local info = cx.session:pane(event.pane)
 	if info and (info.kind == "terminal" or info.kind == "agent") then
 		Sidebar.work[event.tab] = event.pane
@@ -447,9 +448,14 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 	elseif event.act == "focus-omp" then
 		local agent = Agents.source(cx, tab, cx.session:focused())
 		if agent then cx.layout:focus(agent.pane) end
-	elseif event.act == "stop-omp" then
+	elseif event.act:match("^stop%-omp%-%d+$") then
+		local pane = tonumber(event.act:match("%d+$"))
 		local agent = Agents.source(cx, tab, nil)
-		if agent and agent.pane == Agents.preferred[tab] and agent.state == "working" then cx.agents:interrupt(agent.pane) end
+		if agent and agent.pane == pane and agent.pane == Agents.preferred[tab] and agent.state == "working" then
+			cx.agents:interrupt(agent.pane)
+		else
+			cx:toast("info", "OMP selection or status changed. Try again.")
+		end
 		Sidebar.refocus(cx, tab)
 	elseif (event.act == "todo-done" and event.value) or event.act == "todo-add" then
 		return Todo.action(cx, tab, event)

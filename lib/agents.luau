@@ -84,7 +84,9 @@ function M.status_bar(agent: AgentBlock?): Node
 		title = Sidebar.clip(`Choose OMP session · {agent.cwd} · pane {agent.pane}`, 240), variant = "quiet",
 	}))
 	local controls = { Sidebar.button("Focus", "focus-omp") }
-	if agent.state == "working" then table.insert(controls, 1, Sidebar.button("", "stop-omp", { icon = "stop", title = "Stop", aria = "Stop OMP" })) end
+	if agent.state == "working" then
+		table.insert(controls, 1, Sidebar.button("", "stop-omp-" .. agent.pane, { icon = "stop", title = "Stop", aria = "Stop OMP" }))
+	end
 	local row = ui.node("row", { justify = "between", align = "center" }, { ui.row(status), ui.row(controls) })
 	if type(agent.model) ~= "string" then return row end
 	return ui.col({ row, ui.node("text", { text = Sidebar.clip(agent.model, 48), tone = "muted" }) })
