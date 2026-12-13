@@ -1,3 +1,5 @@
+from fnmatch import fnmatchcase
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -30,20 +32,92 @@ def fields(text):
             yield pid, tag, value
 
 
-def scripts(root):
-    manager = next((tool for file, tool in (
-        ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"),
-        ("bun.lock", "bun"), ("bun.lockb", "bun"),
-    ) if (root / file).is_file()), "npm")
-    rows = []
-    for file, tool in (("package.json", manager), ("composer.json", "composer")):
-        path = root / file
-        if not path.is_file():
+def manifest(path):
+    if path.is_symlink() or not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except ValueError as error:
+        raise RuntimeError(f"Could not read scripts in {path}.") from error
+    return data if isinstance(data, dict) else {}
+
+
+def package_manager(package, fallback):
+    tool = str(package.get("packageManager", "")).partition("@")[0]
+    return tool if tool in ("npm", "pnpm", "yarn", "bun") else fallback
+
+
+def workspace_dirs(root, package):
+    patterns = package.get("workspaces", [])
+    if isinstance(patterns, dict):
+        patterns = patterns.get("packages", [])
+    yaml = root / "pnpm-workspace.yaml"
+    if yaml.is_file() and not yaml.is_symlink():
+        # Use macOS's YAML parser without loading project code or Ruby gems.
+        result = subprocess.run(
+            ["/usr/bin/ruby", "--disable-gems", "-ryaml", "-rjson", "-e",
+             'doc = YAML.safe_load(STDIN.read); puts JSON.generate(doc.is_a?(Hash) ? doc["packages"] : nil)'],
+            input=yaml.read_bytes(), capture_output=True, timeout=2, env={"PATH": "/usr/bin:/bin"})
+        if result.returncode:
+            raise RuntimeError("Could not read packages in pnpm-workspace.yaml.")
+        patterns = json.loads(result.stdout) or patterns
+    if not isinstance(patterns, list):
+        return []
+
+    def advance(patterns, name):
+        remaining = set()
+        for parts in patterns:
+            while parts and parts[0] == "**":
+                remaining.add(parts)
+                parts = parts[1:]
+            if parts and fnmatchcase(name, parts[0]):
+                remaining.add(parts[1:])
+        return remaining
+
+    include, exclude = set(), set()
+    for pattern in patterns:
+        if not isinstance(pattern, str) or not pattern:
             continue
-        try:
-            names = json.loads(path.read_text()).get("scripts", {})
-        except (ValueError, AttributeError) as error:
-            raise RuntimeError(f"Could not read scripts in {file}.") from error
+        parts = Path(pattern.removeprefix("!")).parts
+        if parts and "/" not in parts and ".." not in parts:
+            (exclude if pattern.startswith("!") else include).add(parts)
+
+    def walk(folder, positive, negative):
+        if not any(positive):
+            return
+        for child in folder.iterdir():
+            if child.name in (".git", "node_modules") or child.is_symlink() or not child.is_dir():
+                continue
+            allowed = advance(positive, child.name)
+            if not allowed:
+                continue
+            denied = advance(negative, child.name)
+            if ("**",) in denied:
+                continue
+            if (() in allowed or ("**",) in allowed) and () not in denied and (child / "package.json").is_file():
+                yield child
+            yield from walk(child, allowed, denied)
+
+    return sorted(walk(root, include, exclude))
+
+
+def scripts(root):
+    if not str(root).isprintable():
+        raise RuntimeError("Cannot run scripts in a path with control characters.")
+    package = manifest(root / "package.json")
+    manager = package_manager(package, next((tool for file, tool in (
+        ("pnpm-lock.yaml", "pnpm"), ("pnpm-workspace.yaml", "pnpm"), ("yarn.lock", "yarn"),
+        ("bun.lock", "bun"), ("bun.lockb", "bun"),
+    ) if (root / file).is_file()), "npm"))
+    sources = [(".", manager, package), (".", "composer", manifest(root / "composer.json"))]
+    for folder in workspace_dirs(root, package):
+        path = str(folder.relative_to(root))
+        if path.isprintable():
+            child = manifest(folder / "package.json")
+            sources.append((path, package_manager(child, manager), child))
+    rows = []
+    for path, tool, source in sources:
+        names = source.get("scripts", {})
         if not isinstance(names, dict):
             continue
         for name in names:
@@ -54,8 +128,12 @@ def scripts(root):
             if tool != "composer" and name.startswith(("pre", "post")) and re.sub(r"^(pre|post)", "", name) in names:
                 continue
             label = f"composer {name}" if tool == "composer" else name
+            command = shlex.join([tool, "run", name])
+            if path != ".":
+                label = f"{path} · {label}"
+                command = f"cd {shlex.quote('./' + path)} && {command}"
             rows.append((FIRST.index(name) if name in FIRST else len(FIRST),
-                         {"name": label, "command": shlex.join([tool, "run", name])}))
+                         {"name": label, "command": command, "id": hashlib.sha256(command.encode()).hexdigest()}))
     return [row for _, row in sorted(rows, key=lambda pair: pair[0])]
 
 

@@ -371,6 +371,38 @@ end
 Sidebar.shown, Sidebar.work[1], focused = {tab=1,pane=9}, 1, 9
 commands.history(cx)
 assert(focused == 1)
+local scripts = {{id='a',name='web',command='npm run web'}, {id='b',name='api',command='npm run api'}}
+local data = {root='/repo',scripts=scripts,managed={},listeners={}}
+Servers.state = {pane=9,target=1,data=data}
+local runs, panes = {}, {}
+cx.layout.new_tab = function()
+    local id = 50 + #runs
+    panes[id] = {at_prompt=true}
+    return id
+end
+cx.session.pane = function(_, id) return panes[id] end
+cx.run = function(_, id, text)
+    table.insert(runs, text)
+    panes[id] = {at_prompt=false, running={line=text:sub(1,-2)}}
+end
+local function serverAction(act) assert(Servers.action(cx,{pane=9,act=act})) end
+serverAction('pin-b')
+serverAction('include-a')
+assert(#runs == 0 and Servers.view(data).c[6] == 'api')
+data.root = '/another'
+serverAction('start-workspace')
+assert(#runs == 0)
+data.root = '/repo'
+serverAction('start-workspace')
+serverAction('start-workspace')
+assert(#runs == 1 and runs[1] == "cd '/repo' && npm run web\r")
+serverAction('include-b')
+serverAction('start-workspace')
+assert(#runs == 2 and runs[2] == "cd '/repo' && npm run api\r")
+data.scripts = {scripts[2]}
+panes[50] = {at_prompt=true}
+serverAction('start-workspace')
+assert(#runs == 2)
 print('Window regression checks passed')
 LUA
 luau "$file"

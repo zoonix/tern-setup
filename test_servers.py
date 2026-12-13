@@ -43,6 +43,37 @@ class ServerTests(unittest.TestCase):
             self.assertEqual([row["name"] for row in rows], ["dev", "composer serve", "custom; exit"])
             self.assertEqual(shlex.split(rows[-1]["command"]), ["pnpm", "run", "custom; exit"])
 
+    def test_workspace_paths_managers_and_exclusions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "yarn.lock").touch()
+            (root / "package.json").write_text(json.dumps({
+                "packageManager": "pnpm@10.0.0+sha512.abc", "scripts": {"dev": "root"},
+                "workspaces": {"packages": ["apps/*", "apps/api", "!apps/skip", "../*", "node_modules/*"]},
+            }))
+            for name, manager in [("apps/api", "bun@1"), ("apps/a ' b", "bad; exit@1"),
+                                  ("apps/skip", ""), ("apps/deep/nested", ""), ("node_modules/tool", "")]:
+                folder = root / name
+                folder.mkdir(parents=True)
+                (folder / "package.json").write_text(json.dumps({"scripts": {"dev": "run"}, "packageManager": manager}))
+            (root / "apps/link").symlink_to(root / "node_modules/tool")
+            rows = servers.scripts(root)
+            self.assertEqual([r["name"] for r in rows], ["dev", "apps/a ' b · dev", "apps/api · dev"])
+            self.assertEqual(len({r["id"] for r in rows}), 3)
+            self.assertEqual(rows[0]["command"], "pnpm run dev")
+            self.assertEqual(shlex.split(rows[1]["command"]), ["cd", "./apps/a ' b", "&&", "pnpm", "run", "dev"])
+            self.assertEqual(rows[2]["command"], "cd ./apps/api && bun run dev")
+
+    def test_pnpm_recursive_globs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "pnpm-workspace.yaml").write_text("packages:\n  - 'lib/**'\n  - '!**/test/**'\n")
+            for name in ("lib/a/b", "lib/test/b", "lib/a/node_modules/tool"):
+                folder = root / name
+                folder.mkdir(parents=True)
+                (folder / "package.json").write_text('{"scripts":{"serve":"vite"}}')
+            self.assertEqual([r["command"] for r in servers.scripts(root)], ["cd ./lib/a/b && pnpm run serve"])
+
     def test_stop_rejects_a_reused_pid(self):
         expected = {"pid": 42, "port": 3000, "birth": "old"}
         with patch.object(servers, "listeners", return_value=[dict(expected, birth="new")]), \
