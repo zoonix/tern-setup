@@ -30,7 +30,7 @@ local modules = {}
 
 local function require(path) return assert(modules[path], path) end
 LUA
-for name in sidebar agents todo scratch history changes servers commands; do
+for name in sidebar agents todo scratch history review changes servers commands; do
     printf 'modules["./%s"] = (function()\n' "$name" >> "$file"
     cat "lib/$name.luau" >> "$file"
     printf 'end)()\nmodules["./lib/%s"] = modules["./%s"]\n' "$name" "$name" >> "$file"
@@ -90,6 +90,69 @@ assert(not Agents.paste_prompts(cx, b, {'do not overwrite'}) and not sent)
 surface.main.p.text = ''
 assert(Agents.paste_prompts(cx, b, {'hello'}) and sent[1] == 2)
 sent = nil
+do
+    local data = {root='/one', scripts={}, managed={{pane=8,name='web',command='dev',status='running'}},
+        listeners={{pid=5,port=3000,birth='a',command='node',omp=true},
+                   {pid=6,port=4000,birth='b',command='node',pane=8}}}
+    Servers.state = {pane=9,target=1,data=data}
+    local rows = Servers.view(data).c
+    assert(rows[3].c[2].p.text == 'OMP · node' and rows[4].c[2].p.text == 'Workspace · web')
+    local panes = {[1]={kind='terminal',cwd='/one'},[9]={kind='plugin'}}
+    local tab, op, reply, resolve = 2
+    local preview = {
+        session = {focused=function() return 1 end, pane=function(_, id) return panes[id] end,
+            tab_of=function(_, id) return panes[id] and (panes[id].tab or tab) end},
+        browser = {call=function(_, request)
+            op = request
+            return {next=function(_, callback) reply=callback end}
+        end},
+    }
+    local project_root = Sidebar.project_root
+    Sidebar.project_root = function(_, _, callback) resolve=callback end
+    local function click(row, defer)
+        op = nil
+        assert(Servers.action(preview,{pane=9,act=rows[row].c[5].p.actions.click}))
+        if not defer then resolve(preview, '/one') end
+    end
+    local function opened(id)
+        assert(op.op == 'open' and op.owner == 1 and op.how == 'beside')
+        panes[id] = {kind='browser',url=op.url..'/',tab=tab}
+        reply({ok={block=id}},nil,preview)
+    end
+    click(3)
+    assert(op.url == 'http://localhost:3000')
+    opened(10)
+    click(4)
+    assert(op.op == 'goto' and op.block == 10 and op.url == 'http://localhost:4000')
+    panes[10].url = op.url..'/my-page'
+    reply({ok={}},nil,preview)
+    click(3)
+    opened(11)
+    panes[11].tab = 3
+    click(3)
+    opened(12)
+    Servers.pane_closed(12)
+    click(3)
+    assert(op.op == 'open')
+    local stale = reply
+    click(4)
+    opened(13)
+    panes[14] = {kind='browser',url='http://localhost:3000'}
+    stale({ok={block=14}},nil,preview)
+    click(3)
+    assert(op.op == 'goto' and op.block == 13)
+    click(4)
+    opened(15)
+    Servers.pane_closed(15)
+    click(3, true)
+    resolve(preview, '/other')
+    assert(not op)
+    click(3, true)
+    tab = 3
+    resolve(preview, '/one')
+    assert(not op)
+    Sidebar.project_root, Servers.state = project_root, nil
+end
 Servers.run_when_ready(cx, 1, {command='npm run dev'}, true)
 assert(not sent and errorText == 'Server terminal is busy')
 assert(Sidebar.local_cwd(cx, 1) == '/one' and not Sidebar.local_cwd(cx, 2) and not Sidebar.local_cwd(cx, 99))
@@ -232,6 +295,70 @@ assert(not sent)
 requests[4].callback('staged patch',nil,cx)
 click('review-patch')
 assert(sent[2]:find('HEAD to index',1,true) and not sent[2]:find('working tree',1,true))
+do
+    local Review = modules['./review']
+    local review = Review.project('/one')
+    local pick, prompt = cx.pick, cx.prompt
+    local answer, choice
+    cx.pick = function(_, opts)
+        return {next=function(_, cb) cb(opts.items[choice],nil,cx) end}
+    end
+    cx.prompt = function() return {next=function(_, cb) answer=cb end} end
+    local function add(i, text)
+        choice = i
+        click('comment-patch-' .. Changes.state.preview.id)
+        answer(text,nil,cx)
+    end
+    local function expand(i, text)
+        click('diff-change-' .. i)
+        requests[#requests].callback(text,nil,cx)
+    end
+    local diff = '--- a/file\n+++ b/file\n@@ -5,2 +7,2 @@\n context\n-before\n+after\n\\ No newline at end of file\n@@ -30 +42 @@\n-last\n+next'
+    sent = nil
+    expand(2,diff)
+    local working = Changes.state.preview.id
+    click('mark-patch-' .. working)
+    add(2,'Explain deletion')
+    expand(1,diff)
+    click('mark-patch-' .. working)
+    assert(review.marks['wsame.lua'] and not review.marks['ssame.lua'])
+    add(5,'Check replacement')
+    assert(review.comments[1].line == 'old 6' and review.comments[2].line == 'new 42')
+    local function batch(mode)
+        local n = #requests
+        click(mode .. '-feedback-' .. review.version)
+        for i = #requests,n+1,-1 do requests[i].callback(diff,nil,cx) end
+    end
+    surface.main.p.text = 'private draft'
+    batch('send')
+    assert(not sent and #review.comments == 2)
+    surface.main.p.text = ''
+    batch('draft')
+    assert(sent[2]:find('Working tree · old 6: Explain deletion',1,true))
+    assert(sent[2]:find('Staged · new 42: Check replacement',1,true) and sent[2]:sub(-1) ~= '\r')
+    sent = nil
+    add(3,'Staged only')
+    click('send-feedback-' .. review.version)
+    Agents.preferred[1] = 2
+    requests[#requests].callback(diff,nil,cx)
+    assert(not sent and #review.comments == 1)
+    Agents.preferred[1] = 1
+    batch('send')
+    assert(sent[2]:sub(-1) == '\r' and sent[2]:find('Staged only',1,true))
+    sent = nil
+    expand(2,diff)
+    add(3,'Check me')
+    click('send-feedback-' .. review.version)
+    requests[#requests].callback(diff .. ' changed',nil,cx)
+    assert(not sent and review.comments[1].stale and not review.marks['wsame.lua'])
+    click('remove-note-' .. review.version .. '-1')
+    choice = 1
+    click('comment-patch-' .. Changes.state.preview.id)
+    expand(1,diff)
+    answer('stale',nil,cx)
+    assert(#review.comments == 0)
+    cx.pick, cx.prompt = pick, prompt
+end
 Sidebar.selected[1], Scratch.by_tab[1] = 'scratch', state
 local phases = {{items={{text='Existing', status='active'}}}}
 surface.main = {k='row', c={{k='editor',p={text='',sendable=true}}, {k='checklist',p={phases=phases}}}}
@@ -711,7 +838,8 @@ do
     commands['run-next'](cx)
     assert(sent[1] == 1 and sent[2] == '\27[200~next task\27[201~\r')
     sent, Sidebar.selected[1] = nil, 'changes'
-    Changes.state = {pane=9,root='/one',preview={row={path='test.lua',staged=false},patch='diff'}}
+    local row = {path='test.lua',staged=false}
+    Changes.state = {pane=9,root='/one',preview={row=row,patch='diff',version={row=row,digest=tern.sha256('diff')}}}
     commands['review-diff'](cx)
     assert(sent[1] == 1 and sent[2]:find('test.lua',1,true))
     sent, Changes.state.preview.loading = nil, true

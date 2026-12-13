@@ -7,7 +7,7 @@ local M = {}
 
 type Record = { root: string, name: string, command: string }
 type Managed = { pane: number, name: string, command: string, status: string, busy: boolean, output_shown: boolean, logs: string? }
-type Listener = { pid: number, port: number, command: string, birth: string, pane: number? }
+type Listener = { pid: number, port: number, command: string, birth: string, pane: number?, omp: boolean? }
 type Script = { id: string, path: string, name: string, command: string }
 type Flags = { [string]: boolean }
 type Shell = { pid: number, birth: string }
@@ -37,6 +37,8 @@ function M.focused(pane: number)
 end
 local timed_out: Flags = {}
 local preview: number? = nil
+local browsers: { [number]: { tab: number, root: string, url: string } } = {}
+local preview_request = 0
 
 local function preferences(root: string): (string, { [string]: Flags })
 	local key = "server-preset:" .. tern.sha256(root)
@@ -208,12 +210,14 @@ function M.view(state: ServerData?): Node
 	for _, server in state.listeners do
 		if not visible() then continue end
 		local record = if server.pane then by_pane[server.pane] else nil
-		local name = if record then record.name else server.command
+		local name = if record then "Workspace · " .. record.name
+			elseif server.omp then "OMP · " .. server.command else server.command
 		local target = `:{server.port} · {name}`
 		local id = listener_id(root, server)
 		add(line({ ui.badge(":" .. server.port, "success"), label(name, target),
 			control("Open", "open-server-" .. id, "Open " .. target),
-			control("Stop", "stop-server-" .. id, "Stop " .. target) }))
+			control("Stop", "stop-server-" .. id, "Stop " .. target),
+			control("Preview", "preview-server-" .. id, "Preview " .. target .. " beside the workspace") }))
 	end
 	if #state.listeners == 0 and #state.managed == 0 then add(ui.text("Nothing is listening from this project.")) end
 	if #state.managed > 0 and index < Sidebar.offset + Sidebar.PAGE and index + #state.managed > Sidebar.offset then
@@ -523,6 +527,48 @@ function M.start_workspace(cx: Cx, pane: number): ()
 	end)
 end
 
+local function preview_server(cx: Cx, sidebar: number, target: number, root: string, url: string)
+	local tab = cx.session:tab_of(sidebar)
+	if not tab then return end
+	preview_request += 1
+	local request, revision, state = preview_request, Sidebar.revision, M.state
+	local function active(current: Cx): boolean
+		local focused = current.session:focused()
+		return request == preview_request and revision == Sidebar.revision and M.state == state
+			and Sidebar.selected[tab] == "servers" and current.session:tab_of(sidebar) == tab
+			and current.session:tab_of(target) == tab and focused ~= nil and current.session:tab_of(focused) == tab
+			and Sidebar.workspace_pane(current, tab, focused, nil) == target
+	end
+	Sidebar.project_root(cx, target, function(current, resolved)
+		if not active(current) or resolved ~= root then return end
+		local reuse: number? = nil
+		for pane, browser in browsers do
+			if browser.tab ~= tab or browser.root ~= root then continue end
+			local info = current.session:pane(pane)
+			if info and info.kind == "browser" and current.session:tab_of(pane) == tab
+				and (info.url == browser.url or info.url == browser.url .. "/") then
+				reuse = pane
+			end
+			browsers[pane] = nil
+			break
+		end
+		local op: { [string]: any } = if reuse then { op = "goto", block = reuse, url = url }
+			else { op = "open", owner = target, how = "beside", url = url }
+		current.browser:call(op):next(function(result, err, latest)
+			if not latest or not active(latest) then return end
+			local ok = result and result.ok
+			local pane = ok and (reuse or ok.block)
+			if not pane then
+				latest:toast("error", "Could not preview server", if result and result.error then result.error.message else err)
+				return
+			end
+			if latest.session:tab_of(pane) == tab then
+				browsers[pane] = { tab = tab, root = root, url = url }
+			end
+		end)
+	end)
+end
+
 function M.action(cx: Cx, event: CanvasAction): boolean
 	if event.act == "start-workspace" then M.start_workspace(cx, event.pane); return true end
 	local state = M.state
@@ -605,7 +651,7 @@ function M.action(cx: Cx, event: CanvasAction): boolean
 		return true
 	end
 	local verb, token = event.act:match("^(%a+)%-server%-(%x+)$")
-	if verb ~= "open" and verb ~= "stop" then return false end
+	if verb ~= "open" and verb ~= "preview" and verb ~= "stop" then return false end
 	local server: Listener? = nil
 	for _, candidate in data.listeners do
 		if listener_id(root, candidate) == token then server = candidate; break end
@@ -614,8 +660,9 @@ function M.action(cx: Cx, event: CanvasAction): boolean
 		cx:toast("info", "Server changed. Refresh and try again.")
 		return true
 	end
-	if verb == "open" then
-		cx:open("http://localhost:" .. server.port)
+	if verb == "open" or verb == "preview" then
+		local url = "http://localhost:" .. server.port
+		if verb == "open" then cx:open(url) else preview_server(cx, event.pane, target, root, url) end
 		return true
 	end
 	local cwd = Sidebar.local_cwd(cx, target)
@@ -635,6 +682,7 @@ function M.action(cx: Cx, event: CanvasAction): boolean
 end
 
 function M.pane_closed(pane: number)
+	browsers[pane] = nil
 	untouched[pane] = nil
 	pending[pane] = nil
 	if preview == pane then preview = nil end

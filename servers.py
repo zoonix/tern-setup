@@ -12,7 +12,8 @@ import sys
 
 
 FIRST = ("dev", "start", "serve", "preview", "watch")
-AGENTS = {"omp", "oh-my-pi", "claude", "codex", "hermes"}
+OMP = {"omp", "oh-my-pi"}
+AGENTS = OMP | {"claude", "codex", "hermes"}
 
 
 def output(*argv, empty_ok=False):
@@ -152,6 +153,15 @@ def scripts(root, warnings=None):
     return [row for _, row in sorted(rows, key=lambda pair: pair[0])]
 
 
+def _processes(*selection):
+    # OMP sets its process title to "omp"; lsof and ps comm can show a runtime version.
+    for line in output("/bin/ps", *selection, "-o", "pid=,ppid=,lstart=,args=", empty_ok=True).splitlines():
+        pid, parent, details = line.split(maxsplit=2)
+        # macOS lstart is 24 characters, including padding for single-digit days.
+        program = details[24:].lstrip().partition(" ")[0].rsplit("/", 1)[-1].lower()
+        yield int(pid), int(parent), details[:24], program
+
+
 def listeners(root, pid=None):
     argv = ["/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]
     if pid is not None:
@@ -169,8 +179,7 @@ def listeners(root, pid=None):
     pids = ",".join(str(p) for p in sorted({p for _, p in pairs}))
     cwds = {p: Path(value).resolve() for p, tag, value in fields(output(
         "/usr/sbin/lsof", "-a", "-d", "cwd", "-p", pids, "-Fpn", empty_ok=True)) if tag == "n"}
-    births = {int(p): start for p, start in (line.split(maxsplit=1) for line in
-              output("/bin/ps", "-o", "pid=,lstart=", "-p", pids, empty_ok=True).splitlines())}
+    births = {p: birth for p, _, birth, program in _processes("-p", pids) if program not in AGENTS}
     return [{"pid": p, "port": port, "command": commands.get(p, ""), "birth": births[p]}
             for port, p in sorted(pairs) if p in births and p in cwds and
             (root == cwds[p] or root in cwds[p].parents)]
@@ -199,30 +208,33 @@ def stop(root, expected):
     os.kill(expected["pid"], signal.SIGTERM)
 
 
-def attach_panes(rows, owners, parents):
+def attach_panes(rows, owners, parents, omp_pids):
     for row in rows:
         pid = row["pid"]
-        while pid > 1 and pid not in owners:
-            parent = parents.get(pid, 0)
-            if parent == pid:
-                break
-            pid = parent
-        if pid in owners:
-            row["pane"] = owners[pid]
+        seen = set()
+        while pid > 1 and pid not in seen:
+            seen.add(pid)
+            if pid in owners and "pane" not in row:
+                row["pane"] = owners[pid]
+            pid = parents.get(pid, 0)
+            if pid in omp_pids:
+                row["omp"] = True
     return rows
 
 
 def managed_listeners(rows, panes):
-    if not rows or not panes:
+    if not rows:
         return rows, {}
+    parents, births, omp_pids = {}, {}, set()
+    for pid, parent, birth, program in _processes("-e"):
+        parents[pid] = parent
+        births[pid] = birth
+        if program in OMP:
+            omp_pids.add(pid)
+    rows = [row for row in rows if births.get(row["pid"]) == row["birth"] and row["pid"] not in omp_pids]
     # Reuse a pane's shell only while its PID and start time still match.
-    parents, births = {}, {}
-    for line in output("/bin/ps", "-eo", "pid=,ppid=,lstart=").splitlines():
-        pid, parent, birth = line.split(maxsplit=2)
-        parents[int(pid)] = int(parent)
-        births[int(pid)] = birth
     owners, shells = {}, {}
-    for pane, cached in panes.items():
+    for pane, cached in (panes or {}).items():
         if cached and births.get(cached["pid"]) == cached["birth"]:
             pid = cached["pid"]
         else:
@@ -235,7 +247,7 @@ def managed_listeners(rows, panes):
                 continue
         owners[pid] = int(pane)
         shells[pane] = {"pid": pid, "birth": births[pid]}
-    return attach_panes(rows, owners, parents), shells
+    return attach_panes(rows, owners, parents, omp_pids), shells
 
 
 def main(cwd, action):

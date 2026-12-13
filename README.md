@@ -66,6 +66,10 @@ Open a filename in the editor or click **Diff** for an inline preview. **Hide** 
 
 **Ask OMP** immediately sends a read-only review request for the file’s full staged or unstaged changes and focuses the agent. Choose an idle OMP session in the same local project with an empty prompt.
 
+**Mark reviewed** tracks that exact patch in this window. Staged and working-tree marks are independent. A changed or removed patch loses its mark when refreshed.
+
+**Comment** opens a searchable list of lines in the preview. Deleted lines use the old line number; additions and context use the new one. Collect up to 12 comments across files in the same repository. **Draft feedback** pastes them into the selected OMP composer without sending. **Send feedback** immediately asks for a read-only response. Both check the patches again and clear the batch after pasting. Remove outdated comments and reselect the lines before sending. Marks and unsent comments disappear when you reload the plugin or close the window.
+
 When a local agent starts working, the sidebar records fingerprints of dirty files in memory. For the selected agent’s latest turn in the same repository, choose:
 
 | Filter | Current Git changes shown |
@@ -78,7 +82,9 @@ A file edited both before and during a turn appears in both filters. Files that 
 
 ### Servers
 
-**Open** opens a local listener in the browser. **Stop** rechecks the listener before sending `SIGTERM`. Listeners refresh every five seconds while Servers is open. Scripts refresh every 30 seconds. Use **Refresh** after editing a manifest. A broken manifest produces a warning without hiding other packages or running servers.
+**Open** opens a local listener in the browser. **Preview** opens a browser split beside the workspace and reuses it for other ports in the same tab and project. If you move it to another tab, close it or navigate away, Preview opens a fresh split.
+
+**Workspace** identifies managed listeners. **OMP** means a listener’s process ancestry leads to OMP. Detached servers may have no label. **Stop** rechecks the listener before sending `SIGTERM`. Listeners refresh every five seconds while Servers is open. Scripts refresh every 30 seconds. Use **Refresh** after editing a manifest. A broken manifest produces a warning without hiding other packages or running servers.
 
 To run a single script, use **Search**, expand its package and click **Start**. **Pin** moves the script to Favorites. To launch several services:
 

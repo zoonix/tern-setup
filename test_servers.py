@@ -13,8 +13,31 @@ class ServerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             sockets = "p13\ncnode\n" + "".join(f"n*:{p}\n" for p in (0, 49151, 49152, 65535, 65536))
-            with patch.object(servers, "output", side_effect=[sockets, f"p13\nn{root}\n", "13 today\n"]):
+            with patch.object(servers, "output", side_effect=[sockets, f"p13\nn{root}\n",
+                                                             "13 1 Sun Dec 13 08:28:15 2026 node\n"]):
                 self.assertEqual([row["port"] for row in servers.listeners(root)], [49151, 49152, 65535])
+
+    def test_omp_ancestry_without_managed_panes_excludes_internal_sockets(self):
+        root = Path("/project/omp")
+        sockets = "p10\nc19.6.0\nn*:58152\np12\ncnode\nn*:3000\np14\ncnode\nn*:4000\n"
+        cwds = "".join(f"p{pid}\nn{root}\n" for pid in (10, 12, 14))
+        birth = "Sun Dec  6 08:28:15 2026"
+        processes = (f"10 1 {birth} omp\n11 10 {birth} /bin/zsh\n12 11 {birth} node dev\n"
+                     f"13 1 {birth} node /project/omp --agent omp\n14 13 {birth} node dev\n")
+        with patch.object(servers, "output", side_effect=[sockets, cwds, processes, processes]):
+            rows, _ = servers.managed_listeners(servers.listeners(root), None)
+        self.assertEqual([(row["port"], row.get("omp")) for row in rows], [(3000, True), (4000, None)])
+        self.assertEqual(rows[0]["birth"], birth)
+
+    def test_omp_attribution_rejects_reused_listener_pid_and_preserves_pane(self):
+        birth = "Sun Dec 13 08:28:15 2026"
+        processes = (f"10 1 {birth} /usr/bin/oh-my-pi\n11 10 {birth} zsh\n"
+                     f"12 11 {birth} node\n13 11 {birth} node\n14 99 {birth} node\n")
+        rows = [{"pid": 12, "birth": birth}, {"pid": 13, "birth": "old"}, {"pid": 14, "birth": birth}]
+        with patch.object(servers, "output", return_value=processes):
+            result, _ = servers.managed_listeners(rows, {"200": {"pid": 11, "birth": birth}})
+        self.assertEqual(result, [{"pid": 12, "birth": birth, "pane": 200, "omp": True},
+                                  {"pid": 14, "birth": birth}])
 
     def test_only_non_repositories_fall_back_to_the_folder(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -99,22 +122,24 @@ class ServerTests(unittest.TestCase):
     def test_listener_poll_revalidates_cached_shells_and_ancestry_without_reading_scripts(self):
         root = Path("/project")
         owned = {str(root): {"200": False}}
+        birth = "Sun Dec 13 08:28:15 2026"
+        listener = {"pid": 12, "birth": birth}
         with patch.object(servers, "project_root", return_value=root), \
              patch.object(servers, "scripts", side_effect=AssertionError("unexpected script discovery")), \
              patch.object(json, "load", return_value=owned), \
-             patch.object(servers, "listeners", side_effect=lambda _: [{"pid": 12}]), \
-             patch.object(servers, "output", return_value="10 1 today\n12 10 now\n") as ps, \
+             patch.object(servers, "listeners", side_effect=lambda _: [listener.copy()]), \
+             patch.object(servers, "output", return_value=f"10 1 {birth} zsh\n12 10 {birth} node\n") as ps, \
              patch.object(servers, "tern_cli", return_value={"child": {"pid": 10}}) as cli:
             first = servers.main(".", "scan")
-            self.assertEqual(first["listeners"], [{"pid": 12, "pane": 200}])
+            self.assertEqual(first["listeners"], [dict(listener, pane=200)])
             owned[str(root)] = first["shells"]
             self.assertEqual(servers.main(".", "scan")["listeners"], first["listeners"])
-            ps.return_value = "10 1 today\n12 1 now\n"
-            self.assertEqual(servers.main(".", "scan")["listeners"], [{"pid": 12}])
+            ps.return_value = f"10 1 {birth} zsh\n12 1 {birth} node\n"
+            self.assertEqual(servers.main(".", "scan")["listeners"], [listener])
             cli.assert_called_once()
-            ps.return_value = "10 1 tomorrow\n12 10 now\n"
+            ps.return_value = f"10 1 Sun Dec 13 08:28:16 2026 zsh\n12 10 {birth} node\n"
             cli.return_value = {"child": None}
-            self.assertEqual(servers.main(".", "scan")["listeners"], [{"pid": 12}])
+            self.assertEqual(servers.main(".", "scan")["listeners"], [listener])
 
     def test_stop_rejects_a_reused_pid(self):
         expected = {"pid": 42, "port": 3000, "birth": "old"}
@@ -126,7 +151,7 @@ class ServerTests(unittest.TestCase):
 
     def test_only_listener_descendants_get_managed_output_controls(self):
         rows = servers.attach_panes([{"pid": 12}, {"pid": 13}], {10: 200, 11: 201},
-                                    {12: 50, 50: 10, 13: 1})
+                                    {12: 50, 50: 10, 13: 1}, set())
         self.assertEqual(rows, [{"pid": 12, "pane": 200}, {"pid": 13}])
 
 
