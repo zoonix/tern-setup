@@ -82,12 +82,18 @@ function M.close(cx: Cx, pane: number, done: ((Cx, boolean) -> ())?)
 	cx.docs:save(path):next(function(saved, err, current)
 		closing_scratch[pane] = nil
 		if not current then return end
-		if saved then
-			if current.session:pane(pane) then current.layout:close(pane) end
-		else
+		local editor = current.session:pane(pane)
+		local same = editor and editor.kind == "file" and editor.path == path
+		local file = if saved and same then current.session:read(pane, { lines = 1 }) else nil
+		local clean = type(file) == "table" and file.kind == "file" and not file.dirty
+		if clean then
+			current.layout:close(pane)
+		elseif not saved then
 			current:toast("error", "Could not save the scratch pad", err)
+		elseif same then
+			current:toast("info", "Scratch changed while saving. The editor is still open.")
 		end
-		if done then done(current, saved == true) end
+		if done then done(current, clean) end
 	end)
 end
 
@@ -196,16 +202,16 @@ function M.view(state: Scratch): Node
 	local add = Sidebar.button("Add", "scratch-add", { icon = "plus", title = "Add a task" })
 	-- The pad outlives a session and OMP's todo list doesn't, so tasks move between them.
 	local bridge = {
-		Sidebar.button("To OMP", "scratch-push", { icon = "arrow-right", title = "Add the open tasks to OMP's todo list" }),
-		Sidebar.button("From OMP", "scratch-pull", { icon = "arrow-left", title = "Save OMP's unfinished todos here" }),
+		Sidebar.button("To OMP", `scratch-push-{state.version}`, { icon = "arrow-right", title = "Add the open tasks to OMP's todo list" }),
+		Sidebar.button("From OMP", `scratch-pull-{state.version}`, { icon = "arrow-left", title = "Save OMP's unfinished todos here" }),
 	}
 	local picks = state.picks
-	local undo = if state.undo then Sidebar.button("Undo", "scratch-undo") else nil
+	local undo = if state.undo then Sidebar.button("Undo", `scratch-undo-{state.version}`) else nil
 	if state.tasks then
 		table.insert(controls, Sidebar.button("Back to pad", "scratch-back"))
 		if scan then
 			table.insert(controls, add)
-			table.insert(controls, Sidebar.button("Run next", "scratch-next", {
+			table.insert(controls, Sidebar.button("Run next", `scratch-next-{state.version}`, {
 				disabled = #scan.open == 0, title = "Send the first open task as a prompt without checking it off",
 			}))
 		end
@@ -226,7 +232,7 @@ function M.view(state: Scratch): Node
 			for _ in picks do count += 1 end
 			table.insert(children, ui.row({
 				Sidebar.button("Cancel", "scratch-select"),
-				Sidebar.button(`To OMP ({count})`, "scratch-selected", { disabled = count == 0 }),
+				Sidebar.button(`To OMP ({count})`, `scratch-selected-{state.version}`, { disabled = count == 0 }),
 			}))
 		else
 			table.insert(children, ui.row({ Sidebar.button("Select", "scratch-select", { disabled = #scan.open == 0 }), bridge[1], bridge[2] }))
@@ -258,8 +264,8 @@ function M.view(state: Scratch): Node
 		table.insert(children, ui.row(actions))
 		local tools = {}
 		if scan.count > 0 then
-			table.insert(tools, Sidebar.button(`Archive ({scan.count})`, "scratch-archive", { title = "Move checked lines to the archive" }))
-			table.insert(tools, Sidebar.button("Clear", "scratch-clear", { title = "Remove completed tasks without archiving" }))
+			table.insert(tools, Sidebar.button(`Archive ({scan.count})`, `scratch-archive-{state.version}`, { title = "Move checked lines to the archive" }))
+			table.insert(tools, Sidebar.button("Clear", `scratch-clear-{state.version}`, { title = "Remove completed tasks without archiving" }))
 		end
 		table.insert(tools, Sidebar.button("Archived", "scratch-show-archive", { title = "Open archived tasks" }))
 		table.insert(tools, Sidebar.button("Boards", "scratch-boards", { title = "Open a project board" }))
@@ -268,11 +274,17 @@ function M.view(state: Scratch): Node
 	return ui.col(children)
 end
 
-local function save_scratch(cx: Cx, state: Scratch, path: string)
+-- Keep receipts across retries, even when another tab opens the same pad.
+local copied: { [string]: { [number]: string } } = {}
+local archiving: { [string]: boolean } = {}
+
+local function save_scratch(cx: Cx, state: Scratch, path: string, removed: boolean?)
 	if state.saving then return end
 	state.saving = true
+	local receipts = if removed then copied[state.root] else nil
 	cx.docs:save(path):next(function(saved, err, current)
 		state.saving = nil
+		if saved and receipts and copied[state.root] == receipts then copied[state.root] = nil end
 		if not saved and not state.save_error and current then
 			current:toast("error", "Could not save the scratch pad", err)
 		end
@@ -299,10 +311,6 @@ function M.read(cx: Cx, tab: number, state: Scratch)
 		current.canvas:set(state.sidebar, { view = Sidebar.view("scratch", M.view(state)) })
 	end)
 end
-
--- Keep receipts across retries, even when another tab opens the same pad.
-local copied: { [string]: { [number]: string } } = {}
-local archiving: { [string]: boolean } = {}
 
 local function archive_tasks(cx: Cx, root: string, lines: { string }, done: (boolean?, string?, Cx?) -> ())
 	local destination = M.path(root, true)
@@ -352,6 +360,10 @@ function M.edit(cx: Cx, tab: number, state: Scratch, act: string, text: string?)
 	if not act:match("^scratch%-") then return false end
 	local scan, before = state.scan, state.text
 	if not scan or before == nil or state.busy then return true end
+	if state.saving and (act == "scratch-archive" or act == "scratch-clear") then
+		cx:toast("info", "Scratch is saving. Try again.")
+		return true
+	end
 	local path = M.path(state.root)
 	local side = state.sidebar
 	local docked = M.docked(cx, tab, side)
@@ -427,7 +439,7 @@ function M.edit(cx: Cx, tab: number, state: Scratch, act: string, text: string?)
 		end)
 		return true
 	end
-	if act == "scratch-append" and text then
+	if (act == "scratch-append" or act == "scratch-pull") and text then
 		append = text
 	elseif act == "scratch-copy" and before == "" then
 		after = text
@@ -456,17 +468,21 @@ function M.edit(cx: Cx, tab: number, state: Scratch, act: string, text: string?)
 		return true
 	end
 
+	local function active(current: Cx): boolean
+		return M.by_tab[tab] == state and Sidebar.selected[tab] == "scratch" and current.session:tab_of(side) == tab
+			and (not docked or (not closing_scratch[docked] and M.docked(current, tab, side) == docked))
+	end
 	state.busy = true
-	cx.docs:read(path):next(function(live, err, current)
-		if not current then state.busy = nil; return end
+	local function apply(live: string?, err: string?, current: Cx?)
+		if not current or not active(current) then state.busy = nil; return end
 		if not live then
 			state.busy = nil
 			current:toast("error", "Could not read the scratch pad", err)
 			return
 		end
 		if cursor then
-			if M.by_tab[tab] ~= state or Sidebar.selected[tab] ~= "scratch" or not docked
-				or closing_scratch[docked] or M.docked(current, tab, side) ~= docked then
+			local file = if docked then current.session:read(docked, { lines = 1 }) else nil
+			if type(file) ~= "table" or file.kind ~= "file" or not file.caret or file.caret.line ~= cursor then
 				state.busy = nil
 				return
 			end
@@ -479,7 +495,7 @@ function M.edit(cx: Cx, tab: number, state: Scratch, act: string, text: string?)
 				lines[cursor] = "- [ ] " .. (line:gsub("^ ? ? ?[-+*][ \t]+", "", 1))
 				after = table.concat(lines, "\n")
 			end
-		elseif append then
+		elseif append and (act == "scratch-append" or live == before) then
 			M.set_text(state, live)
 			after = live .. (if live == "" or live:sub(-1) == "\n" then "" else "\n") .. append .. "\n"
 		elseif live ~= before then
@@ -504,7 +520,6 @@ function M.edit(cx: Cx, tab: number, state: Scratch, act: string, text: string?)
 		local function changed(result: DocRange?, write_err: string?, latest: Cx?)
 			state.busy = nil
 			if archive then archiving[state.root] = nil end
-			if result and (archive or act == "scratch-clear") then copied[state.root] = nil end
 			if not latest then return end
 			if not result then
 				latest:toast("error", "Could not update the scratch pad", write_err)
@@ -514,7 +529,7 @@ function M.edit(cx: Cx, tab: number, state: Scratch, act: string, text: string?)
 			M.set_text(state, replacement)
 			if act == "scratch-clear" or task then state.undo = { before = live, after = replacement }
 			elseif act == "scratch-undo" then state.undo = nil end
-			save_scratch(latest, state, path)
+			save_scratch(latest, state, path, archive ~= nil or act == "scratch-clear")
 			show(latest)
 			if cursor and docked and Sidebar.selected[tab] == "scratch" and M.by_tab[tab] == state then
 				latest.layout:focus(docked)
@@ -529,7 +544,7 @@ function M.edit(cx: Cx, tab: number, state: Scratch, act: string, text: string?)
 				-- The old snapshot can still match a substring after typing at either end.
 				final.docs:read(path):next(function(note, read_err, ready)
 					if not ready or not note then changed(nil, read_err, ready); return end
-					if note ~= live then
+					if not active(ready) or note ~= live then
 						archiving[state.root], state.busy = nil, nil
 						M.set_text(state, note)
 						show(ready)
@@ -544,7 +559,21 @@ function M.edit(cx: Cx, tab: number, state: Scratch, act: string, text: string?)
 		else
 			current.docs:edit(path, { find = live, replace = replacement }):next(changed)
 		end
-	end)
+	end
+	-- Let Tern detect disk conflicts before copying checked lines or removing text.
+	if docked and (archive or act == "scratch-clear" or act == "scratch-undo") then
+		cx.docs:save(path):next(function(saved, err, current)
+			if not current or not active(current) then state.busy = nil; return end
+			if not saved then
+				state.busy = nil
+				current:toast("error", "Save Scratch before changing completed tasks", err)
+				return
+			end
+			current.docs:read(path):next(apply)
+		end)
+	else
+		cx.docs:read(path):next(apply)
+	end
 	return true
 end
 
@@ -594,24 +623,9 @@ end
 
 -- Adds the pad's open tasks that OMP's todo list lacks, under a Scratch phase.
 
-local function push_tasks(cx: Cx, agent: AgentBlock, state: Scratch, allow_hidden: boolean?)
+local function push_tasks(cx: Cx, agent: AgentBlock, state: Scratch, phases: { any }?)
 	local scan, picks = state.scan, state.picks
 	if not scan or (picks and not next(picks)) then return end
-	local phases = Agents.omp_phases(cx, agent.pane)
-	if not phases and not allow_hidden then
-		local version = state.version
-		local request = Sidebar.revision
-		local selection = state.pick_revision
-		cx:pick({ placeholder = "No visible checklist. Cannot check for duplicates.", items = {
-			{ label = "Cancel" }, { label = "Send anyway", send = true },
-		} }):next(function(choice, _, current)
-			if current and choice and choice.send and version == state.version and request == Sidebar.revision
-				and state.picks == picks and selection == state.pick_revision then
-				push_tasks(current, agent, state, true)
-			end
-		end)
-		return
-	end
 	local have = Todo.omp_tasks(phases)
 	local expected: { [string]: boolean } = {}
 	local commands = {}
@@ -656,7 +670,7 @@ local function pull_tasks(cx: Cx, tab: number, agent: AgentBlock, state: Scratch
 	if #lines == 0 then
 		cx:toast("info", "Nothing to save", "OMP has no unfinished todos the pad lacks.")
 	else
-		M.edit(cx, tab, state, "scratch-append", table.concat(lines, "\n"))
+		M.edit(cx, tab, state, "scratch-pull", table.concat(lines, "\n"))
 	end
 end
 
@@ -751,34 +765,66 @@ end
 function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 	local state = M.by_tab[tab]
 	if not state or state.sidebar ~= event.pane then return false end
-	local version, line = event.act:match("^scratch%-send%-(%d+)%-(%d+)$")
+	local button, stamp = event.act:match("^(scratch%-%a+)%-(%d+)$")
+	if stamp and tonumber(stamp) ~= state.version then
+		cx:toast("info", "The scratch pad changed. Try again.")
+		return true
+	end
+	local act = button or event.act
+	local version, line = act:match("^scratch%-send%-(%d+)%-(%d+)$")
 	if event.act == "scratch-show-archive" then
 		cx.docs:open(M.path(state.root, true), { how = "tab" })
 		return true
 	elseif event.act == "scratch-boards" then
 		M.project_boards(cx, state.root)
 		return true
-	elseif version or event.act == "scratch-next" or event.act == "scratch-selected"
-		or event.act == "scratch-push" or event.act == "scratch-pull" then
+	elseif version or act == "scratch-next" or act == "scratch-selected"
+		or act == "scratch-push" or act == "scratch-pull" then
 		local picks, selection = state.picks, state.pick_revision
-		if event.act == "scratch-selected" and not picks then return true end
+		if state.busy or (act == "scratch-selected" and not picks) then return true end
 		local task_version = state.version
 		local agent = Agents.source(cx, tab, nil)
 		if not agent or Agents.preferred[tab] ~= agent.pane then cx:toast("error", "Choose an OMP session first."); return true end
 		local request = Sidebar.revision
+		local function active(current: Cx): boolean
+			return Sidebar.revision == request and M.by_tab[tab] == state and Sidebar.selected[tab] == "scratch"
+				and current.session:tab_of(state.sidebar) == tab and Agents.preferred[tab] == agent.pane
+				and task_version == state.version and picks == state.picks and selection == state.pick_revision and not state.busy
+		end
+		local function run(current: Cx, confirmed: boolean)
+			current.docs:read(M.path(state.root)):next(function(live, err, latest)
+				if not latest or not active(latest) then return end
+				if not live then latest:toast("error", "Could not read Scratch", err); return end
+				if live ~= state.text then
+					M.set_text(state, live)
+					latest.canvas:set(state.sidebar, { view = Sidebar.view("scratch", M.view(state)) })
+					latest:toast("info", "The scratch pad changed. Try again.")
+					return
+				end
+				local target = Agents.source(latest, tab, nil)
+				if not target or target.pane ~= agent.pane then return end
+				if version then send_task(latest, target, state, tonumber(version), tonumber(line))
+				elseif act == "scratch-next" then
+					local first = state.scan and state.scan.open[1]
+					if first then send_task(latest, target, state, task_version, first.line) end
+				else
+					local phases = Agents.omp_phases(latest, agent.pane)
+					if phases or confirmed then push_tasks(latest, target, state, phases); return end
+					latest:pick({ placeholder = "No visible checklist. Cannot check for duplicates.", items = {
+						{ label = "Cancel" }, { label = "Send anyway", send = true },
+					} }):next(function(choice, _, after)
+						if after and choice and choice.send and active(after) then run(after, true) end
+					end)
+				end
+			end)
+		end
 		Sidebar.project_root(cx, agent.pane, function(current, root, err)
-			if Sidebar.revision ~= request or M.by_tab[tab] ~= state or Agents.preferred[tab] ~= agent.pane
-				or task_version ~= state.version or picks ~= state.picks or selection ~= state.pick_revision then return end
+			if not active(current) then return end
 			if root ~= state.root then
 				current:toast("error", "Scratch and OMP projects differ", err or "Choose an OMP session in " .. state.root)
 				return
 			end
-			if version then send_task(current, agent, state, tonumber(version), tonumber(line))
-			elseif event.act == "scratch-next" then
-				local first = state.scan and state.scan.open[1]
-				if first then send_task(current, agent, state, task_version, first.line) end
-			elseif event.act == "scratch-push" or event.act == "scratch-selected" then push_tasks(current, agent, state)
-			else pull_tasks(current, tab, agent, state) end
+			if act == "scratch-pull" then pull_tasks(current, tab, agent, state) else run(current, false) end
 		end)
 		return true
 	elseif event.act == "scratch-add" then
@@ -791,7 +837,7 @@ function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 		end)
 		return true
 	end
-	return M.edit(cx, tab, state, event.act)
+	return M.edit(cx, tab, state, act)
 end
 
 return M

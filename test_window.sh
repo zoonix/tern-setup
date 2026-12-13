@@ -162,6 +162,25 @@ assert(errorText == 'Focus a local terminal in a project.')
 Scratch.close(cx, 9)
 saved(false, 'disk full', cx)
 assert(errorText == 'Could not save the scratch pad')
+do
+    local pane, inspect, close = cx.session.pane, cx.session.read, cx.layout.close
+    local editor, dirty, closed = {kind='file',path=Scratch.path('/one')}, true, false
+    cx.session.pane = function() return editor end
+    cx.session.read = function() return {kind='file',dirty=dirty} end
+    cx.layout.close = function() closed=true end
+    Scratch.close(cx,7)
+    saved(true,nil,cx)
+    assert(not closed)
+    dirty = false
+    Scratch.close(cx,7)
+    editor.path = Scratch.path('/other')
+    saved(true,nil,cx)
+    assert(not closed)
+    Scratch.close(cx,7)
+    saved(true,nil,cx)
+    assert(closed)
+    cx.session.pane, cx.session.read, cx.layout.close = pane, inspect, close
+end
 local state = {root='/one', sidebar=9, tasks=true, version=0}
 Scratch.by_tab[1] = state; Sidebar.selected[1] = 'scratch'
 Scratch.set_text(state, '- [ ] first')
@@ -393,7 +412,20 @@ assert(not state.scan.open[1].in_omp and state.scan.open[2].in_omp)
 Sidebar.offset = Sidebar.PAGE
 local taskRows = Scratch.view(state).c
 assert(Sidebar.offset == 0 and taskRows[3].c[1].p.actions.click == 'scratch-check-' .. state.version .. '-2')
-click('scratch-next')
+do
+    local note = state.text
+    local nextTask = taskRows[1].c[3].p.actions.click
+    sent = nil
+    click(nextTask)
+    read('- [ ] another window',nil,cx)
+    assert(not sent and state.scan.open[1].label == 'another window')
+    read = nil
+    click(nextTask)
+    assert(not read and not sent)
+    Scratch.set_text(state,note)
+end
+click('scratch-next-' .. state.version)
+read(state.text,nil,cx)
 assert(sent[2]:find('first',1,true) and #state.scan.open == 3)
 click('scratch-select')
 click('scratch-pick-' .. state.version .. '-3')
@@ -407,13 +439,15 @@ do
     local checklist, pick, confirm = surface.main.c[2], cx.pick, nil
     surface.main.c[2] = nil
     cx.pick = function() return {next=function(_, callback) confirm=callback end} end
-    click('scratch-selected')
+    click('scratch-selected-' .. state.version)
+    read(state.text,nil,cx)
     click('scratch-pick-' .. state.version .. '-2')
     confirm({send=true}, nil, cx)
     assert(not sent)
     surface.main.c[2], cx.pick = checklist, pick
 end
-click('scratch-selected')
+click('scratch-selected-' .. state.version)
+read(state.text,nil,cx)
 assert(sent[2]:find('/todo append Scratch \"last\"',1,true) and not sent[2]:find('first') and not sent[2]:find('existing'))
 click('scratch-select')
 click('scratch-pick-' .. state.version .. '-2')
@@ -440,6 +474,19 @@ do
     click('scratch-convert')
     assert(not read and not edit)
     editor.path = Scratch.path('/one')
+    appended, read = nil, nil
+    click('scratch-archive-' .. state.version)
+    saved(false,'changed on disk',cx)
+    assert(not read and not appended and not edit and not state.busy)
+    click('scratch-clear-' .. state.version)
+    saved(true,nil,cx)
+    read(note .. '\n- [x] new',nil,cx)
+    assert(not edit and not state.busy)
+    local stale = state.version
+    Scratch.set_text(state,note)
+    saved = nil
+    click('scratch-clear-' .. stale)
+    assert(not saved and not edit)
     click('scratch-convert')
     Scratch.by_tab[1] = nil
     read(note,nil,cx)
@@ -451,7 +498,7 @@ do
     local archive = 'previous'
     local function archiveNote()
         appended, saved, edit = nil, nil, nil
-        click('scratch-archive')
+        click('scratch-archive-' .. state.version)
         read(note, nil, cx)
         read(archive, nil, cx)
         if appended then
@@ -484,6 +531,14 @@ do
     read(note, nil, cx)
     assert(edit.find == note and edit.replace == 'new notes\nnotes\n```\n- [x] example\n```\n- [ ] first\n')
     edited({}, nil, cx)
+    saved(false,'changed on disk',cx)
+    Scratch.set_text(state,note)
+    archiveNote()
+    assert(not appended)
+    saved(true,nil,cx)
+    read(note,nil,cx)
+    edited({},nil,cx)
+    saved(true,nil,cx)
 end
 Sidebar.selected[1] = 'history'
 ui.md = ui.text
@@ -836,6 +891,7 @@ do
     assert(not sent and toast == 'info')
     Sidebar.selected[1] = 'scratch'
     commands['run-next'](cx)
+    read(scratch.text,nil,cx)
     assert(sent[1] == 1 and sent[2] == '\27[200~next task\27[201~\r')
     sent, Sidebar.selected[1] = nil, 'changes'
     local row = {path='test.lua',staged=false}

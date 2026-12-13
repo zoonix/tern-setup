@@ -109,7 +109,9 @@ Start a line with `- [ ]` and a space, choose **Turn into task** on an existing 
 
 Scratch only exchanges tasks with an OMP session in the same local project. If OMP hides its checklist, **To OMP** asks before sending without duplicate checks. The sidebar confirms an update only when it appears on the checklist.
 
-Switching away or hiding the sidebar saves and closes the editor. Files may follow the editor into Tern’s data folder. Focus your terminal to return to the project.
+Scratch rechecks the live note before sending tasks or removing checked lines. If another window changed it, review the refreshed list and try again. If Tern reports a disk conflict, use **Compare** in the editor before choosing which version to keep. Archive and Clear wait for the open pad to save first.
+
+Switching away or hiding the sidebar saves and closes the editor. If the save fails or more edits arrive during the save, the editor stays open. Files may follow the editor into Tern’s data folder. Focus your terminal to return to the project.
 
 ## Keyboard shortcuts
 
