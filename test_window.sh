@@ -580,6 +580,44 @@ end
 local old_refresh = Sidebar.refresh
 local rendered
 Sidebar.refresh = function(current) rendered = History.view(History.read(current,a)).c end
+do
+    local helper, shown, pick, launch = Sidebar.local_helper, Sidebar.shown, cx.pick, cx.layout.new_tab
+    local list, work = cx.agents.list, Sidebar.work[1]
+    local reply, choose, opened
+    Sidebar.shown, Sidebar.work[1] = {tab=1,pane=9}, 1
+    Sidebar.local_helper = function(argv, _, callback)
+        assert(argv[4] == '/one')
+        reply = callback
+        return true
+    end
+    cx.pick = function(_, opts)
+        return {next=function(_, cb) choose=function() cb(opts.items[1],nil,cx) end end}
+    end
+    cx.layout.new_tab = function(_, spec) opened=spec; return 17 end
+    local function select_session()
+        click('history-sessions')
+        reply(cx,{root='/one',items={{label='Saved',key='identity'}}})
+        choose()
+    end
+    local result = {cwd='/one',command='omp --resume /local/one.jsonl'}
+    select_session()
+    Sidebar.revision += 1
+    reply(cx,result)
+    assert(not opened)
+    select_session()
+    focused = 9
+    reply(cx,{pane=1})
+    assert(not opened and focused == 1)
+    cx.agents.list = function() return {} end
+    select_session()
+    reply(cx,result)
+    assert(opened.cwd == '/one' and opened.command == result.command)
+    opened, reply, Sidebar.work[1], focused = nil,nil,2,2
+    click('history-sessions')
+    assert(not reply and not opened)
+    Sidebar.local_helper, Sidebar.shown, cx.pick, cx.layout.new_tab = helper, shown, pick, launch
+    cx.agents.list, Sidebar.work[1], focused = list, work, 1
+end
 Sidebar.refresh(cx)
 cx.prompt = function() return {next=function(_, cb) cb(' FIND.me ', nil, cx) end} end
 click('history-search')

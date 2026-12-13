@@ -11,7 +11,7 @@ tern plugin install .
 ```
 
 1. Open the command palette and run **Toggle OMP sidebar**.
-2. Focus a terminal in your project. Run `omp` in that tab to use History and Todo.
+2. Focus a terminal in your project. Run `omp` in that tab to use live History and Todo, or open a saved conversation from History.
 3. If the tab has multiple OMP sessions, click the folder name in the bottom bar to choose one.
 
 To update a copied installation, run `tern plugin install . --force`. For a live development checkout, see [Develop](#develop). If you used `omp-history`, follow the [upgrade instructions](#upgrading-from-omp-history).
@@ -23,6 +23,7 @@ Tested with Tern 0.9.53 on macOS. Changes, Servers, Scratch and the external app
 | Feature | Additional requirements |
 | --- | --- |
 | History timestamps | `/usr/bin/python3` and a saved local OMP session. Prompts and replies work without timestamps. |
+| Project sessions | `/usr/bin/python3`, Git, Tern and a local OMP installation supporting `omp session lease --json`. |
 | Git turn filters | `/usr/bin/python3` and Git |
 | Servers | `/usr/bin/python3`, macOS `lsof` and the project’s package manager to run scripts. Reading `pnpm-workspace.yaml` also requires `/usr/bin/ruby`. |
 
@@ -51,6 +52,10 @@ Agents groups live sessions in this window by **Needs attention**, **Working** a
 ### History
 
 History shows recent prompts, the last completed reply and available timestamps in UTC. **Search** matches literal text in the latest 1,000 prompts and replies, newest first. Search again to update results or use **Clear** to return to recent activity.
+
+**Project sessions** lists saved local conversations newest first, even when OMP isn’t running. Type to filter titles, opening prompt excerpts and project subfolders. Excerpts come from the first 64 KiB after each journal header. The picker follows the selected OMP session, or the workspace terminal if none is selected. It includes subfolders of the same Git root, not nested repositories or other worktrees. Outside Git, it matches the exact folder.
+
+Choose a conversation to focus its live pane or resume it in a new tab in its original folder. The sidebar won’t launch a second copy if OMP reports the session is in use or ownership can’t be verified. It reads local journals under `OMP_AGENT_DIR/sessions` when configured, otherwise `~/.omp/agent/sessions` and `~/.pi/agent/sessions`. The list isn’t saved.
 
 Hover over a message to read or copy the full text, save it as a quoted Scratch note, or use **+** to edit it into a task for the agent’s project. **Reuse** puts a prompt into an empty OMP draft without sending it.
 
@@ -160,7 +165,7 @@ Check the Luau code against the API your Tern ships and run the regression tests
 ```sh
 tern plugin types .
 luau-lsp analyze --platform=standard --definitions=@tern=tern.d.luau window.luau lib/*.luau
-python3 -m unittest test_servers test_prompt_times test_baseline
+python3 -m unittest test_servers test_prompt_times test_sessions test_baseline
 ./test_window.sh  # requires the standalone luau interpreter
 ```
 

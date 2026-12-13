@@ -170,7 +170,8 @@ end
 
 function M.view(rows: { Row }?, times: { any }?): Node
 	table.clear(M.state.visible)
-	if not rows then return Sidebar.no_session() end
+	local sessions = Sidebar.button("Project sessions", "history-sessions", { title = "Find or resume a local OMP conversation" })
+	if not rows then return ui.col({ ui.row({ sessions }), Sidebar.no_session() }) end
 	local expanded = M.state.expanded
 	if expanded then
 		local controls = { Sidebar.button("Back", "history-back") }
@@ -185,7 +186,8 @@ function M.view(rows: { Row }?, times: { any }?): Node
 	local results = M.state.results
 	local tools = { Sidebar.button("Search", "history-search", { icon = "search", title = "Search the latest 1,000 messages" }) }
 	if results then table.insert(tools, Sidebar.button("Clear", "history-clear")) end
-	local children = { ui.row(tools) }
+	table.insert(tools, sessions)
+	local children = { ui.node("row", { wrap = true, gap = "xs" }, tools) }
 	if results then
 		local count = if #results == 1 then "1 match" else `{#results} matches`
 		table.insert(children, ui.text(`{count} · {Sidebar.clip(M.state.query or "", 64)}`))
@@ -274,8 +276,62 @@ function M.latest(cx: Cx, agent: AgentBlock, prompt: boolean)
 	cx:toast("info", if prompt then "No prompt to reuse." else "No completed OMP reply to copy.")
 end
 
+local session_request = 0
+
+local function project_sessions(cx: Cx, tab: number, agent: AgentBlock?)
+	local target = if agent then agent.pane else Sidebar.workspace_pane(cx, tab, cx.session:focused(), nil)
+	local cwd = Sidebar.local_cwd(cx, target)
+	if not target or not cwd then cx:toast("info", "Project sessions require a local project."); return end
+	session_request += 1
+	local serial, revision = session_request, Sidebar.revision
+	local function active(current: Cx): boolean
+		local shown = Sidebar.shown
+		local focused = current.session:focused()
+		if serial ~= session_request or revision ~= Sidebar.revision or not shown or shown.tab ~= tab
+			or (Sidebar.selected[tab] or "history") ~= "history" or not focused or current.session:tab_of(focused) ~= tab
+			or current.session:tab_of(shown.pane) ~= tab or current.session:tab_of(target) ~= tab
+			or Sidebar.local_cwd(current, target) ~= cwd then return false end
+		local selected = Agents.source(current, tab, nil)
+		return (if selected then selected.pane else Sidebar.workspace_pane(current, tab, focused, nil)) == target
+	end
+	local function request(current: Cx, key: string?, done: (Cx, any) -> ())
+		local argv = { "/usr/bin/python3", "-B", "sessions.py", cwd }
+		if key then table.insert(argv, key) end
+		local started = Sidebar.local_helper(argv, "", function(latest, result)
+			if not active(latest) then return end
+			if not result or result.error then
+				latest:toast("error", if result then result.error else "Could not read project sessions.")
+				return
+			end
+			done(latest, result)
+		end)
+		if not started then current:toast("error", "Could not start project session lookup.") end
+	end
+	request(cx, nil, function(current, result)
+		if #result.items == 0 then current:toast("info", "No saved OMP conversations in this project."); return end
+		current:pick({ placeholder = "Project sessions · " .. Sidebar.clip(result.root, 100),
+			items = result.items, action = "open" }):next(function(choice, _, after)
+			if not after or not choice or not active(after) then return end
+			request(after, choice.key, function(latest, session)
+				if session.pane then
+					local destination = latest.session:tab_of(session.pane)
+					if not destination or not Sidebar.is_local(latest, session.pane) then
+						latest:toast("info", "Conversation is open in another window.")
+					elseif Agents.focus_live(latest, session.pane) then
+						Agents.preferred[destination] = session.pane
+						Sidebar.refresh(latest)
+					end
+				elseif not latest.layout:new_tab({ cwd = session.cwd, command = session.command }) then
+					latest:toast("error", "Could not open the conversation.")
+				end
+			end)
+		end)
+	end)
+end
+
 function M.action(cx: Cx, tab: number, act: string)
 	local agent = Agents.source(cx, tab, nil)
+	if act == "history-sessions" then project_sessions(cx, tab, agent); return end
 	if not agent or Agents.preferred[tab] ~= agent.pane or M.state.pane ~= agent.pane then return end
 	if changed(cx, M.state) then
 		Sidebar.refresh(cx)
