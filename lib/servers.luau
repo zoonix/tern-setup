@@ -8,12 +8,13 @@ local M = {}
 type Record = { root: string, name: string, command: string }
 type Managed = { pane: number, name: string, command: string, status: string, busy: boolean, output_shown: boolean, logs: string? }
 type Listener = { pid: number, port: number, command: string, birth: string, pane: number? }
-type Script = { id: string, name: string, command: string }
+type Script = { id: string, path: string, name: string, command: string }
 type Flags = { [string]: boolean }
 type Shell = { pid: number, birth: string }
 type ServerData = {
 	error: string?, root: string?, scripts: { Script }, warning: string?,
 	listeners: { Listener }, managed: { Managed }, shells: { [string]: Shell }?,
+	selection: { Script }?, review_pages: number?,
 }
 type Catalog = { root: string, due: number, scripts: { Script }, warning: string? }
 
@@ -80,76 +81,211 @@ local function listener_id(root: string, server: Listener): string
 	return tern.sha256(`{root}\0{server.pid}:{server.port}:{server.birth}`)
 end
 
+local query = ""
+local editing = false
+local reviewing: { Script }? = nil
+local collapsed: Flags = {}
+local scope, project = -1, ""
+
+local function line(items: { Node }): Node
+	return ui.node("row", { gap = "xs", wrap = true, justify = "between" }, items)
+end
+
+local function label(text: string, title: string): Node
+	return ui.node("text", { text = Sidebar.clip(text, 160), title = Sidebar.clip(title, 320),
+		grow = 1, basis = 0, min = { w = "6ch" }, truncate = "middle" })
+end
+
+local function control(text: string, action: string, title: string, options: ButtonProps?): Node
+	local props: ButtonProps = options or {}
+	props.aria = Sidebar.clip(title, 180)
+	props.title = props.title or props.aria
+	return Sidebar.button(text, action, props)
+end
+
+local function summary(selection: { Script }): (string, boolean)
+	local names = ""
+	for i, script in selection do
+		if i > 3 or #names + #script.name > 90 then
+			if i == 1 then return Sidebar.clip(script.name, 90), true end
+			return names .. ` +{#selection - i + 1} more`, true
+		end
+		names ..= (if i > 1 then ", " else "") .. script.name
+	end
+	return names, false
+end
+
+local function review(children: { Node }, selection: { Script }): number
+	table.insert(children, line({ ui.text(`Workspace ({#selection})`), Sidebar.button("Back", "servers-review") }))
+	-- Each page fits the canvas byte limit, even for unusually long commands.
+	local rows: { Script | string } = {}
+	for _, script in selection do
+		if #script.name + #script.command < 2048 then
+			table.insert(rows, script)
+			continue
+		end
+		local text = script.name .. "\n" .. script.command
+		local from = 1
+		while from <= #text do
+			local stop = if from + 2048 <= #text then utf8.offset(text, 0, from + 2048) :: number else #text + 1
+			table.insert(rows, text:sub(from, stop - 1))
+			from = stop
+		end
+	end
+	Sidebar.clamp_page(#rows)
+	for i = Sidebar.offset + 1, math.min(#rows, Sidebar.offset + Sidebar.PAGE) do
+		local row = rows[i]
+		table.insert(children, ui.text(if type(row) == "string" then row else row.name .. "\n" .. row.command))
+	end
+	Sidebar.pagination(children, #rows)
+	if Sidebar.offset + Sidebar.PAGE >= #rows then
+		table.insert(children, Sidebar.button(`Start workspace ({#selection})`, "start-workspace"))
+	end
+	return math.ceil(#rows / Sidebar.PAGE)
+end
+
 function M.view(state: ServerData?): Node
-	local children = { ui.row({ ui.text("Dev servers"), Sidebar.button("Refresh", "servers-refresh") }) }
+	local children = { line({ ui.text("Dev servers"), Sidebar.button("Refresh", "servers-refresh") }) }
 	local function add(node: Node) children[#children + 1] = node end
 	if not state or state.error then
 		add(ui.text(Sidebar.clip(state and state.error or "Looking for servers and scripts…", 512)))
 		return ui.col(children)
 	end
-	Sidebar.clamp_page(#state.listeners + #state.managed + #state.scripts)
-	add(ui.rule("Listening"))
-	if #state.listeners == 0 then add(ui.text("Nothing is listening from this project.")) end
+	local root = state.root :: string
+	if scope ~= Sidebar.revision or project ~= root then
+		scope, project, query, editing, reviewing = Sidebar.revision, root, "", false, nil
+		table.clear(collapsed)
+	end
+	local _, prefs = preferences(root)
+	local selected: { Script }, favorites: { Script } = {}, {}
+	local groups: { [string]: { Script } }, paths: { string } = {}, {}
+	local filter = query:lower()
+	for _, script in state.scripts do
+		if prefs.include[script.id] then table.insert(selected, script) end
+		if filter ~= "" and not script.name:lower():find(filter, 1, true)
+			and not script.command:lower():find(filter, 1, true) then continue end
+		if prefs.pin[script.id] then
+			table.insert(favorites, script)
+		else
+			local path = script.path
+			if not groups[path] then
+				groups[path] = {}
+				table.insert(paths, path)
+			end
+			table.insert(groups[path], script)
+		end
+	end
+	state.selection, state.review_pages = selected, nil
+	local names, overflow = summary(selected)
+	local previous = reviewing
+	if previous and overflow then
+		-- A poll can change an earlier page while the last page is open.
+		for i, script in selected do
+			if not previous[i] or previous[i].id ~= script.id then Sidebar.offset = 0; break end
+		end
+		reviewing = selected
+		state.review_pages = review(children, selected)
+		return ui.col(children)
+	end
+	reviewing = nil
+
+	local total = #state.listeners + #state.managed + #favorites
+	for _, path in paths do
+		total += if collapsed[path] then 1 else #groups[path]
+	end
+	Sidebar.clamp_page(total)
+	local index = 0
+	local function visible(): boolean
+		index += 1
+		return index > Sidebar.offset and index <= Sidebar.offset + Sidebar.PAGE
+	end
 	local by_pane: { [number]: Managed }, started: Flags = {}, {}
 	for _, record in state.managed do
 		by_pane[record.pane] = record
 		if record.busy then started[record.command] = true end
 	end
-	local total = 0
-	local function visible(): boolean
-		total += 1
-		return total > Sidebar.offset and total <= Sidebar.offset + Sidebar.PAGE
-	end
-	local root = state.root :: string
+	if #state.listeners > Sidebar.offset then add(ui.rule("Listening")) end
 	for _, server in state.listeners do
-		local record = if server.pane then by_pane[server.pane] else nil
 		if not visible() then continue end
+		local record = if server.pane then by_pane[server.pane] else nil
+		local name = if record then record.name else server.command
+		local target = `:{server.port} · {name}`
 		local id = listener_id(root, server)
-		local buttons = { Sidebar.button("Open", "open-server-" .. id), Sidebar.button("Stop", "stop-server-" .. id) }
-		add(ui.node("row", { role = "omp-sidebar-line" }, {
-			ui.row({ ui.badge(":" .. server.port, "success"), ui.text(Sidebar.clip(if record then record.name else server.command, 160)) }),
-			ui.row(buttons),
-		}))
+		add(line({ ui.badge(":" .. server.port, "success"), label(name, target),
+			control("Open", "open-server-" .. id, "Open " .. target),
+			control("Stop", "stop-server-" .. id, "Stop " .. target) }))
 	end
-	if #state.managed > 0 then add(ui.rule("Server terminals")) end
+	if #state.listeners == 0 and #state.managed == 0 then add(ui.text("Nothing is listening from this project.")) end
+	if #state.managed > 0 and index < Sidebar.offset + Sidebar.PAGE and index + #state.managed > Sidebar.offset then
+		add(ui.rule("Server terminals"))
+	end
 	for _, record in state.managed do
 		if not visible() then continue end
 		local id = tostring(record.pane)
-		add(ui.text(Sidebar.clip(record.name, 120) .. " · " .. Sidebar.clip(record.status, 180)))
-		add(ui.row({
-			Sidebar.button("Logs", "logs-" .. id, { on = record.logs ~= nil }),
-			if record.output_shown then Sidebar.button("Hide", "hide-output-" .. id, { aria = "Hide server output" })
-				else Sidebar.button("Show", "show-output-" .. id, { aria = "Show server output" }),
-			Sidebar.button("Restart", "restart-script-" .. id, { disabled = pending[record.pane] ~= nil }),
+		local name = record.name
+		local status = name .. " · " .. record.status
+		add(line({
+			label(status, status),
+			control("Logs", "logs-" .. id, "Logs for " .. name, { on = record.logs ~= nil }),
+			if record.output_shown then control("Hide", "hide-output-" .. id, "Hide output for " .. name)
+				else control("Show", "show-output-" .. id, "Show output for " .. name),
+			control("Restart", "restart-script-" .. id, "Restart " .. name, { disabled = pending[record.pane] ~= nil }),
 		}))
 		if record.logs then add(ui.text(record.logs)) end
 	end
-	local _, prefs = preferences(root)
-	local count = 0
-	for _, script in state.scripts do
-		if prefs.include[script.id] then count += 1 end
-	end
-	add(ui.rule("Scripts"))
 	if state.warning then add(ui.text(Sidebar.clip(state.warning, 512))) end
 	if #state.scripts > 0 then
-		add(Sidebar.button(`Start workspace ({count})`, "start-workspace", { disabled = count == 0 }))
+		add(line({ ui.text("Workspace"), Sidebar.button(if editing then "Done" else "Edit selection", "servers-edit") }))
+		if #selected > 0 then add(ui.text(names)) end
+		if overflow then
+			add(Sidebar.button(`Review selection ({#selected})`, "servers-review"))
+		elseif not editing then
+			add(Sidebar.button(`Start workspace ({#selected})`, "start-workspace", { disabled = #selected == 0 }))
+		end
+		add(line({ ui.text("Scripts"), control("Search", "servers-search", "Search scripts", { icon = "search" }) }))
+		if query ~= "" then
+			add(line({ label(query, query), control("Clear", "servers-clear", "Clear script search") }))
+			if #favorites == 0 and #paths == 0 then add(ui.text("No matching scripts.")) end
+		end
 	elseif not state.warning then
 		add(ui.text("No package.json or composer.json scripts here."))
 	end
-	for _, pinned in { true, false } do
-		for _, script in state.scripts do
-			local id = script.id
-			if (prefs.pin[id] == true) ~= pinned or not visible() then continue end
-			local included = prefs.include[id] == true
-			add(ui.text(Sidebar.clip(script.name, 160)))
-			add(ui.node("text", { text = Sidebar.clip(script.command, 240), tone = "muted" }))
-			add(ui.row({
-				Sidebar.button(if pinned then "Unpin" else "Pin", "pin-" .. id, { on = pinned }),
-				Sidebar.button("Workspace", "include-" .. id, { on = included, icon = if included then "check" else "square" }),
-				if started[shell_command(root, script)] then ui.text("Started") else Sidebar.button("Start", "start-" .. id),
-			}))
+
+	local function group(rows: { Script }, path: string?)
+		local folded = path and collapsed[path]
+		local count = if folded then 1 else #rows
+		if count == 0 or index + count <= Sidebar.offset or index >= Sidebar.offset + Sidebar.PAGE then
+			index += count
+			return
+		end
+		if not path then
+			add(ui.rule("Favorites"))
+		elseif path ~= "." or #paths > 1 or #favorites > 0 or folded then
+			local name = if path == "." then "Project root" else path
+			add(control((if folded then "▸ " else "▾ ") .. Sidebar.clip(name, 28) .. ` ({#rows})`,
+				"package-" .. rows[1].id, (if folded then "Expand " else "Collapse ") .. name, { variant = "quiet" }))
+		end
+		if folded then index += 1; return end
+		for _, script in rows do
+			if not visible() then continue end
+			local id, name = script.id, script.name
+			local text = if path and path ~= "." then name:sub(#path + #" · " + 1) else name
+			local title = Sidebar.clip(script.command, 320)
+			local description = label(text, title)
+			if editing then
+				local included = prefs.include[id] == true
+				add(line({ control("", "include-" .. id, (if included then "Remove from workspace: " else "Add to workspace: ") .. name,
+					{ on = included, icon = if included then "check" else "square" }), description }))
+			else
+				local pin = if path then "Pin" else "Unpin"
+				add(line({ description, control(pin, "pin-" .. id, pin .. " " .. name, { on = not path, variant = "quiet" }),
+					if started[shell_command(root, script)] then ui.text("Started")
+						else control("Start", "start-" .. id, "Start " .. name, { title = "Start " .. title }) }))
+			end
 		end
 	end
+	group(favorites, nil)
+	for _, path in paths do group(groups[path], path) end
 	Sidebar.pagination(children, total)
 	return ui.col(children)
 end
@@ -327,30 +463,116 @@ local function show_output(cx: Cx, sidebar: number, target: number, pane: number
 	end
 end
 
+local function redraw(cx: Cx, pane: number, data: ServerData)
+	cx.canvas:set(pane, { view = Sidebar.view("servers", M.view(data)) })
+end
+
+local function matches_selection(scripts: { Script }, include: Flags, selection: { Script }): boolean
+	local index = 0
+	for _, script in scripts do
+		if include[script.id] then
+			index += 1
+			if script ~= selection[index] then return false end
+		end
+	end
+	return index == #selection
+end
+
+function M.start_workspace(cx: Cx, pane: number): ()
+	local state, shown = M.state, Sidebar.shown
+	if not state or state.pane ~= pane or not shown or shown.pane ~= pane or not state.target or not state.data.root then
+		cx:toast("info", "Wait for Servers to load this project.")
+		return
+	end
+	local target, selection = state.target, state.data.selection
+	if not selection or #selection == 0 then
+		cx:toast("info", "Use Edit selection to choose workspace scripts.")
+		return
+	end
+	local revision = Sidebar.revision
+	Sidebar.project_root(cx, target, function(current, root, err)
+		local tab = shown.tab
+		local focused = current.session:focused()
+		if not root or root ~= state.data.root or M.state ~= state or revision ~= Sidebar.revision
+			or Sidebar.shown ~= shown or Sidebar.selected[tab] ~= "servers" or current.session:tab_of(pane) ~= tab
+			or current.session:tab_of(target) ~= tab or not focused or current.session:tab_of(focused) ~= tab
+			or Sidebar.workspace_pane(current, tab, focused, nil) ~= target or state.data.selection ~= selection then
+			current:toast("info", "Servers changed. Try again.", err)
+			return
+		end
+		-- A second window can edit the shared preset after this one rendered it.
+		local _, prefs = preferences(root)
+		if not matches_selection(state.data.scripts, prefs.include, selection) then
+			Sidebar.offset = 0
+			redraw(current, pane, state.data)
+			current:toast("info", "Workspace selection changed. Review it before starting.")
+			return
+		end
+		local _, overflow = summary(selection)
+		local pages = state.data.review_pages
+		if overflow and (not pages or Sidebar.offset < (pages - 1) * Sidebar.PAGE) then
+			if not pages then
+				reviewing, Sidebar.offset = selection, 0
+				redraw(current, pane, state.data)
+			end
+			current:toast("info", "Review the workspace before starting.")
+			return
+		end
+		local records: { [string]: Record } = tern.kv.get("server-panes") or {}
+		for _, script in selection do start_script(current, root, script, records) end
+	end)
+end
+
 function M.action(cx: Cx, event: CanvasAction): boolean
+	if event.act == "start-workspace" then M.start_workspace(cx, event.pane); return true end
 	local state = M.state
 	if not state or state.pane ~= event.pane then return false end
 	local target, data = state.target, state.data
 	local root = data.root
 	if not target or not root then return false end
-	local action, id = event.act:match("^(%a+)%-(%x+)$")
-	if event.act == "start-workspace" or action == "start" or action == "pin" or action == "include" then
-		local key, prefs = preferences(root)
-		local records: { [string]: Record } = tern.kv.get("server-panes") or {}
-		for _, script in data.scripts do
-			if event.act == "start-workspace" then
-				if prefs.include[script.id] then start_script(cx, root, script, records) end
-			elseif script.id == id then
-				if action == "start" then
-					start_script(cx, root, script, records)
-				else
-					local flags = prefs[action :: string]
-					if flags[script.id] then flags[script.id] = nil else flags[script.id] = true end
-					tern.kv.set(key, prefs)
-					cx.canvas:set(event.pane, { view = Sidebar.view("servers", M.view(data)) })
-				end
-				break
+	if event.act == "servers-search" then
+		local request = Sidebar.revision
+		cx:prompt({ placeholder = "Search scripts, packages and commands", value = query, icon = "search", action = "search" }):next(function(input, _, current)
+			local active = M.state
+			if not current or request ~= Sidebar.revision or not active or active.pane ~= event.pane
+				or active.target ~= target or active.data.root ~= root then return end
+			local tab = current.session:tab_of(event.pane)
+			if not tab or Sidebar.selected[tab] ~= "servers" then return end
+			if input then
+				query, Sidebar.offset = input:match("^%s*(.-)%s*$") or "", 0
+				table.clear(collapsed)
+				redraw(current, event.pane, active.data)
 			end
+			if current.session:focused() == event.pane then Sidebar.refocus(current, tab) end
+		end)
+		return true
+	elseif event.act == "servers-clear" then
+		query, Sidebar.offset = "", 0
+		redraw(cx, event.pane, data)
+		return true
+	elseif event.act == "servers-edit" or event.act == "servers-review" then
+		if event.act == "servers-edit" then editing = not editing
+		else reviewing, Sidebar.offset = if reviewing then nil else data.selection, 0 end
+		redraw(cx, event.pane, data)
+		return true
+	end
+	local action, id = event.act:match("^(%a+)%-(%x+)$")
+	if action == "start" or action == "pin" or action == "include" or action == "package" then
+		for _, script in data.scripts do
+			if script.id ~= id then continue end
+			if action == "start" then
+				start_script(cx, root, script, tern.kv.get("server-panes") or {})
+				return true
+			elseif action == "package" then
+				collapsed[script.path] = not collapsed[script.path]
+			elseif action == "pin" or editing then
+				local key, prefs = preferences(root)
+				local flags = prefs[action :: string]
+				if flags[script.id] then flags[script.id] = nil else flags[script.id] = true end
+				tern.kv.set(key, prefs)
+			end
+			redraw(cx, event.pane, data)
+			break
 		end
 		return true
 	end
@@ -360,7 +582,7 @@ function M.action(cx: Cx, event: CanvasAction): boolean
 		for _, record in data.managed do
 			record.logs = if record.pane == preview then recent(cx, record.pane) else nil
 		end
-		cx.canvas:set(event.pane, { view = Sidebar.view("servers", M.view(data)) })
+		redraw(cx, event.pane, data)
 		return true
 	end
 	local hide = tonumber(event.act:match("^hide%-output%-(%d+)$"))

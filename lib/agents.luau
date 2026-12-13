@@ -74,20 +74,20 @@ local STATES = {
 -- The sidebar's bottom bar: the tab's omp session, whichever view shows.
 
 function M.status_bar(agent: AgentBlock?): Node
-	local overview = Sidebar.button("Agents", "select-agents", { title = "All agents across sessions" })
-	if not agent then return ui.row({ overview, ui.node("text", { text = "No OMP in this tab", tone = "muted" }) }) end
+	if not agent then return ui.node("text", { text = "No OMP in this tab", tone = "muted" }) end
 	local state = STATES[agent.state]
-	local status = { overview, ui.badge(state[1], state[2]) }
+	local status = { ui.badge(state[1], state[2]) }
 	-- Unknown metadata is tern.json.null, not nil.
 	local folder = agent.cwd:match("[^/]+$") or agent.cwd
+	local target = `OMP · {Sidebar.clip(agent.cwd, 160)} · pane {agent.pane}`
 	table.insert(status, Sidebar.button(Sidebar.clip(folder, 16), "choose-omp", {
-		title = Sidebar.clip(`Choose OMP session · {agent.cwd} · pane {agent.pane}`, 240), variant = "quiet",
+		title = "Choose session · " .. target, aria = "Choose session · " .. target, variant = "quiet",
 	}))
-	local controls = { Sidebar.button("Focus", "focus-omp") }
+	local controls = { Sidebar.button("Focus", "focus-omp", { title = "Focus " .. target, aria = "Focus " .. target }) }
 	if agent.state == "working" then
-		table.insert(controls, 1, Sidebar.button("", "stop-omp-" .. agent.pane, { icon = "stop", title = "Stop", aria = "Stop OMP" }))
+		table.insert(controls, 1, Sidebar.button("", "stop-omp-" .. agent.pane, { icon = "stop", title = "Stop " .. target, aria = "Stop " .. target }))
 	end
-	local row = ui.node("row", { justify = "between", align = "center" }, { ui.row(status), ui.row(controls) })
+	local row = ui.node("row", { justify = "between", align = "center", wrap = true }, { ui.row(status), ui.row(controls) })
 	if type(agent.model) ~= "string" then return row end
 	return ui.col({ row, ui.node("text", { text = Sidebar.clip(agent.model, 48), tone = "muted" }) })
 end
@@ -157,19 +157,27 @@ function M.view(cx: Cx): Node
 	for _, session in cx.session:sessions() do
 		for _, tab in session.tabs do sessions[tab] = session.name end
 	end
-	for i = Sidebar.offset + 1, math.min(#agents, Sidebar.offset + Sidebar.PAGE) do
+	local last = math.min(#agents, Sidebar.offset + Sidebar.PAGE)
+	for i = Sidebar.offset + 1, last do
 		local agent = agents[i]
+		if i == Sidebar.offset + 1 or agents[i - 1].state ~= agent.state then
+			local heading = if agent.state == "waiting_input" then "Needs attention" else STATES[agent.state][1]
+			table.insert(children, ui.rule(heading))
+		end
 		local tab = cx.session:tab_of(agent.pane)
 		local session = if tab then sessions[tab] or "Session" else "Parked"
 		local folder = agent.cwd:match("[^/]+$") or agent.cwd
 		local state = STATES[agent.state]
-		table.insert(children, ui.rule(Sidebar.clip(session .. " / " .. folder, 72)))
+		local focus = `Focus {Sidebar.clip(session, 48)} · {Sidebar.clip(agent.cwd, 160)} · pane {agent.pane}`
 		local program = if type(agent.command) == "string" then agent.command:match("^%s*(%S+)") else nil
 		local label = if type(agent.model) == "string" then agent.model
 			elseif program then program:match("[^/]+$") or program else "OMP"
 		table.insert(children, ui.node("row", { justify = "between", align = "center" }, {
-			ui.row({ ui.badge(state[1], state[2]), ui.text(Sidebar.clip(label, 24)) }),
-			Sidebar.button("Focus", "agent-focus-" .. agent.pane, { title = Sidebar.clip(`{agent.cwd} · pane {agent.pane}`, 240) }),
+			ui.node("text", { text = Sidebar.clip(folder, 32), tone = state[2], title = Sidebar.clip(agent.cwd, 240) }),
+			Sidebar.button("Focus", "agent-focus-" .. agent.pane, { title = focus, aria = focus }),
+		}))
+		table.insert(children, ui.node("text", {
+			text = `{Sidebar.clip(session, 24)} · #{agent.pane} · {Sidebar.clip(label, 36)}`, tone = "muted",
 		}))
 		local total, closed = 0, 0
 		local active: string? = nil

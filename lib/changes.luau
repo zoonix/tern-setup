@@ -24,10 +24,12 @@ function M.patch_view(preview: Preview): Node
 	if preview.error then return ui.node("text", { tone = "error", text = Sidebar.clip(preview.error, 400) }) end
 	if not patch then return ui.text("Loading diff…") end
 	if patch == "" then return ui.text("No text diff available. Open the file or Git for details.") end
-	local children = { ui.row({
-		ui.text(if preview.row.staged then "Staged" else "Working tree"),
-		Sidebar.button("Copy patch", "copy-patch"),
-		Sidebar.button("Ask OMP", "review-patch", { title = "Send this file to the selected OMP session for review", aria = "Ask OMP to review this diff" }),
+	local scope = if preview.row.staged then "Staged" else "Working tree"
+	local target = scope .. " · " .. Sidebar.clip(preview.row.path, 240)
+	local children = { ui.node("row", { wrap = true, align = "center" }, {
+		ui.text(scope),
+		Sidebar.button("Copy patch", "copy-patch", { aria = "Copy patch · " .. target, title = "Copy patch · " .. target }),
+		Sidebar.button("Ask OMP", "review-patch", { title = "Send to selected OMP for review · " .. target, aria = "Ask OMP to review · " .. target }),
 	}) }
 	-- Leave room for the list and JSON escaping within the canvas's 256 KiB limit.
 	local text = Sidebar.clip(patch, 20000)
@@ -68,9 +70,15 @@ function M.view(status: GitStatus, preview: Preview?): (Node, { Change })
 			table.insert(facts, ui.badge(kind, CHANGE_TONES[kind] or "neutral"))
 			local path = file.path:sub(1, #file.path - #name)
 			if type(file.old_path) == "string" then path = file.old_path .. " → " .. file.path end
-			local labels = { Sidebar.button(Sidebar.clip(name, 120), "open-change-" .. #rows, { variant = "quiet", title = Sidebar.clip(file.path, 240) }) }
+			local target = label .. " · " .. Sidebar.clip(file.path, 240)
+			local labels = { Sidebar.button(Sidebar.clip(name, 120), "open-change-" .. #rows, {
+				variant = "quiet", title = "Open · " .. target, aria = "Open · " .. target,
+			}) }
 			if path ~= "" then table.insert(labels, ui.node("text", { text = Sidebar.clip(path, 120), tone = "muted" })) end
-			table.insert(facts, Sidebar.button(if expanded then "Hide" else "Diff", "diff-change-" .. #rows, { on = expanded == true }))
+			local action = (if expanded then "Hide diff · " else "Show diff · ") .. target
+			table.insert(facts, Sidebar.button(if expanded then "Hide" else "Diff", "diff-change-" .. #rows, {
+				on = expanded == true, title = action, aria = action,
+			}))
 			table.insert(children, ui.node("row", { justify = "between", align = "center" }, {
 				ui.col(labels), ui.row(facts),
 			}))

@@ -110,14 +110,17 @@ M.collapsed = tern.kv.get("project-collapsed") == true
 
 function M.project_header(p: Project?): Node
 	local items: { Node } = {}
-	if p then
+	local hide = M.button("", "hide-sidebar", { icon = "sidebar", variant = "quiet", title = "Hide OMP sidebar", aria = "Hide OMP sidebar" })
+	if not p then
+		table.insert(items, ui.node("row", { justify = "between", align = "center" }, { ui.text("OMP Sidebar"), hide }))
+	else
 		local name = p.root:match("[^/]+/?$") or p.root
 		local title = if M.collapsed then "Expand project" else "Collapse project"
 		table.insert(items, ui.node("row", { role = "omp-sidebar-line" }, {
 			M.button((if M.collapsed then "▸ " else "▾ ") .. M.clip(name, 26), "toggle-project", {
 				variant = "quiet", title = title .. " · " .. M.clip(p.root, 400), aria = title .. ": " .. M.clip(name, 80),
 			}),
-			ui.badge(M.clip(p.host, 18), if p.is_local then "neutral" else "info"),
+			ui.row({ ui.badge(M.clip(p.host, 18), if p.is_local then "neutral" else "info"), hide }),
 		}))
 		if not M.collapsed and p.is_local then
 			local facts = {}
@@ -139,7 +142,7 @@ function M.project_header(p: Project?): Node
 					variant = "quiet", title = "Local TCP listeners in this project",
 				}))
 			end
-			if #facts > 0 then table.insert(items, ui.node("row", { role = "omp-sidebar-line" }, facts)) end
+			if #facts > 0 then table.insert(items, ui.node("row", { role = "omp-sidebar-line", wrap = true }, facts)) end
 		end
 	end
 	return ui.node("col", { key = "project" }, items)
@@ -170,20 +173,22 @@ function M.line_totals(status: GitStatus): (number, number)
 end
 
 M.VIEWS = {
-	{ "history", "History" }, { "todo", "Todo" }, { "changes", "Changes" }, { "servers", "Servers" }, { "scratch", "Scratch" },
+	{ "agents", "Agents" }, { "history", "History" }, { "todo", "Todo" },
+	{ "changes", "Changes" }, { "servers", "Servers" }, { "scratch", "Scratch" },
 }
 
 function M.view(mode: string, body: Node): Node
-	local tabs = {}
-	for _, tab in M.VIEWS do
-		tabs[#tabs + 1] = M.button(tab[2], "select-" .. tab[1], { on = mode == tab[1] })
+	local function group(first: number): Node
+		local tabs = {}
+		for i = first, first + 2 do
+			local tab = M.VIEWS[i]
+			table.insert(tabs, M.button(tab[2], "select-" .. tab[1], { on = mode == tab[1], grow = 1 }))
+		end
+		return ui.node("row", { basis = "content", grow = 1, gap = "xs" }, tabs)
 	end
 	return ui.col({
 		M.project_header(M.project),
-		ui.node("row", { role = "omp-sidebar-header" }, {
-			ui.node("buttons", { label = "View" }, tabs),
-			M.button("", "hide-sidebar", { icon = "sidebar", title = "Hide OMP sidebar", aria = "Hide OMP sidebar" }),
-		}),
+		ui.node("row", { wrap = true, gap = "xs" }, { group(1), group(4) }),
 		ui.rule(""),
 		body,
 	})

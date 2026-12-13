@@ -30,7 +30,7 @@ local modules = {}
 
 local function require(path) return assert(modules[path], path) end
 LUA
-for name in sidebar agents todo scratch history changes servers; do
+for name in sidebar agents todo scratch history changes servers commands; do
     printf 'modules["./%s"] = (function()\n' "$name" >> "$file"
     cat "lib/$name.luau" >> "$file"
     printf 'end)()\nmodules["./lib/%s"] = modules["./%s"]\n' "$name" "$name" >> "$file"
@@ -130,6 +130,20 @@ for _, agent in roster do agent.cwd = '/work/project' end
 surface.main.p.phases[1].items = {{text='Finished',status='done'}, {text='Current task',status='active'}}
 Sidebar.offset = Sidebar.PAGE
 local rows = Agents.view(cx).c
+do
+    local nav = Sidebar.view('agents', ui.col({})).c[2]
+    local ids = {}
+    for _, group in nav.c do
+        for _, button in group.c do
+            local id = button.p.actions.click:sub(8)
+            assert(commands[id] and button.p.on == (id == 'agents'))
+            table.insert(ids, id)
+        end
+    end
+    assert(table.concat(ids, ',') == 'agents,history,todo,changes,servers,scratch')
+    assert(table.find(rows, 'Needs attention') < table.find(rows, 'Working'))
+    assert(table.find(rows, 'Working') < table.find(rows, 'Idle'))
+end
 local found = false
 for _, row in rows do
     if row == 'Current task' then found = true end
@@ -568,7 +582,66 @@ end
 Sidebar.shown, Sidebar.work[1], focused = {tab=1,pane=9}, 1, 9
 commands.history(cx)
 assert(focused == 1)
-local scripts = {{id='a',name='web',command='npm run web'}, {id='b',name='api',command='npm run api'}}
+do
+    local list, transcript, prompt, tab_of = cx.agents.list, cx.agents.transcript, cx.prompt, cx.session.tab_of
+    local roots, oldScratch = Sidebar.roots, Scratch.by_tab[1]
+    Sidebar.roots = {['/one']={path='/one',expires=100}}
+    Sidebar.selected[1], Agents.preferred[1] = 'todo', nil
+    local turns = {{role='user',text='old'}, {role='assistant',text='finished'},
+        {role='user',text='new\nprompt'}, {role='assistant',text='streaming'}}
+    cx.agents.list = function() return {a} end
+    cx.agents.transcript = function(_, pane) assert(pane == 1); return turns end
+    a.state = 'working'
+    commands['copy-last-reply'](cx)
+    assert(copied == 'finished' and Sidebar.selected[1] == 'todo')
+    local editor = surface.main.c[1].p
+    a.state, sent, editor.text = 'idle', nil, 'existing'
+    commands['reuse-last-prompt'](cx)
+    assert(not sent and errorText == "OMP's prompt has a draft")
+    editor.text = ''
+    commands['reuse-last-prompt'](cx)
+    assert(sent[1] == 1 and sent[2] == '\27[200~new\nprompt\27[201~')
+    cx.prompt = function() return {next=function(_, cb) cb('finished', nil, cx) end} end
+    commands['search-history'](cx)
+    assert(openedMode == 'history' and History.state.results[1].text == 'finished')
+    local scratch = {sidebar=9,root='/one',tasks=true,version=0}
+    Scratch.by_tab[1] = scratch
+    Scratch.set_text(scratch, '- [x] done\n- [ ] next task')
+    sent = nil
+    commands['run-next'](cx)
+    assert(not sent and toast == 'info')
+    Sidebar.selected[1] = 'scratch'
+    commands['run-next'](cx)
+    assert(sent[1] == 1 and sent[2] == '\27[200~next task\27[201~\r')
+    sent, Sidebar.selected[1] = nil, 'changes'
+    Changes.state = {pane=9,root='/one',preview={row={path='test.lua',staged=false},patch='diff'}}
+    commands['review-diff'](cx)
+    assert(sent[1] == 1 and sent[2]:find('test.lua',1,true))
+    sent, Changes.state.preview.loading = nil, true
+    commands['review-diff'](cx)
+    assert(not sent and toast == 'info')
+    Sidebar.selected[1] = 'servers'
+    Servers.state = {pane=9,target=1,data={root='/other',scripts={{id='a',name='web',command='web'}}}}
+    errorText = nil
+    commands['start-workspace'](cx)
+    assert(errorText and not sent)
+    Sidebar.selected[1], copied = 'scratch', nil
+    Sidebar.roots['/one'], pending = nil, nil
+    commands['run-next'](cx)
+    Scratch.set_text(scratch, '- [ ] changed during lookup')
+    pending({root='/one'},nil,cx)
+    assert(not sent and toast == 'info')
+    focused = 2 -- Stay in the original tab when the agent moves.
+    cx.session.tab_of = function(_, pane) return if pane == 1 then 2 else 1 end
+    commands['copy-last-reply'](cx)
+    commands['run-next'](cx)
+    assert(not copied and not sent)
+    focused = 1
+    cx.agents.list, cx.agents.transcript, cx.prompt, cx.session.tab_of = list, transcript, prompt, tab_of
+    Sidebar.roots, Scratch.by_tab[1], Sidebar.selected[1], Changes.state = roots, oldScratch, 'history', nil
+end
+local scripts = {{id='a',path='.',name='web',command='npm run web'}, {id='b',path='.',name='api',command='npm run api'}}
+Sidebar.selected[1], Sidebar.roots['/repo'] = 'servers', {path='/repo',expires=100}
 local data = {root='/repo',scripts=scripts,managed={},listeners={}}
 Servers.state = {pane=9,target=1,data=data}
 local runs, panes = {}, {}
@@ -583,12 +656,23 @@ cx.run = function(_, id, text)
     panes[id] = {at_prompt=false, running={line=text:sub(1,-2)}}
 end
 local function serverAction(act) assert(Servers.action(cx,{pane=9,act=act})) end
+local function serverButton(view, act)
+    for _, row in view.c do
+        if type(row) ~= 'table' then continue end
+        for _, item in row.c or {row} do
+            if type(item) == 'table' and item.p and item.p.actions and item.p.actions.click == act then
+                return item.p, row
+            end
+        end
+    end
+end
 do
     local one = {pid=123,port=3000,birth='start1',command='web'}
     local two = {pid=124,port=4000,birth='start2',command='api'}
     data.listeners = {one,two}
-    local buttons = Servers.view(data).c[3].c[2].c
-    local open, stop = buttons[1].p.actions.click, buttons[2].p.actions.click
+    local buttons = Servers.view(data).c[3].c
+    local open, stop = buttons[3].p.actions.click, buttons[4].p.actions.click
+    assert(buttons[4].p.aria:find('3000') and buttons[4].p.title:find('web'))
     local url, stopped
     cx.open = function(_, value) url=value end
     local helper, encode = Sidebar.local_helper, tern.json.encode
@@ -625,13 +709,13 @@ do
     end
     Sidebar.offset = Sidebar.PAGE
     poll()
-    assert(Sidebar.offset == 0 and view.c[3].c[2].c[1].p.actions.click == open)
+    assert(Sidebar.offset == 0 and serverButton(view, open))
     pendingScripts(cx, {scripts=scripts, warning='Could not read: apps/broken/package.json'})
     pendingScripts = nil
-    assert(table.find(view.c, 'web') and table.find(view.c, 'Could not read: apps/broken/package.json'))
+    assert(serverButton(view, 'start-a') and table.find(view.c, 'Could not read: apps/broken/package.json'))
     listeners = {two}
     poll()
-    assert(not pendingScripts and table.find(view.c, 'api') and Servers.state.data.listeners[1] == two)
+    assert(not pendingScripts and serverButton(view, 'start-b') and Servers.state.data.listeners[1] == two)
     clock = 31000
     poll()
     local stale = assert(pendingScripts)
@@ -640,24 +724,87 @@ do
     poll()
     pendingScripts(cx, {scripts={scripts[2]}})
     stale(cx, {scripts=scripts})
-    assert(table.find(view.c, 'api') and not table.find(view.c, 'web'))
+    assert(serverButton(view, 'start-b') and not serverButton(view, 'start-a'))
     Servers.state = {pane=9,target=1,data=data}
     Sidebar.local_helper, tern.json.encode, tern.now = helper, encode, now
 end
-serverAction('pin-b')
-serverAction('include-a')
-assert(#runs == 0 and Servers.view(data).c[6] == 'api')
+do
+    local children = {{id='c',path='apps/web',name='apps/web · test.*',command='cd ./apps/web && npm run test.*'},
+        {id='d',path='apps/web',name='apps/web · testX',command='cd ./apps/web && npm run testX'}}
+    data.scripts = {scripts[1], children[1], scripts[2], children[2]}
+    local view = Servers.view(data)
+    local start, row = serverButton(view, 'start-c')
+    assert(start.aria:find('apps/web') and row.c[1].p.text == 'test.*' and row.c[1].p.title == children[1].command)
+    assert(not serverButton(view, 'include-c') and serverButton(view, 'package-c'))
+    serverAction('package-c')
+    view = Servers.view(data)
+    assert(not serverButton(view, 'start-c') and not serverButton(view, 'start-d') and serverButton(view, 'start-a'))
+    local prompt
+    cx.prompt = function() return {next=function(_, cb) prompt=cb end} end
+    serverAction('servers-search')
+    prompt(' TEST.* ', nil, cx)
+    view = Servers.view(data)
+    assert(serverButton(view, 'start-c') and not serverButton(view, 'start-d') and not serverButton(view, 'start-a'))
+    serverAction('servers-search')
+    prompt(nil, nil, cx)
+    assert(not serverButton(Servers.view(data), 'start-a'))
+    serverAction('servers-clear')
+    serverAction('pin-b')
+    view = Servers.view(data)
+    local _, pinned = serverButton(view, 'start-b')
+    assert(view.c[table.find(view.c, pinned)-1] == 'Favorites' and serverButton(view, 'start-d'))
+    serverAction('servers-edit')
+    serverAction('include-a')
+    assert(serverButton(Servers.view(data), 'include-a').on and not serverButton(Servers.view(data), 'start-a'))
+    serverAction('servers-edit')
+    serverAction('servers-search')
+    prompt('apps/web', nil, cx)
+    view = Servers.view(data)
+    assert(not serverButton(view, 'start-a') and table.find(view.c, 'web') and not table.find(view.c, 'Favorites'))
+    serverAction('servers-clear')
+    data.scripts = scripts
+    Servers.view(data)
+end
+assert(#runs == 0)
 data.root = '/another'
 serverAction('start-workspace')
 assert(#runs == 0)
 data.root = '/repo'
-serverAction('start-workspace')
-serverAction('start-workspace')
+Servers.start_workspace(cx, 10)
+assert(#runs == 0)
+commands['start-workspace'](cx)
 assert(#runs == 1 and runs[1] == "cd '/repo' && npm run web\r")
+serverAction('start-workspace')
+assert(#runs == 1)
+do
+    local prefs = store['server-preset:' .. tern.sha256('/repo')]
+    prefs.include.b = true
+    serverAction('start-workspace')
+    assert(#runs == 1 and table.find(Servers.view(data).c, 'web, api'))
+    prefs.include.b = nil
+    local pane = {pane=50, name='web', command=runs[1]:sub(1,-2), status='running', busy=true, output_shown=false}
+    data.managed = {pane}
+    local view = Servers.view(data)
+    assert(not serverButton(view, 'start-a') and serverButton(view, 'logs-50').aria:find('web'))
+    assert(serverButton(view, 'show-output-50').title:find('web') and serverButton(view, 'restart-script-50').aria:find('web'))
+    local readPane = cx.session.read
+    cx.session.read = function(_, id) assert(id == 50); return 'recent output' end
+    serverAction('logs-50')
+    assert(table.find(Servers.view(data).c, 'recent output'))
+    pane.output_shown = true
+    serverAction('logs-50')
+    view = Servers.view(data)
+    assert(not table.find(view.c, 'recent output') and serverButton(view, 'hide-output-50').aria:find('web'))
+    cx.session.read, data.managed = readPane, {}
+end
+serverAction('servers-edit')
 serverAction('include-b')
+serverAction('servers-edit')
+assert(table.find(Servers.view(data).c, 'web, api'))
 serverAction('start-workspace')
 assert(#runs == 2 and runs[2] == "cd '/repo' && npm run api\r")
 data.scripts = {scripts[2]}
+Servers.view(data)
 panes[50] = {at_prompt=true}
 serverAction('start-workspace')
 assert(#runs == 2)
@@ -669,6 +816,34 @@ panes[52] = {kind='terminal',at_prompt=true,draft='echo sensitive'}
 events.focus({pane=52,tab=2}, cx)
 serverAction('restart-script-52')
 assert(#runs == 4 and panes[52].draft == 'echo sensitive' and panes[53].running)
+do
+    local prefs = store['server-preset:' .. tern.sha256('/repo')]
+    data.scripts = {}
+    for i = 1, Sidebar.PAGE + 1 do
+        local id = string.format('%x', i + 100)
+        table.insert(data.scripts, {id=id, path='tools', name='tools · task' .. i, command='cd ./tools && npm run task' .. i})
+        prefs.include[id] = true
+    end
+    local view = Servers.view(data)
+    assert(serverButton(view, 'servers-review') and not serverButton(view, 'start-workspace'))
+    Servers.start_workspace(cx, 9)
+    view = Servers.view(data)
+    assert(#runs == 4 and not serverButton(view, 'start-workspace') and serverButton(view, 'page-next'))
+    Servers.start_workspace(cx, 9)
+    assert(#runs == 4)
+    Sidebar.offset = Sidebar.PAGE
+    view = Servers.view(data)
+    assert(serverButton(view, 'start-workspace') and view.c[3]:find('npm run task' .. (Sidebar.PAGE+1),1,true))
+    data.scripts[1] = {id='fff', path='tools', name='tools · other', command='cd ./tools && npm run other'}
+    prefs.include.fff = true
+    view = Servers.view(data)
+    assert(Sidebar.offset == 0 and not serverButton(view, 'start-workspace') and view.c[3]:find('npm run other',1,true))
+    serverAction('servers-review')
+    Sidebar.offset = Sidebar.PAGE
+    assert(serverButton(Servers.view(data), 'start-' .. data.scripts[Sidebar.PAGE+1].id))
+    serverAction('package-' .. data.scripts[1].id)
+    assert(Sidebar.offset == 0 and not serverButton(Servers.view(data), 'page-next'))
+end
 print('Window regression checks passed')
 LUA
 luau "$file"

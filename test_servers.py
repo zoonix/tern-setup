@@ -59,6 +59,7 @@ class ServerTests(unittest.TestCase):
             (root / "apps/link").symlink_to(root / "node_modules/tool")
             rows = servers.scripts(root)
             self.assertEqual([r["name"] for r in rows], ["dev", "apps/a ' b · dev", "apps/api · dev"])
+            self.assertEqual([r["path"] for r in rows], [".", "apps/a ' b", "apps/api"])
             self.assertEqual(len({r["id"] for r in rows}), 3)
             self.assertEqual(rows[0]["command"], "pnpm run dev")
             self.assertEqual(shlex.split(rows[1]["command"]), ["cd", "./apps/a ' b", "&&", "pnpm", "run", "dev"])

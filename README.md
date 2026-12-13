@@ -6,11 +6,13 @@ For local projects the header shows the Git branch, commits ahead or behind the 
 
 Select a view at the top:
 
+- **Agents** groups live agents across all sessions in this window by **Needs attention**, **Working**, and **Idle**. Each entry identifies the project, session, pane and model or command. It shows the current task or recent message and checklist progress when available. **Focus** jumps to the pane. **New agent** opens Tern’s configured agent in the current tab.
 - **History** shows recent prompts, the last completed reply, and saved prompt timestamps in UTC. **Search** looks for literal text in the selected agent’s latest 1,000 prompts and replies, newest first. Search again to update results or **Clear** to return to recent activity. Hover a message to read a shortened message in full, copy its full text, or save it to Scratch as a quoted note or task. **Reuse** puts a prompt into an empty OMP draft without sending it.
   - Search and expanded messages reset when the latest eight messages change, including when a reply updates. Tern does not expose a conversation ID, so two conversations with identical recent messages look the same. History omits timestamps when multiple journal branches match.
 - **Todo** shows the selected OMP agent’s live todo list and progress. **Add** appends an item and the box beside an open item marks it done; both run OMP’s own `/todo` command in that session, so send or clear a draft in its prompt first. Complete ambiguous or whitespace-padded tasks directly in OMP.
 - **Changes** lists conflicted, staged, and unstaged files. Click **Diff** for an inline preview, **Hide** to collapse it, or the filename to open the editor. A partially staged file has separate staged and working-tree previews. **Copy patch** copies the full returned patch even when the preview is shortened. **Ask OMP** sends a review request immediately and focuses the selected agent. It asks OMP to inspect that file’s current staged or unstaged changes without editing, even if the preview is shortened. The agent must be idle, in the same local project, with an empty prompt. **Open Git** opens Tern’s Git block. The list and expanded diff refresh while Changes is selected.
-- **Servers** lists local TCP listeners and project scripts. **Open** opens localhost and **Stop** rechecks the listener before sending `SIGTERM`. **Start** runs one script in a dedicated terminal. **Pin** moves favorites to the top. Check **Workspace** beside each service you want, then click **Start workspace** to launch the selection. Pins and selections are saved separately per project. Nothing starts automatically. Busy managed terminals are skipped.
+- **Servers** lists local TCP listeners and project scripts. **Open** opens localhost and **Stop** rechecks the listener before sending `SIGTERM`. **Search** filters scripts. Click a package to collapse or expand it. **Pin** moves a script to Favorites. **Start** runs one script in a dedicated terminal.
+  - Choose **Edit selection**, check the scripts you want, then click **Done**. Review the selection before clicking **Start workspace**. Pins and selections are saved separately per project. Nothing starts automatically. Busy managed terminals are skipped.
   - Listeners refresh every five seconds while Servers is open. Scripts refresh separately every 30 seconds. Click **Refresh** to pick up a manifest change immediately. A broken manifest shows a warning without hiding running servers or scripts from other readable packages.
   - **Server terminals** shows startup errors and exit codes. **Logs** previews recent output. **Show** brings the terminal into a bottom split; **Hide** collapses it without stopping the server. **Restart** reruns its command. After you focus a server terminal or reload the plugin, starting again uses a fresh tab and leaves the old shell alone. The list refreshes while Servers is selected.
   - Scripts come from the project’s `composer.json`, `package.json`, and packages declared in `workspaces` (array or `packages` object) or `pnpm-workspace.yaml` (uses macOS `/usr/bin/ruby` for YAML). Use directory globs such as `apps/*`, `packages/**` and `!**/test/**`. Symlinked directories and `node_modules` are skipped. `packageManager` selects npm, pnpm, Yarn or Bun before lockfile detection. Packages inherit the project manager unless they specify their own.
@@ -24,8 +26,6 @@ Select a view at the top:
 - **Boards** opens Tern’s picker for discovered project boards such as `TODO.md`, separate from your private notes.
 
 A bar along the bottom shows in every view whether the tab’s OMP session is working, idle, or waiting for you, and its model. **Stop** interrupts the current turn and **Focus** jumps to the session. Each tab remembers its selected view across reloads and restarts.
-
-Click **Agents** in the bottom bar or run **Show agent control center** in the palette. The overview lists live agents across all sessions in this window, with waiting agents first. It shows the current task or latest assistant message and checklist progress when available. **Focus** jumps to that pane. **New agent** opens Tern’s configured agent in the current tab.
 
 Add **Agent attention** in **Edit widgets…** to see how many agents need input even with the sidebar hidden. Click the count or run **Next waiting agent** to cycle through them. When nobody is waiting, the widget opens the overview.
 
@@ -46,8 +46,17 @@ The Scratch editor lives in Tern’s data folder, so Files may follow it there w
 | ⌃⌘5 | Show OMP Scratch | `plugin.omp-sidebar.scratch` |
 | ⌃⌘J | Next waiting agent | `plugin.omp-sidebar.next-waiting` |
 | ⌃⌘A | Quick-add Scratch task | `plugin.omp-sidebar.quick-add` |
+| — | Show agent control center | `plugin.omp-sidebar.agents` |
+| — | Search OMP history | `plugin.omp-sidebar.search-history` |
+| — | Copy last OMP reply | `plugin.omp-sidebar.copy-last-reply` |
+| — | Reuse last OMP prompt | `plugin.omp-sidebar.reuse-last-prompt` |
+| — | Run next Scratch task | `plugin.omp-sidebar.run-next` |
+| — | Review current diff with OMP | `plugin.omp-sidebar.review-diff` |
+| — | Start workspace | `plugin.omp-sidebar.start-workspace` |
 
 Hold Control and Command together. View shortcuts open the sidebar if hidden. Quick-add appends a task to the local workspace project’s Scratch pad without switching views or sending anything to OMP. The prompt names the project. Press Enter to save or Escape to cancel.
+
+From any view, search the selected session, copy its last completed reply, or reuse its latest prompt as an unsent draft. **Run next Scratch task**, **Review current diff with OMP** and **Start workspace** require Scratch, an expanded text diff in Changes, and Servers respectively. These actions send or launch immediately.
 
 Tern skips shortcuts already used by a preset. To customize them, use the action IDs in [Tern’s `keybinds` settings](https://docs.stencil.so/tern/guides/commands.md#plugin-actions-in-settingsjson).
 

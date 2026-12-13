@@ -6,6 +6,7 @@ local Scratch = require("./lib/scratch")
 local History = require("./lib/history")
 local Changes = require("./lib/changes")
 local Servers = require("./lib/servers")
+local register_actions = require("./lib/commands")
 
 type Cx = WindowCx
 
@@ -303,16 +304,15 @@ local function show_view(cx: Cx, mode: string)
 	if not is_enabled(cx) then toggle(cx) else Sidebar.refresh(cx) end
 end
 
+register_actions(show_view)
 for index, tab in Sidebar.VIEWS do
+	local agents = tab[1] == "agents"
 	tern.command({
-		id = tab[1], title = "Show OMP " .. tab[2], icon = "sidebar", keys = { "ctrl+cmd+" .. index },
+		id = tab[1], title = if agents then "Show agent control center" else "Show OMP " .. tab[2],
+		icon = if agents then "app-omp" else "sidebar", keys = if agents then nil else { "ctrl+cmd+" .. (index - 1) },
 		run = function(cx: Cx) show_view(cx, tab[1]) end,
 	})
 end
-tern.command({
-	id = "agents", title = "Show agent control center", icon = "app-omp",
-	run = function(cx: Cx) show_view(cx, "agents") end,
-})
 tern.command({
 	id = "next-waiting", title = "Next waiting agent", icon = "app-omp", keys = { "ctrl+cmd+j" }, run = Agents.next_waiting,
 })
@@ -501,8 +501,7 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 			return true
 		end
 		local handled = Servers.action(cx, event)
-		-- Show deliberately focuses the server's output.
-		if handled and not event.act:match("^show%-output") then Sidebar.refocus(cx, tab) end
+		if handled and event.act ~= "servers-search" and not event.act:match("^show%-output") then Sidebar.refocus(cx, tab) end
 		return handled
 	elseif Sidebar.selected[tab] == "changes" then
 		return Changes.action(cx, tab, event)

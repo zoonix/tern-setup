@@ -1,6 +1,6 @@
 /* Push the plugin's widgets to the right and keep adjacent widgets together. */
 #widgetbar .wg[data-plugin="omp-sidebar"] { margin-left: auto; }
 #widgetbar .wg[data-plugin="omp-sidebar"] + .wg[data-plugin="omp-sidebar"] { margin-left: 0; }
-.sf-row[data-role="omp-sidebar-header"], .sf-row[data-role="omp-sidebar-line"] {
+.sf-row[data-role="omp-sidebar-line"] {
 	justify-content: space-between;
 }

@@ -147,7 +147,8 @@ def scripts(root, warnings=None):
                 label = f"{path} · {label}"
                 command = f"cd {shlex.quote('./' + path)} && {command}"
             rows.append((FIRST.index(name) if name in FIRST else len(FIRST),
-                         {"name": label, "command": command, "id": hashlib.sha256(command.encode()).hexdigest()}))
+                         {"path": path, "name": label, "command": command,
+                          "id": hashlib.sha256(command.encode()).hexdigest()}))
     return [row for _, row in sorted(rows, key=lambda pair: pair[0])]
 
 

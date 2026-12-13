@@ -138,13 +138,14 @@ local function history_message(message: HistoryMessage, time: any): Node
 	local text, prompt = message.text, message.prompt
 	local id = `{M.state.generation}-{if prompt then "p" else "r"}-{tern.sha256(text)}`
 	M.state.visible[id] = message
+	local target = (if prompt then " · Prompt: " else " · Reply: ") .. Sidebar.clip(text, 48):gsub("%s+", " ")
 	local actions = {
-		{ act = "history-copy-" .. id, icon = "copy", title = "Copy full text" },
-		{ act = "history-note-" .. id, icon = "file", title = "Save as Scratch note" },
-		{ act = "history-task-" .. id, icon = "plus", title = "Save as Scratch task" },
+		{ act = "history-copy-" .. id, icon = "copy", title = "Copy full text" .. target },
+		{ act = "history-note-" .. id, icon = "file", title = "Save as Scratch note" .. target },
+		{ act = "history-task-" .. id, icon = "plus", title = "Save as Scratch task" .. target },
 	}
 	if prompt then
-		table.insert(actions, { act = "history-reuse-" .. id, icon = "arrow-left", title = "Reuse in OMP without sending" })
+		table.insert(actions, { act = "history-reuse-" .. id, icon = "arrow-left", title = "Reuse in OMP without sending" .. target })
 	end
 	local part = text
 	if M.state.expanded then
@@ -157,7 +158,7 @@ local function history_message(message: HistoryMessage, time: any): Node
 			local start = math.max(1, (message.match or 1) - 100)
 			local first = utf8.offset(text, 0, start) or 1
 			part = (if first > 1 then "…" else "") .. Sidebar.clip(text:sub(first, first + limit + 3), limit)
-			table.insert(actions, { act = "history-expand-" .. id, icon = "expand", title = "Read full message" })
+			table.insert(actions, { act = "history-expand-" .. id, icon = "expand", title = "Read full message" .. target })
 		end
 	end
 	return ui.node("message", {
@@ -248,6 +249,31 @@ function M.times(cx: Cx, agent: AgentBlock?, rows: { Row }?, update: Sidebar.Upd
 	if not started then history_pending = nil end
 end
 
+local function reuse(cx: Cx, agent: AgentBlock, text: string)
+	if Agents.paste_prompts(cx, agent, { text }, true) then Agents.focus(cx, agent.pane) end
+end
+
+function M.latest(cx: Cx, agent: AgentBlock, prompt: boolean)
+	local messages = cx.agents:transcript(agent.pane, { last = 1000 })
+	local pending = agent.state ~= "idle"
+	for i = #messages, 1, -1 do
+		local message = messages[i]
+		if message.role == "user" then
+			if prompt then
+				if not message.text:find("%S") then break end
+				reuse(cx, agent, message.text)
+				return
+			end
+			pending = false
+		elseif not prompt and not pending and message.text:find("%S") then
+			cx:copy(message.text)
+			cx:toast("success", "OMP reply copied")
+			return
+		end
+	end
+	cx:toast("info", if prompt then "No prompt to reuse." else "No completed OMP reply to copy.")
+end
+
 function M.action(cx: Cx, tab: number, act: string)
 	local agent = Agents.source(cx, tab, nil)
 	if not agent or Agents.preferred[tab] ~= agent.pane or M.state.pane ~= agent.pane then return end
@@ -264,6 +290,7 @@ function M.action(cx: Cx, tab: number, act: string)
 			local query = input:match("^%s*(.-)%s*$") or ""
 			local messages = current.agents:transcript(agent.pane, { last = if query ~= "" then 1000 else PROBE })
 			if signature(messages) ~= state.tail then Sidebar.refresh(current); return end
+			state.expanded = nil
 			state.query = if query ~= "" then query else nil
 			state.results = if query ~= "" then M.search(messages, query) else nil
 			Sidebar.offset = 0
@@ -289,7 +316,7 @@ function M.action(cx: Cx, tab: number, act: string)
 			cx:copy(message.text)
 			return
 		elseif action == "reuse" and message.prompt then
-			if Agents.paste_prompts(cx, agent, { message.text }, true) then Agents.focus(cx, agent.pane) end
+			reuse(cx, agent, message.text)
 			return
 		elseif action == "task" or action == "note" then
 			save_message(cx, agent, message, action == "task")
