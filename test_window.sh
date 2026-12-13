@@ -788,6 +788,32 @@ do
     refresh()
     assert(Changes.state.root == '/one' and Sidebar.project.root == '/one' and Sidebar.roots['/one'].path == '/one')
     assert(Sidebar.project.added == 9 and Sidebar.project.removed == 2)
+    do
+        local original, reply = Sidebar.local_helper
+        Sidebar.local_helper = function(argv, _, done)
+            assert(argv[2] == 'repo_context.py' and argv[3] == '/one')
+            reply = done
+            return true
+        end
+        local function toggle()
+            assert(Changes.action(cx,1,{pane=9,act='repo-context'}))
+        end
+        local result = {pr='PR #17 · Open', total=1, trees={{current=true,name='nested',path='/one'}}}
+        toggle()
+        refresh()
+        reply(cx,result)
+        pending(descriptor,nil,cx)
+        assert(Changes.state.context.panel.c[1] == result.pr)
+        toggle()
+        toggle()
+        reply(cx,result)
+        local late = pending
+        descriptor = {root='/one',branch='other',ahead=0,behind=0}
+        refresh()
+        late({root='/one',branch='nested'},nil,cx)
+        assert(not Changes.state.context)
+        Sidebar.local_helper = original
+    end
     Changes.action(cx,1,{pane=9,act='diff-change-1'})
     local loading = #requests
     refresh()

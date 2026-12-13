@@ -14,7 +14,9 @@ type Preview = { row: Change, patch: string?, error: string?, loading: boolean?,
 local preview_id = 0
 type Fingerprints = { [string]: string }
 type Baseline = { pane: number, root: string?, files: Fingerprints?, pending: boolean, filter: string }
-type Changes = { pane: number, root: string, status: GitStatus, rows: { Change }, preview: Preview?, baseline: Baseline? }
+type Context = { panel: Node }
+type Changes = { pane: number, root: string, repo: GitRepo, target: number, cwd: string, context: Context?,
+	status: GitStatus, rows: { Change }, preview: Preview?, baseline: Baseline? }
 M.state = nil :: Changes?
 
 local baselines: { [number]: Baseline } = {}
@@ -102,7 +104,7 @@ function M.patch_view(preview: Preview, review: Review.Review?): Node
 	return ui.col(children)
 end
 
-function M.view(status: GitStatus, preview: Preview?, baseline: Baseline?, review: Review.Review?): (Node, { Change })
+function M.view(status: GitStatus, preview: Preview?, baseline: Baseline?, review: Review.Review?, context: Context?): (Node, { Change })
 	Sidebar.clamp_page(#status.conflicts + #status.staged + #status.unstaged)
 	local rows: { Change } = {}
 	local children = {}
@@ -166,8 +168,10 @@ function M.view(status: GitStatus, preview: Preview?, baseline: Baseline?, revie
 				text = if baseline.pending then "Capturing turn baseline…" else "Turn baseline unavailable. Showing all changes." }))
 		end
 	end
-	table.insert(children, 1, ui.node("row", { justify = "between", align = "center" }, {
+	if context then table.insert(children, 1, context.panel) end
+	table.insert(children, 1, ui.node("row", { justify = "between", align = "center", wrap = true }, {
 		ui.text(if total == 1 then "1 change" else `{total} changes`),
+		Sidebar.button("PR & worktrees", "repo-context", { on = context ~= nil }),
 		Sidebar.button("Open Git", "open-git", { icon = "branch" }),
 	}))
 	if review and #review.comments > 0 then table.insert(children, 2, Review.feedback(review)) end
@@ -176,9 +180,53 @@ function M.view(status: GitStatus, preview: Preview?, baseline: Baseline?, revie
 end
 
 local function draw_changes(cx: Cx, state: Changes)
-	local body, rows = M.view(state.status, state.preview, state.baseline, Review.project(state.root))
+	local body, rows = M.view(state.status, state.preview, state.baseline, Review.project(state.root), state.context)
 	state.rows = rows
 	cx.canvas:set(state.pane, { view = Sidebar.view("changes", body) })
+end
+
+local function same_repo(a: GitRepo, b: GitRepo): boolean
+	return a.root == b.root and a.branch == b.branch and a.head == b.head and a.upstream == b.upstream
+end
+
+local function context_panel(result: any): Node
+	if not result then return ui.text("Could not read repository details.") end
+	local nodes = { ui.text(Sidebar.clip(result.pr, 240)), ui.rule(`Worktrees ({result.total})`) }
+	for _, tree in result.trees do
+		local name = (if tree.current then "Here · " else "") .. tree.name
+		table.insert(nodes, ui.node("text", { text = Sidebar.clip(name, 100), tone = if tree.current then "accent" else "default" }))
+		table.insert(nodes, ui.node("text", { text = Sidebar.clip(tree.path, 160), tone = "muted" }))
+	end
+	if result.total > #result.trees then table.insert(nodes, ui.text(`+{result.total - #result.trees} more`)) end
+	return ui.col(nodes)
+end
+
+local function toggle_context(cx: Cx, state: Changes)
+	if state.context then
+		state.context = nil
+		draw_changes(cx, state)
+		return
+	end
+	if Sidebar.local_cwd(cx, state.target) ~= state.cwd then return end
+	local context = { panel = ui.text("Reading PR and worktrees…") }
+	state.context = context
+	draw_changes(cx, state)
+	local function done(current: Cx, result: any)
+		if not M.state or M.state.context ~= context then return end
+		current.git:repo(state.target):next(function(repo, _, fresh)
+			local latest = M.state
+			if not fresh or not latest or latest.context ~= context or not fresh.session:pane(state.pane)
+				or Sidebar.local_cwd(fresh, state.target) ~= state.cwd then return end
+			if not repo or not same_repo(repo, state.repo) then
+				latest.context = nil
+				Sidebar.refresh(fresh)
+				return
+			end
+			context.panel = context_panel(result)
+			draw_changes(fresh, latest)
+		end)
+	end
+	if not Sidebar.local_helper({ "/usr/bin/python3", "repo_context.py", state.root }, "", done) then done(cx, nil) end
 end
 
 local function load_patch(cx: Cx, state: Changes, preview: Preview)
@@ -278,8 +326,11 @@ function M.scan(cx: Cx, sidebar: number, target: number?, update: Sidebar.Update
 			local function show(current: Cx, visible: GitStatus)
 				local previous = M.state
 				local preview = if previous and previous.root == root and previous.pane == sidebar then previous.preview else nil
-				local body, rows = M.view(visible, preview, baseline, review)
-				local state: Changes = { pane = sidebar, root = root, status = visible, rows = rows, baseline = baseline }
+				local context = if previous and previous.pane == sidebar and previous.target == target
+					and previous.cwd == cwd and same_repo(previous.repo, repo) then previous.context else nil
+				local body, rows = M.view(visible, preview, baseline, review, context)
+				local state: Changes = { pane = sidebar, root = root, repo = repo, target = target, cwd = cwd,
+					context = context, status = visible, rows = rows, baseline = baseline }
 				M.state = state
 				update(current, body)
 				if preview then
@@ -422,6 +473,10 @@ function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 		Sidebar.offset = 0
 		M.state = nil
 		Sidebar.refresh(cx)
+		return true
+	end
+	if event.act == "repo-context" then
+		toggle_context(cx, state)
 		return true
 	end
 	if event.act == "open-git" then

@@ -25,6 +25,7 @@ Tested with Tern 0.9.53 on macOS. Changes, Servers, Scratch and the external app
 | History timestamps | `/usr/bin/python3` and a saved local OMP session. Prompts and replies work without timestamps. |
 | Project sessions | `/usr/bin/python3`, Git, Tern and a local OMP installation supporting `omp session lease --json`. |
 | Git turn filters | `/usr/bin/python3` and Git |
+| PR & worktrees | `/usr/bin/python3` and Git. PR status also needs an authenticated GitHub CLI (`gh`). |
 | Servers | `/usr/bin/python3`, macOS `lsof` and the project’s package manager to run scripts. Reading `pnpm-workspace.yaml` also requires `/usr/bin/ruby`. |
 
 ### Widgets
@@ -68,6 +69,8 @@ Search and expanded messages reset when any of the latest eight messages changes
 Todo shows the selected agent’s live checklist and progress. **Add** appends an item. Click the box beside an open item to mark it done. Both actions run OMP’s `/todo` command, so send or clear any draft first. Complete tasks with ambiguous labels or surrounding whitespace directly in OMP.
 
 ### Changes
+
+**PR & worktrees** shows the current checkout first, then up to four other worktrees with their branches and paths. On a branch, opening the panel asks `gh` for the associated GitHub pull request, including its state and review decision. Local worktrees remain visible if GitHub is unavailable. Close and reopen the panel to refresh. Switching branches or commits clears the snapshot.
 
 Open a filename in the editor or click **Diff** for an inline preview. **Hide** closes the preview. A partially staged file has separate staged and working-tree entries. **Copy patch** copies the full returned patch even when the preview is shortened. **Open Git** opens Tern’s Git block.
 
@@ -167,7 +170,7 @@ Check the Luau code against the API your Tern ships and run the regression tests
 ```sh
 tern plugin types .
 luau-lsp analyze --platform=standard --definitions=@tern=tern.d.luau window.luau lib/*.luau
-python3 -m unittest test_servers test_prompt_times test_sessions test_baseline
+python3 -m unittest test_servers test_prompt_times test_sessions test_baseline test_repo_context
 ./test_window.sh  # requires the standalone luau interpreter
 ```
 
