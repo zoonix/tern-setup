@@ -40,10 +40,14 @@ local function composer_text(node: TspNode?): string?
 	return nil
 end
 
-function M.omp_phases(cx: Cx, pane: number): { any }?
+local function dock(cx: Cx, pane: number): TspNode?
 	local surface = cx.session:surface(pane, { root = "dock", nodes = 400 })
+	return if type(surface) == "table" then surface.main else nil
+end
+
+function M.omp_phases(cx: Cx, pane: number): { any }?
 	-- OMP omits the checklist for both hidden and empty plans.
-	return if type(surface) == "table" then checklist(surface.main) else nil
+	return checklist(dock(cx, pane))
 end
 
 function M.source(cx: Cx, tab: number, focused: number?, choices: { PickItem }?): AgentBlock?
@@ -238,6 +242,70 @@ local function inbox_view(agents: { AgentBlock }): Node
 	return ui.col(children)
 end
 
+local function by_role(node: TspNode?, role: string): TspNode?
+	if not node then return nil end
+	if node.p and node.p.role == role then return node end
+	if node.c then
+		for _, child in node.c do
+			local found = by_role(child, role)
+			if found then return found end
+		end
+	end
+	return nil
+end
+
+-- Only take display text from named tray fields, never job output, peek content or actions.
+local function tray_text(node: TspNode?, limit: number): string
+	local props = node and node.p
+	if not props then return "" end
+	local text = props.text or props.spans
+	if type(text) == "table" then
+		local parts = {}
+		if type(text.t) == "string" then return Sidebar.clip(text.t, limit) end
+		for _, span in text do
+			local part = if type(span) == "table" then span.t else span
+			if type(part) == "string" then table.insert(parts, part) end
+		end
+		text = table.concat(parts)
+	end
+	return if type(text) == "string" then (Sidebar.clip(text, limit):gsub("%s+", " ")) else ""
+end
+
+local function activity(children: { Node }, root: TspNode?)
+	local tray = by_role(root, "omp.tray")
+	if not tray or not tray.c or (tray.p and (tray.p.hidden or tray.p.quiet)) then return end
+	local count = 0
+	for _, card in tray.c do
+		local props = card.p
+		if not props or props.role ~= "omp.tray.card" or (props.item ~= "agent" and props.item ~= "job")
+			or (props.status ~= "running" and props.status ~= "queued") then continue end
+		count += 1
+		if count > 4 then continue end
+		local job = props.item == "job"
+		local name = tray_text(by_role(card, "omp.tray.name"), 56)
+		if name == "" and type(props.ref) == "string" then name = Sidebar.clip(props.ref, 56) end
+		local kind = if job then "Job" else "Subagent"
+		local label = if props.status == "queued" then kind .. " · queued" else kind .. " · running"
+		local head = { ui.badge(label, if props.status == "queued" then "neutral" else "info") }
+		if name ~= "" then table.insert(head, ui.text(name)) end
+		local time = by_role(card, "omp.tray.time")
+		if time and time.k == "elapsed" and time.p and type(time.p.age) == "number" then
+			table.insert(head, ui.node("elapsed", { age = time.p.age, format = "clock" }))
+		else
+			local duration = tray_text(time, 20)
+			if duration ~= "" then table.insert(head, ui.text(duration)) end
+		end
+		table.insert(children, ui.node("row", { wrap = true, align = "center", gap = "xs" }, head))
+		local detail = tray_text(by_role(card, if job then "omp.tray.stage" else "omp.tray.doing"), 100)
+		if detail ~= "" and detail ~= name then
+			table.insert(children, ui.node("text", { text = detail, tone = "muted" }))
+		end
+	end
+	if count > 4 or tray.more then
+		table.insert(children, ui.text("More work in OMP · Focus to view"))
+	end
+end
+
 function M.view(cx: Cx): Node
 	local agents = M.live(cx)
 	if M.inbox then return inbox_view(agents) end
@@ -279,7 +347,8 @@ function M.view(cx: Cx): Node
 		}))
 		local total, closed = 0, 0
 		local active: string? = nil
-		local phases = M.omp_phases(cx, agent.pane)
+		local root = dock(cx, agent.pane)
+		local phases = checklist(root)
 		if phases then
 			for _, phase in phases do
 				for _, item in phase.items or {} do
@@ -294,6 +363,7 @@ function M.view(cx: Cx): Node
 			table.insert(children, ui.text((Sidebar.clip(message, 180):gsub("%s+", " "))))
 		end
 		if total > 0 then table.insert(children, ui.progress(closed / total, `{closed}/{total}`)) end
+		activity(children, root)
 	end
 	Sidebar.pagination(children, #agents)
 	return ui.col(children)

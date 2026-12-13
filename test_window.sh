@@ -234,6 +234,60 @@ for _, row in rows do
     end
 end
 assert(found)
+do
+    local original = cx.session.surface
+    local function field(role, props, children, kind)
+        props.role = 'omp.tray.' .. role
+        return node(kind or 'text',props,children)
+    end
+    local worker = field('card',{item='agent',status='running',ref='worker'},{
+        field('head',{},{
+            field('name',{spans={{t='Scout'},' A'}}),
+            field('time',{age=3200},nil,'elapsed'),
+        },'row'),
+        field('doing',{text='Reading files'}),
+    },'col')
+    local job = field('card',{item='job',status='queued',ref='build'},{
+        field('stage',{text='Waiting for runner'}),
+        field('out',{text='private output'}),
+    },'col')
+    local cards = {worker,job,field('card',{item='done',status='done'}),field('peek',{text='not a card'})}
+    local tray = node('col',{role='omp.tray'},cards)
+    local reads = 0
+    cx.session.surface = function(_, pane, opts)
+        if pane ~= 12 then return nil end
+        reads += 1
+        return {main=node('col',{}, {surface.main,tray})}
+    end
+    local function visible()
+        local values = {}
+        local function visit(n)
+            if type(n)=='string' then values[n]=true; return end
+            if n.p and n.p.text then values[n.p.text]=true end
+            if n.k=='elapsed' then values.age=n.p.age end
+            for _,child in n.c or {} do visit(child) end
+        end
+        visit(Agents.view(cx))
+        return values
+    end
+    local live = visible()
+    assert(reads==1 and live['Current task'] and live['Scout A'] and live.age==3200 and live['Reading files'])
+    assert(live['Job · queued'] and live.build and live['Waiting for runner'] and not live['private output'])
+    worker.p.status,job.p.status='done','running'
+    assert(not visible()['Scout A'] and visible()['Job · running'])
+    job.p.status='stopped'
+    assert(not visible().build)
+    job.p.status='failed'
+    assert(not visible().build)
+    job.p.status='running'
+    tray.p.quiet=true
+    assert(not visible().build)
+    tray.p.quiet=false
+    for i=1,4 do table.insert(cards,field('card',{item='agent',status='running',ref='agent'..i})) end
+    local bounded=visible()
+    assert(bounded.agent3 and not bounded.agent4 and bounded['More work in OMP · Focus to view'])
+    cx.session.surface = original
+end
 events.agent_state({pane=6}, cx)
 assert(widgets.agents.render().text == '2 waiting')
 Agents.next_waiting(cx); assert(focused == 6)

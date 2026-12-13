@@ -47,6 +47,8 @@ Each tab remembers its view. Each window remembers whether the sidebar is enable
 
 Agents groups live sessions in this window by **Needs attention**, **Working** and **Idle**. Each entry identifies the project, session, pane and model or command. It shows the current task or latest message and checklist progress when available. **Focus** jumps to the pane. **New agent** opens Tern’s configured agent in the current tab.
 
+Below each session, Agents shows up to four running or queued subagents and background jobs from OMP’s live tray, including elapsed time and the current activity when available. **Focus** opens the parent pane for the full tray. Finished work drops off the list. The sidebar doesn’t read job output or scan session files for activity.
+
 **Inbox** keeps the latest 20 completed or failed turns, newest first. Each entry shows the project, pane, elapsed time and a short reply preview when available. Turns that finish outside the focused pane are unread. **Focus** opens a live agent and marks the turn read. **Mark read** keeps the preview; **Dismiss** removes it. Closing an agent leaves its previews available until you reload the plugin or close the window.
 
 ### History
