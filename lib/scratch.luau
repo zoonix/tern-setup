@@ -130,6 +130,7 @@ type Scratch = {
 	version: number, busy: boolean?, reading: boolean?, saving: boolean?, save_error: boolean?,
 	undo: { before: string, after: string }?,
 	picks: { [number]: boolean }?,
+	pick_revision: number?,
 }
 M.by_tab = {} :: { [number]: Scratch }
 local scratch_version = 0
@@ -231,6 +232,7 @@ function M.view(state: Scratch): Node
 			table.insert(children, ui.row({ Sidebar.button("Select", "scratch-select", { disabled = #scan.open == 0 }), bridge[1], bridge[2] }))
 		end
 		if #scan.open == 0 then table.insert(children, ui.text("No open tasks")) end
+		Sidebar.clamp_page(#scan.open)
 		for i = Sidebar.offset + 1, math.min(#scan.open, Sidebar.offset + Sidebar.PAGE) do
 			local task = scan.open[i]
 			local address = `{state.version}-{task.line}`
@@ -298,6 +300,52 @@ function M.read(cx: Cx, tab: number, state: Scratch)
 	end)
 end
 
+-- Keep receipts across retries, even when another tab opens the same pad.
+local copied: { [string]: { [number]: string } } = {}
+local archiving: { [string]: boolean } = {}
+
+local function archive_tasks(cx: Cx, root: string, lines: { string }, done: (boolean?, string?, Cx?) -> ())
+	local destination = M.path(root, true)
+	cx.docs:read(destination):next(function(text, err, current)
+		if not text or not current then done(nil, err, current); return end
+		local function save(latest: Cx)
+			latest.docs:save(destination):next(done)
+		end
+		local receipts = copied[root]
+		local batch = lines
+		if receipts then
+			local counts: { [string]: number } = {}
+			for offset, line in receipts do
+				if text:sub(offset, offset + #line - 1) == line then
+					counts[line] = (counts[line] or 0) + 1
+				else
+					receipts[offset] = nil
+				end
+			end
+			batch = {}
+			for _, line in lines do
+				if (counts[line] or 0) > 0 then counts[line] -= 1
+				else table.insert(batch, line) end
+			end
+			if #batch == 0 then save(current); return end
+		end
+		local prefix = if text == "" or text:sub(-1) == "\n" then "" else "\n"
+		current.docs:append(destination, prefix .. table.concat(batch)):next(function(result, failure, latest)
+			if result then
+				local offsets: { [number]: string } = receipts or {}
+				local offset = #text + #prefix + 1
+				for _, line in batch do
+					offsets[offset] = line
+					offset += #line
+				end
+				copied[root] = offsets
+			end
+			if not result or not latest then done(nil, failure, latest); return end
+			save(latest)
+		end)
+	end)
+end
+
 -- `text` is the lines `scratch-append` adds at the end of the pad.
 
 function M.edit(cx: Cx, tab: number, state: Scratch, act: string, text: string?): boolean
@@ -361,13 +409,14 @@ function M.edit(cx: Cx, tab: number, state: Scratch, act: string, text: string?)
 	elseif task and state.picks and act:match("^scratch%-pick%-") then
 		local picks = state.picks
 		if picks[task.line] then picks[task.line] = nil else picks[task.line] = true end
+		state.pick_revision = (state.pick_revision or 0) + 1
 		show(cx)
 		return true
 	end
 	local after: string?
 	local cursor: number?
 	local append: string?
-	local archive: string?
+	local archive: { string }?
 	if act == "scratch-import" and before == "" and not state.tasks then
 		state.busy = true
 		cx.docs:read(state.root .. "/scratch.md"):next(function(note, err, current)
@@ -389,7 +438,7 @@ function M.edit(cx: Cx, tab: number, state: Scratch, act: string, text: string?)
 			elseif act == "scratch-archive" then table.insert(completed, line .. "\n") end
 		end
 		after = table.concat(kept)
-		if #completed > 0 then archive = table.concat(completed) end
+		if #completed > 0 then archive = completed end
 	elseif act == "scratch-undo" and state.undo and state.undo.after == before then
 		after = state.undo.before
 	elseif act == "scratch-convert" and not state.tasks and docked then
@@ -454,6 +503,8 @@ function M.edit(cx: Cx, tab: number, state: Scratch, act: string, text: string?)
 		end
 		local function changed(result: DocRange?, write_err: string?, latest: Cx?)
 			state.busy = nil
+			if archive then archiving[state.root] = nil end
+			if result and (archive or act == "scratch-clear") then copied[state.root] = nil end
 			if not latest then return end
 			if not result then
 				latest:toast("error", "Could not update the scratch pad", write_err)
@@ -471,13 +522,21 @@ function M.edit(cx: Cx, tab: number, state: Scratch, act: string, text: string?)
 		end
 		-- A literal replacement fails rather than dropping new edits inside the snapshot.
 		if archive then
-			-- A failed archive write must never remove a task from the pad.
-			local destination = M.path(state.root, true)
-			current.docs:append(destination, archive):next(function(result, write_err, next_cx)
-				if not result or not next_cx then changed(nil, write_err, next_cx); return end
-				next_cx.docs:save(destination):next(function(saved, save_err, final)
-					if not saved or not final then changed(nil, save_err, final); return end
-					final.docs:edit(path, { find = live, replace = replacement }):next(changed)
+			if archiving[state.root] then state.busy = nil; return end
+			archiving[state.root] = true
+			archive_tasks(current, state.root, archive, function(saved, save_err, final)
+				if not saved or not final then changed(nil, save_err, final); return end
+				-- The old snapshot can still match a substring after typing at either end.
+				final.docs:read(path):next(function(note, read_err, ready)
+					if not ready or not note then changed(nil, read_err, ready); return end
+					if note ~= live then
+						archiving[state.root], state.busy = nil, nil
+						M.set_text(state, note)
+						show(ready)
+						ready:toast("info", "The scratch pad changed. Try again.")
+						return
+					end
+					ready.docs:edit(path, { find = live, replace = replacement }):next(changed)
 				end)
 			end)
 		elseif append or live == "" then
@@ -542,10 +601,12 @@ local function push_tasks(cx: Cx, agent: AgentBlock, state: Scratch, allow_hidde
 	if not phases and not allow_hidden then
 		local version = state.version
 		local request = Sidebar.revision
+		local selection = state.pick_revision
 		cx:pick({ placeholder = "No visible checklist. Cannot check for duplicates.", items = {
 			{ label = "Cancel" }, { label = "Send anyway", send = true },
 		} }):next(function(choice, _, current)
-			if current and choice and choice.send and version == state.version and request == Sidebar.revision and state.picks == picks then
+			if current and choice and choice.send and version == state.version and request == Sidebar.revision
+				and state.picks == picks and selection == state.pick_revision then
 				push_tasks(current, agent, state, true)
 			end
 		end)
@@ -699,7 +760,7 @@ function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 		return true
 	elseif version or event.act == "scratch-next" or event.act == "scratch-selected"
 		or event.act == "scratch-push" or event.act == "scratch-pull" then
-		local picks = state.picks
+		local picks, selection = state.picks, state.pick_revision
 		if event.act == "scratch-selected" and not picks then return true end
 		local task_version = state.version
 		local agent = Agents.source(cx, tab, nil)
@@ -707,7 +768,7 @@ function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 		local request = Sidebar.revision
 		Sidebar.project_root(cx, agent.pane, function(current, root, err)
 			if Sidebar.revision ~= request or M.by_tab[tab] ~= state or Agents.preferred[tab] ~= agent.pane
-				or task_version ~= state.version or picks ~= state.picks then return end
+				or task_version ~= state.version or picks ~= state.picks or selection ~= state.pick_revision then return end
 			if root ~= state.root then
 				current:toast("error", "Scratch and OMP projects differ", err or "Choose an OMP session in " .. state.root)
 				return

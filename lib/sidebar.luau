@@ -87,6 +87,10 @@ end
 M.PAGE = 40
 M.offset = 0
 
+function M.clamp_page(total: number)
+	M.offset = math.min(M.offset, math.floor(math.max(0, total - 1) / M.PAGE) * M.PAGE)
+end
+
 function M.pagination(children: { Node }, total: number)
 	if total <= M.PAGE and M.offset == 0 then return end
 	table.insert(children, ui.row({
@@ -213,6 +217,39 @@ function M.update_totals(cx: Cx, p: Project, status: GitStatus?)
 	M.paint_project(cx, p)
 end
 
+function M.apply_repo(cx: Cx, active: Project, repo: GitRepo?, mode: string)
+	local root = if repo then repo.root else active.cwd
+	if root ~= active.root then
+		active.servers, active.added, active.removed = nil, nil, nil
+		active.servers_due = 0
+	end
+	active.root, active.repo = root, repo
+	local now = tern.now()
+	if repo then
+		M.roots[active.cwd] = { path = root, expires = now + 30000 }
+	else
+		M.roots[active.cwd] = nil
+		active.added, active.removed = nil, nil
+	end
+	M.paint_project(cx, active)
+	if M.collapsed then return end
+	if repo and mode ~= "changes" then
+		cx.git:status(repo):next(function(status, _, latest)
+			if latest and M.project == active and active.repo == repo then M.update_totals(latest, active, status) end
+		end)
+	end
+	if mode ~= "servers" and now >= active.servers_due then
+		active.servers_due = now + 30000
+		M.local_helper({ "/usr/bin/python3", "servers.py", "--count", root }, "", function(latest, result)
+			if M.project ~= active or active.root ~= root then return end
+			local count = if result then result.count else nil
+			if active.servers == count then return end
+			active.servers = count
+			M.paint_project(latest, active)
+		end)
+	end
+end
+
 function M.refresh_project(cx: Cx, sidebar: number, target: number?, mode: string)
 	local info = if target then cx.session:pane(target) else nil
 	local cwd = if info then info.cwd else nil
@@ -234,6 +271,8 @@ function M.refresh_project(cx: Cx, sidebar: number, target: number?, mode: strin
 	end
 	local active = assert(M.project)
 	if not active.is_local then return end
+	-- Changes supplies its own fresh descriptor and status on every scan.
+	if mode == "changes" then active.git_due = 0; return end
 	local now = tern.now()
 	if not M.collapsed and not active.timer then
 		active.timer = tern.timer(15000, function(current: Cx?)
@@ -247,31 +286,7 @@ function M.refresh_project(cx: Cx, sidebar: number, target: number?, mode: strin
 	active.git_due = due
 	cx.git:repo(target):next(function(repo, _, current)
 		if not current or M.project ~= active or active.git_due ~= due or not current.session:pane(sidebar) then return end
-		local root = if repo then repo.root else cwd
-		if root ~= active.root then
-			active.servers, active.added, active.removed = nil, nil, nil
-			active.servers_due = 0
-		end
-		active.root, active.repo = root, repo
-		if repo then M.roots[cwd] = { path = root, expires = tern.now() + 30000 } end
-		if not repo then active.added, active.removed = nil, nil end
-		M.paint_project(current, active)
-		if M.collapsed then return end
-		if repo and mode ~= "changes" then
-			current.git:status(root):next(function(status, _, latest)
-				if latest and M.project == active and active.repo == repo then M.update_totals(latest, active, status) end
-			end)
-		end
-		if mode ~= "servers" and now >= active.servers_due then
-			active.servers_due = now + 30000
-			M.local_helper({ "/usr/bin/python3", "servers.py", "--count", root }, "", function(latest, result)
-				if M.project ~= active or active.root ~= root then return end
-				local count = if result then result.count else nil
-				if active.servers == count then return end
-				active.servers = count
-				M.paint_project(latest, active)
-			end)
-		end
+		M.apply_repo(current, active, repo, mode)
 	end)
 end
 

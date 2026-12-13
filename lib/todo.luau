@@ -34,6 +34,11 @@ function M.view(agent: AgentBlock?, phases: { any }?): Node
 			text = "Add a task or show the plan in OMP." }, { add })
 	end
 	local children: { Node } = {}
+	if Sidebar.offset > 0 then
+		local count = 0
+		for _, phase in phases do count += #(phase.items or {}) end
+		Sidebar.clamp_page(count)
+	end
 	local total, closed = 0, 0
 	for _, phase in phases do
 		local rows: { Node } = {}

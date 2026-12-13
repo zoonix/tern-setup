@@ -32,14 +32,20 @@ def fields(text):
             yield pid, tag, value
 
 
-def manifest(path):
-    if path.is_symlink() or not path.is_file():
-        return {}
+def manifest(root, path, warnings):
     try:
+        if path.is_symlink() or not path.is_file():
+            return {}
         data = json.loads(path.read_text())
-    except ValueError as error:
-        raise RuntimeError(f"Could not read scripts in {path}.") from error
-    return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        warnings.append(str(path.relative_to(root)))
+        return {}
+    if "scripts" in data and not isinstance(data["scripts"], dict):
+        warnings.append(str(path.relative_to(root)) + " (scripts)")
+        del data["scripts"]
+    return data
 
 
 def package_manager(package, fallback):
@@ -47,22 +53,27 @@ def package_manager(package, fallback):
     return tool if tool in ("npm", "pnpm", "yarn", "bun") else fallback
 
 
-def workspace_dirs(root, package):
+def workspace_dirs(root, package, warnings):
     patterns = package.get("workspaces", [])
     if isinstance(patterns, dict):
         patterns = patterns.get("packages", [])
-    yaml = root / "pnpm-workspace.yaml"
-    if yaml.is_file() and not yaml.is_symlink():
-        # Use macOS's YAML parser without loading project code or Ruby gems.
-        result = subprocess.run(
-            ["/usr/bin/ruby", "--disable-gems", "-ryaml", "-rjson", "-e",
-             'doc = YAML.safe_load(STDIN.read); puts JSON.generate(doc.is_a?(Hash) ? doc["packages"] : nil)'],
-            input=yaml.read_bytes(), capture_output=True, timeout=2, env={"PATH": "/usr/bin:/bin"})
-        if result.returncode:
-            raise RuntimeError("Could not read packages in pnpm-workspace.yaml.")
-        patterns = json.loads(result.stdout) or patterns
     if not isinstance(patterns, list):
-        return []
+        warnings.append("package.json (workspaces)")
+        patterns = []
+    yaml = root / "pnpm-workspace.yaml"
+    try:
+        if yaml.is_file() and not yaml.is_symlink():
+            # Use macOS's YAML parser without loading project code or Ruby gems.
+            result = subprocess.run(
+                ["/usr/bin/ruby", "--disable-gems", "-ryaml", "-rjson", "-e",
+                 'doc = YAML.safe_load(STDIN.read); abort unless doc.is_a?(Hash); puts JSON.generate(doc["packages"])'],
+                input=yaml.read_bytes(), capture_output=True, timeout=2, check=True, env={"PATH": "/usr/bin:/bin"})
+            packages = json.loads(result.stdout)
+            if packages is not None and not (isinstance(packages, list) and all(isinstance(p, str) for p in packages)):
+                raise ValueError
+            patterns = packages or patterns
+    except (OSError, ValueError, subprocess.SubprocessError):
+        warnings.append(yaml.name)
 
     def advance(patterns, name):
         remaining = set()
@@ -101,25 +112,28 @@ def workspace_dirs(root, package):
     return sorted(walk(root, include, exclude))
 
 
-def scripts(root):
+def scripts(root, warnings=None):
     if not str(root).isprintable():
         raise RuntimeError("Cannot run scripts in a path with control characters.")
-    package = manifest(root / "package.json")
+    if warnings is None:
+        warnings = []
+    package = manifest(root, root / "package.json", warnings)
     manager = package_manager(package, next((tool for file, tool in (
         ("pnpm-lock.yaml", "pnpm"), ("pnpm-workspace.yaml", "pnpm"), ("yarn.lock", "yarn"),
         ("bun.lock", "bun"), ("bun.lockb", "bun"),
     ) if (root / file).is_file()), "npm"))
-    sources = [(".", manager, package), (".", "composer", manifest(root / "composer.json"))]
-    for folder in workspace_dirs(root, package):
-        path = str(folder.relative_to(root))
-        if path.isprintable():
-            child = manifest(folder / "package.json")
-            sources.append((path, package_manager(child, manager), child))
+    def sources():
+        yield ".", manager, package
+        yield ".", "composer", manifest(root, root / "composer.json", warnings)
+        for folder in workspace_dirs(root, package, warnings):
+            path = str(folder.relative_to(root))
+            if path.isprintable():
+                child = manifest(root, folder / "package.json", warnings)
+                yield path, package_manager(child, manager), child
+
     rows = []
-    for path, tool, source in sources:
+    for path, tool, source in sources():
         names = source.get("scripts", {})
-        if not isinstance(names, dict):
-            continue
         for name in names:
             if not name or name.startswith("-") or not name.isprintable():
                 continue
@@ -199,23 +213,38 @@ def attach_panes(rows, owners, parents):
 
 def managed_listeners(rows, panes):
     if not rows or not panes:
-        return rows
-    owners = {}
-    for pane in panes:
-        try:
-            child = tern_cli("process", str(pane)).get("child") or {}
-            if child.get("pid"):
-                owners[child["pid"]] = pane
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-            continue  # A managed pane can close during the scan.
-    if not owners:
-        return rows
-    parents = dict(tuple(map(int, line.split())) for line in
-                   output("/bin/ps", "-eo", "pid=,ppid=").splitlines())
-    return attach_panes(rows, owners, parents)
+        return rows, {}
+    # Reuse a pane's shell only while its PID and start time still match.
+    parents, births = {}, {}
+    for line in output("/bin/ps", "-eo", "pid=,ppid=,lstart=").splitlines():
+        pid, parent, birth = line.split(maxsplit=2)
+        parents[int(pid)] = int(parent)
+        births[int(pid)] = birth
+    owners, shells = {}, {}
+    for pane, cached in panes.items():
+        if cached and births.get(cached["pid"]) == cached["birth"]:
+            pid = cached["pid"]
+        else:
+            try:
+                child = tern_cli("process", pane).get("child") or {}
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                continue  # A managed pane can close during the scan.
+            pid = child.get("pid")
+            if pid not in births:
+                continue
+        owners[pid] = int(pane)
+        shells[pane] = {"pid": pid, "birth": births[pid]}
+    return attach_panes(rows, owners, parents), shells
 
 
 def main(cwd, action):
+    if action == "scripts":
+        # The listener scan already resolved this project root.
+        warnings = []
+        result = {"scripts": scripts(Path(cwd), warnings)}
+        if warnings:
+            result["warning"] = "Could not read: " + ", ".join(warnings)
+        return result
     root = project_root(Path(cwd).resolve(strict=True))
     if action == "root":
         return {"root": str(root)}
@@ -226,8 +255,8 @@ def main(cwd, action):
         stop(root, expected)
         return {}
     owned = json.load(sys.stdin)
-    return {"root": str(root), "scripts": scripts(root),
-            "listeners": managed_listeners(listeners(root), owned.get(str(root), []))}
+    rows, shells = managed_listeners(listeners(root), owned.get(str(root)))
+    return {"root": str(root), "listeners": rows, "shells": shells}
 
 
 if __name__ == "__main__":

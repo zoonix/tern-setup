@@ -54,11 +54,18 @@ assert(#changes == Sidebar.PAGE and changes[1].path == 'index' and changes[1].st
 Sidebar.offset = Sidebar.PAGE
 _, changes = Changes.view(status)
 assert(changes[1].path == 'file' .. Sidebar.PAGE and #changes == Sidebar.PAGE)
-Sidebar.offset = 0
+local shrunk = {conflicts={},staged={},unstaged={table.unpack(files,1,Sidebar.PAGE)}}
+_, changes = Changes.view(shrunk)
+assert(Sidebar.offset == 0 and #changes == Sidebar.PAGE and changes[1].path == 'file1')
+Sidebar.offset = Sidebar.PAGE
+local todoRows = Todo.view({pane=1}, {{items={{text='Last remaining task',status='active'}}}}).c
+assert(Sidebar.offset == 0 and #todoRows == 3)
 local a, b = { pane = 1, command = 'omp', cwd = '/one' }, { pane = 2, command = 'omp', cwd = '/two' }
 local sent, errorText, surface, saved, read, appended, toast
+local windowKey = ''
 local cx
 cx = {
+    window_key = function() return windowKey end,
     agents = { list = function() return {a,b} end },
     hosts = { list = function() return {{kind='local',panes={1}}, {kind='remote',panes={2}}} end },
     session = { tab_of = function() return 1 end, layout = ignore,
@@ -121,6 +128,7 @@ assert(ordered[3].state == 'working' and ordered[4].state == 'idle')
 cx.session.sessions = function() return {{name='Default', tabs={1}}} end
 for _, agent in roster do agent.cwd = '/work/project' end
 surface.main.p.phases[1].items = {{text='Finished',status='done'}, {text='Current task',status='active'}}
+Sidebar.offset = Sidebar.PAGE
 local rows = Agents.view(cx).c
 local found = false
 for _, row in rows do
@@ -241,11 +249,29 @@ end
 Scratch.set_text(state, '- [x] done\n- [ ] first\n- [ ] existing\n- [ ] last')
 Scratch.mark_matches(state, phases)
 assert(not state.scan.open[1].in_omp and state.scan.open[2].in_omp)
+Sidebar.offset = Sidebar.PAGE
+local taskRows = Scratch.view(state).c
+assert(Sidebar.offset == 0 and taskRows[3].c[1].p.actions.click == 'scratch-check-' .. state.version .. '-2')
 click('scratch-next')
 assert(sent[2]:find('first',1,true) and #state.scan.open == 3)
 click('scratch-select')
 click('scratch-pick-' .. state.version .. '-3')
 click('scratch-pick-' .. state.version .. '-4')
+do
+    sent, Sidebar.roots['/one'] = nil, nil
+    click('scratch-selected')
+    click('scratch-pick-' .. state.version .. '-2')
+    resolve({root='/one'}, nil, cx)
+    assert(not sent)
+    local checklist, pick, confirm = surface.main.c[2], cx.pick, nil
+    surface.main.c[2] = nil
+    cx.pick = function() return {next=function(_, callback) confirm=callback end} end
+    click('scratch-selected')
+    click('scratch-pick-' .. state.version .. '-2')
+    confirm({send=true}, nil, cx)
+    assert(not sent)
+    surface.main.c[2], cx.pick = checklist, pick
+end
 click('scratch-selected')
 assert(sent[2]:find('/todo append Scratch \"last\"',1,true) and not sent[2]:find('first') and not sent[2]:find('existing'))
 click('scratch-select')
@@ -257,8 +283,12 @@ assert(not sent)
 state.tasks, state.picks = false, nil
 local note = 'notes\n- [x] finished\n```\n- [x] example\n```\n- [ ] first'
 Scratch.set_text(state, note)
-local edit
-cx.docs.edit = function(_, path, spec) edit = spec; return {next=ignore} end
+local edit, edited
+cx.docs.edit = function(_, path, spec)
+    assert(path == Scratch.path('/one'))
+    edit = spec
+    return {next=function(_, callback) edited=callback end}
+end
 do
     local layout, pane, inspect = cx.session.layout, cx.session.pane, cx.session.read
     local editor = {kind='file',path=Scratch.path('/other')}
@@ -276,16 +306,46 @@ do
     Scratch.by_tab[1] = state
     cx.session.layout, cx.session.pane, cx.session.read = layout, pane, inspect
 end
-click('scratch-archive')
-read(note, nil, cx)
-assert(appended[1] == Scratch.path('/one', true) and appended[2] == '- [x] finished\n')
-saved(false, 'full', cx)
-assert(not edit and state.text == note)
-click('scratch-archive')
-read(note, nil, cx)
-saved(true, nil, cx)
-assert(edit.replace == 'notes\n```\n- [x] example\n```\n- [ ] first')
+do
+    local archive = 'previous'
+    local function archiveNote()
+        appended, saved, edit = nil, nil, nil
+        click('scratch-archive')
+        read(note, nil, cx)
+        read(archive, nil, cx)
+        if appended then
+            assert(appended[1] == Scratch.path('/one', true))
+            archive ..= appended[2]
+        end
+    end
+    archiveNote()
+    assert(archive == 'previous\n- [x] finished\n')
+    saved(false, 'full', cx)
+    assert(not edit and state.text == note)
+    read(note, nil, cx)
+    archiveNote()
+    assert(not appended)
+    saved(true, nil, cx)
+    read(note, nil, cx)
+    assert(edit.find == note and edit.replace == 'notes\n```\n- [x] example\n```\n- [ ] first')
+    edited(nil, 'source changed', cx)
+    note = 'new notes\n' .. note
+    read(note, nil, cx)
+    archiveNote()
+    assert(not appended)
+    saved(true, nil, cx)
+    note ..= '\n- [x] finished'
+    read(note, nil, cx)
+    assert(not edit and state.text == note)
+    archiveNote()
+    assert(archive == 'previous\n- [x] finished\n- [x] finished\n')
+    saved(true, nil, cx)
+    read(note, nil, cx)
+    assert(edit.find == note and edit.replace == 'new notes\nnotes\n```\n- [x] example\n```\n- [ ] first\n')
+    edited({}, nil, cx)
+end
 Sidebar.selected[1] = 'history'
+ui.md = ui.text
 tern.process = {run=function(_, _, callback)
     callback({status=0,stdout='/plugin-data/scratch\n'},cx)
 end}
@@ -318,12 +378,13 @@ assert(sent[1] == 1 and sent[2] == '\27[200~plan\nthis\27[201~' and focused == 1
 local long = string.rep('a', History.READER_BYTES - 1) .. '界\n- [ ] Find.Me'
 local messages = {{role='user',text='find.me'}, {role='assistant',text='findXme'}, {role='assistant',text=long}}
 cx.agents.transcript = function(_, pane, opts)
-    assert(pane == 1 and opts.last == 1000)
+    assert(pane == 1 and opts.last <= 1000)
     return messages
 end
 local old_refresh = Sidebar.refresh
 local rendered
-Sidebar.refresh = function() rendered = History.view({}).c end
+Sidebar.refresh = function(current) rendered = History.view(History.read(current,a)).c end
+Sidebar.refresh(cx)
 cx.prompt = function() return {next=function(_, cb) cb(' FIND.me ', nil, cx) end} end
 click('history-search')
 assert(#History.state.results == 2 and rendered[3].c[1]:find('Find.Me',1,true) and rendered[4].c[1] == 'find.me')
@@ -347,13 +408,14 @@ for i = 1, 45 do many[i] = {role='user', text='query ' .. i} end
 History.state.results = History.search(many, 'query')
 click('page-next')
 assert(rendered[4].c[1] == 'query 5' and rendered[#rendered].c[1] == 'query 1')
+click('page-next')
+assert(rendered[4].c[1] == 'query 5' and rendered[#rendered].c[1] == 'query 1')
 click('history-clear')
 assert(#History.search(many, 'not present') == 0)
 History.state = History.new(0)
 cx.agents.transcript = function() return {} end
 History.view(History.read(cx, a))
 local resumed = string.rep('hello ', 200)
-Sidebar.refresh = function(current) rendered = History.view(History.read(current,a)).c end
 timers[#timers](cx)
 assert(rendered[2].k == 'empty')
 cx.agents.transcript = function() return {{role='user',text=resumed}} end
@@ -367,6 +429,30 @@ Agents.preferred[1] = 2
 click(reuse)
 assert(not sent)
 Agents.preferred[1] = 1
+-- /new while expanded: a click can arrive before the next refresh.
+cx.agents.transcript = function() return {} end
+click(reuse)
+assert(not sent and not History.state.expanded and rendered[2].k == 'empty')
+-- /resume can reuse the same prompt in the same pane, with a different reply.
+messages = {{role='user',text=resumed}, {role='assistant',text='old reply'}}
+cx.agents.transcript = function() return messages end
+Sidebar.refresh(cx)
+cx.prompt = function() return {next=function(_, cb) cb('old reply', nil, cx) end} end
+click('history-search')
+assert(rendered[3].c[1] == 'old reply')
+messages[2] = {role='assistant',text='new reply'}
+timers[#timers](cx)
+assert(not History.state.query and not History.state.results and rendered[3].c[1] == 'new reply')
+click(reuse)
+assert(not sent)
+do
+    local answer
+    cx.prompt = function() return {next=function(_, cb) answer = cb end} end
+    click('history-search')
+    messages = {{role='user',text='another session'}}
+    answer('another', nil, cx)
+    assert(not History.state.results and rendered[2].c[1] == 'another session')
+end
 Sidebar.refresh = old_refresh
 local opened
 cx.board = {boards=function() return {next=function(_, callback)
@@ -395,6 +481,42 @@ Sidebar.collapsed = false
 Sidebar.refresh_project(cx,9,2,'history')
 pending({root='/stale'},nil,cx)
 assert(Sidebar.project.host == 'Build' and Sidebar.project.root ~= '/stale' and #Sidebar.project_header(Sidebar.project).c == 1)
+do
+    local originalRoots = Sidebar.roots
+    Sidebar.roots = {['/one']={path='/parent', expires=100}}
+    local descriptor = {root='/one', branch='nested',ahead=0,behind=0}
+    Sidebar.collapsed = true
+    Sidebar.refresh_project(cx,9,1,'changes')
+    local statusReply
+    cx.git.status = function(_, repo)
+        assert(repo == descriptor)
+        return {next=function(_,callback) statusReply=callback end}
+    end
+    local function refresh()
+        Changes.scan(cx,9,1,ignore)
+        pending(descriptor,nil,cx)
+        statusReply({staged={{path='nested',staged='added',staged_stat={9,2}}},unstaged={},conflicts={}},nil,cx)
+    end
+    refresh()
+    assert(Changes.state.root == '/one' and Sidebar.project.root == '/one' and Sidebar.roots['/one'].path == '/one')
+    assert(Sidebar.project.added == 9 and Sidebar.project.removed == 2)
+    Changes.action(cx,1,{pane=9,act='diff-change-1'})
+    local loading = #requests
+    refresh()
+    refresh()
+    assert(#requests == loading)
+    requests[loading].callback('nested patch',nil,cx)
+    Changes.action(cx,1,{pane=9,act='copy-patch'})
+    assert(copied == 'nested patch')
+    refresh()
+    assert(#requests == loading + 1)
+    descriptor = {root='/parent',branch='outer',ahead=0,behind=0}
+    refresh()
+    requests[loading + 1].callback('stale patch',nil,cx)
+    assert(Changes.state.root == '/parent' and not Changes.state.preview and Sidebar.project.root == '/parent')
+    Sidebar.clear_project()
+    Sidebar.roots, Sidebar.collapsed = originalRoots, false
+end
 focused = 1
 cx.session.pane = function(_, id) return {kind='terminal', cwd=if id == 1 then '/one' else '/two'} end
 cx.agents.list = function() return {} end
@@ -406,7 +528,7 @@ end
 read = nil
 commands['quick-add'](cx)
 answer(nil,nil,cx)
-assert(not read and not store.enabled)
+assert(not read and not store['enabled:'])
 commands['quick-add'](cx)
 answer('  ',nil,cx)
 assert(not read)
@@ -415,7 +537,7 @@ answer('  check keyboard shortcuts  ',nil,cx)
 read('existing note',nil,cx)
 assert(appended[1] == Scratch.path('/one') and appended[2] == '\n- [ ] check keyboard shortcuts\n')
 saved(true,nil,cx)
-assert(not store.enabled)
+assert(not store['enabled:'])
 focused, answer = 2, nil
 commands['quick-add'](cx)
 assert(not answer and errorText == 'Focus a local terminal in a project.')
@@ -424,7 +546,24 @@ local openedMode
 Sidebar.refresh = function() openedMode = Sidebar.selected[1] end
 for _, mode in {'history','todo','changes','servers','scratch','agents'} do
     commands[mode](cx)
-    assert(store.enabled and openedMode == mode and store['view:1'].mode == mode and Sidebar.selected[2] == 'servers')
+    assert(store['enabled:'] and openedMode == mode and store['view:1'].mode == mode and Sidebar.selected[2] == 'servers')
+end
+do
+    windowKey = '2'
+    commands.servers(cx)
+    assert(store['enabled:2'] and store['enabled:'])
+    local closed = {}
+    cx.canvas.list = function() return {
+        {owner=OWNER,pane=41,about='OMP Sidebar for window 1'},
+        {owner=OWNER,pane=42,about='OMP Sidebar for window 2'},
+    } end
+    cx.layout.close = function(_, id) closed[id]=true end
+    commands.toggle(cx)
+    assert(closed[42] and not closed[41] and not store['enabled:2'] and store['enabled:'])
+    assert(widgets.toggle.render().title == 'Show OMP sidebar')
+    windowKey = ''
+    commands.history(cx)
+    assert(widgets.toggle.render().title == 'Hide OMP sidebar' and not store['enabled:2'])
 end
 Sidebar.shown, Sidebar.work[1], focused = {tab=1,pane=9}, 1, 9
 commands.history(cx)
@@ -469,7 +608,41 @@ do
     serverAction(stop)
     assert(not stopped)
     data.root, data.listeners = '/repo', {}
-    Sidebar.local_helper, tern.json.encode = helper, encode
+    local now, clock, pendingScripts, view = tern.now, 0
+    tern.now = function() return clock end
+    local listeners = {one, two}
+    Sidebar.local_helper = function(argv, _, done)
+        if argv[4] == 'scripts' then
+            assert(not pendingScripts)
+            pendingScripts = done
+        else
+            done(cx, {root='/repo', listeners=listeners})
+        end
+        return true
+    end
+    local function poll()
+        Servers.scan(cx, 9, 1, function(_, body) view = body end)
+    end
+    Sidebar.offset = Sidebar.PAGE
+    poll()
+    assert(Sidebar.offset == 0 and view.c[3].c[2].c[1].p.actions.click == open)
+    pendingScripts(cx, {scripts=scripts, warning='Could not read: apps/broken/package.json'})
+    pendingScripts = nil
+    assert(table.find(view.c, 'web') and table.find(view.c, 'Could not read: apps/broken/package.json'))
+    listeners = {two}
+    poll()
+    assert(not pendingScripts and table.find(view.c, 'api') and Servers.state.data.listeners[1] == two)
+    clock = 31000
+    poll()
+    local stale = assert(pendingScripts)
+    pendingScripts = nil
+    Servers.invalidate_scripts()
+    poll()
+    pendingScripts(cx, {scripts={scripts[2]}})
+    stale(cx, {scripts=scripts})
+    assert(table.find(view.c, 'api') and not table.find(view.c, 'web'))
+    Servers.state = {pane=9,target=1,data=data}
+    Sidebar.local_helper, tern.json.encode, tern.now = helper, encode, now
 end
 serverAction('pin-b')
 serverAction('include-a')

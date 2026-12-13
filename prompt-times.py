@@ -1,11 +1,12 @@
-import collections
 import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 def prompt(entry):
@@ -31,33 +32,105 @@ def prompt(entry):
         return digest, None
 
 
-def find_times(lines, wanted):
-    by_id = {}
-    matches = collections.defaultdict(list)
-    leaf = None
+def parse(lines, by_id):
     for line in lines:
         try:
             entry = json.loads(line)
         except (ValueError, UnicodeError):
-            continue  # OMP can be appending the final line as we read it.
-        ident = entry.get("id")
-        if entry.get("type") == "session" or not ident:
+            if isinstance(line, bytes) and not line.endswith(b"\n"):
+                return len(line)  # Re-read an unfinished append next time.
             continue
-        item = prompt(entry)
-        by_id[ident] = (entry.get("parentId"), item)
-        leaf = ident
-        if item:
-            matches[item[0]].append(item[1])
+        ident = entry.get("id")
+        if entry.get("type") != "session" and ident:
+            by_id[ident] = (entry.get("parentId"), prompt(entry))
+    return 0
 
-    branch = []
-    while leaf in by_id and len(branch) < len(wanted):
-        leaf, item = by_id.pop(leaf)
-        if item:
-            branch.append(item)
-    if [digest for digest, _ in branch] == wanted:
-        return [time for _, time in branch]
-    # An unsaved prompt or another branch can break alignment. Never guess among duplicates.
-    return [matches[digest][0] if len(matches[digest]) == 1 else None for digest in wanted]
+
+def boundary(lines, size):
+    # OMP appends. Check both ends of the old journal before trusting a growing file.
+    lines.seek(0)
+    digest = hashlib.sha256(lines.read(min(size, 4096)))
+    if size > 4096:
+        lines.seek(max(4096, size - 4096))
+        digest.update(lines.read(size - lines.tell()))
+    return digest.hexdigest()
+
+
+def journal(lines, cache):
+    stat = os.fstat(lines.fileno())
+    identity = [stat.st_dev, stat.st_ino]
+    version = [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+    by_id = {}
+    start = 0
+    try:
+        with cache.open() as saved:
+            data = json.load(saved)
+        if data["identity"] == identity:
+            if data["version"] == version:
+                return data["entries"]
+            size = data["version"][0]
+            if size < stat.st_size and boundary(lines, size) == data["boundary"]:
+                by_id, start = data["entries"], data["offset"]
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        pass  # A missing or unreadable cache must not hide saved timestamps.
+
+    lines.seek(start)
+    partial = parse(lines, by_id)
+    if lines.tell() != stat.st_size:
+        return by_id  # Another write raced this read.
+    # Keep one private index, containing only journal links, prompt hashes and UTC times.
+    try:
+        cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = tempfile.NamedTemporaryFile("w", dir=cache.parent, delete=False)
+        try:
+            with tmp:
+                json.dump(dict(identity=identity, version=version, boundary=boundary(lines, stat.st_size),
+                               offset=stat.st_size - partial, entries=by_id), tmp, separators=(",", ":"))
+            os.replace(tmp.name, cache)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+    except OSError:
+        pass
+    return by_id
+
+
+def find_times(lines, wanted, cache=None):
+    if not wanted:
+        return []
+    if cache is None:
+        by_id = {}
+        parse(lines, by_id)
+    else:
+        by_id = journal(lines, cache)
+    matches = {digest: [] for digest in wanted}
+    for ident, (_, item) in by_id.items():
+        if item and item[0] in matches:
+            matches[item[0]].append(ident)
+
+    # /resume can select any earlier branch, not necessarily the last journal entry.
+    times = None
+    for leaf in matches[wanted[0]]:
+        branch = []
+        seen = set()
+        while leaf in by_id and leaf not in seen and len(branch) < len(wanted):
+            seen.add(leaf)
+            leaf, item = by_id[leaf]
+            if item:
+                if item[0] != wanted[len(branch)]:
+                    break
+                branch.append(item[1])
+        if len(branch) == len(wanted):
+            if times is not None:
+                return [None] * len(wanted)  # Two branches have identical visible prompts.
+            times = branch
+    if times is not None:
+        return times
+    # A prompt may not have been saved yet. Only unambiguous individual matches survive.
+    result = []
+    for digest in wanted:
+        ids = matches[digest]
+        result.append(by_id[ids[0]][1][1] if len(ids) == 1 and wanted.count(digest) == 1 else None)
+    return result
 
 
 def main():
@@ -69,7 +142,7 @@ def main():
         path = Path(pane.get("omp_session_file") or "")
         if path.is_absolute() and path.suffix == ".jsonl" and path.is_file():
             with path.open("rb") as lines:
-                return find_times(lines, wanted)
+                return find_times(lines, wanted, Path(sys.argv[2]) / "prompt-times.json")
     except (OSError, ValueError, StopIteration, subprocess.SubprocessError):
         pass
     return []

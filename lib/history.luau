@@ -11,12 +11,15 @@ export type Row = { prompt: string, reply: string? }
 
 type HistoryMessage = { text: string, prompt: boolean, match: number? }
 type History = {
+	generation: number, tail: string?, watching: boolean?,
 	pane: number, query: string?, results: { HistoryMessage }?, visible: { [string]: HistoryMessage },
 	expanded: HistoryMessage?, page: number,
 }
 
+local generation = 0
 function M.new(pane: number): History
-	return { pane = pane, visible = {}, page = 0 }
+	generation += 1
+	return { pane = pane, generation = generation, visible = {}, page = 0 }
 end
 M.state = M.new(0)
 
@@ -35,15 +38,51 @@ function M.search(messages: { AgentMessage }, query: string): { HistoryMessage }
 	return matches
 end
 
+-- Tern doesn't expose a conversation ID. Compare a small tail, including replies
+-- so resuming another conversation with the same last prompt still invalidates it.
+local PROBE = 8
+local function signature(messages: { AgentMessage }): string
+	local parts = {}
+	for i = math.max(1, #messages - PROBE + 1), #messages do
+		local message = messages[i]
+		table.insert(parts, message.role .. tern.sha256(message.text))
+	end
+	return table.concat(parts)
+end
+
+local function changed(cx: Cx, state: History): boolean
+	return state.tail ~= signature(cx.agents:transcript(state.pane, { last = PROBE }))
+end
+
+-- Idle /new and /resume need not emit an agent state event.
+local function watch(state: History)
+	if state.watching then return end
+	state.watching = true
+	tern.timer(1500, function(current: Cx?)
+		state.watching = nil
+		if not current or state ~= M.state or not (state.results or state.expanded) then return end
+		if changed(current, state) then Sidebar.refresh(current) else watch(state) end
+	end)
+end
+
 function M.read(cx: Cx, agent: AgentBlock?): { Row }?
 	if not agent then return nil end
-	local opening = M.state.pane ~= agent.pane
-	if opening then M.state = M.new(agent.pane) end
-	if M.state.results or M.state.expanded then return {} end
+	local state = M.state
+	if state.pane == agent.pane and (state.results or state.expanded) and not changed(cx, state) then
+		watch(state)
+		return {}
+	end
 	local messages = cx.agents:transcript(agent.pane, { last = 60 })
+	local tail = signature(messages)
+	local opening = state.pane ~= agent.pane or state.tail ~= tail
+	if opening then
+		state = M.new(agent.pane)
+		state.tail = tail
+		M.state = state
+		Sidebar.offset = 0
+	end
 	-- An idle, resumed agent can appear before its transcript, with no later state event.
 	if opening and #messages == 0 then
-		local state = M.state
 		local delay = 500
 		local function on_ready(current: Cx?)
 			if not current or state ~= M.state or state.results or next(state.visible) then return end
@@ -75,7 +114,10 @@ function M.read(cx: Cx, agent: AgentBlock?): { Row }?
 end
 
 local function save_message(cx: Cx, agent: AgentBlock, message: HistoryMessage, task: boolean)
+	local state = M.state
 	Sidebar.project_root(cx, agent.pane, function(current, root, reason)
+		if state ~= M.state then return end
+		if changed(current, state) then Sidebar.refresh(current); return end
 		if not root then current:toast("error", "Could not find the agent's project", reason); return end
 		if not task then
 			-- Quote every line so sample checklists never become actionable tasks.
@@ -94,7 +136,7 @@ M.READER_BYTES = 24000
 
 local function history_message(message: HistoryMessage, time: any): Node
 	local text, prompt = message.text, message.prompt
-	local id = `{M.state.pane}-{if prompt then "p" else "r"}-{tern.sha256(text)}`
+	local id = `{M.state.generation}-{if prompt then "p" else "r"}-{tern.sha256(text)}`
 	M.state.visible[id] = message
 	local actions = {
 		{ act = "history-copy-" .. id, icon = "copy", title = "Copy full text" },
@@ -146,6 +188,7 @@ function M.view(rows: { Row }?, times: { any }?): Node
 	if results then
 		local count = if #results == 1 then "1 match" else `{#results} matches`
 		table.insert(children, ui.text(`{count} · {Sidebar.clip(M.state.query or "", 64)}`))
+		Sidebar.clamp_page(#results)
 		Sidebar.pagination(children, #results)
 		for i = Sidebar.offset + 1, math.min(#results, Sidebar.offset + Sidebar.PAGE) do
 			table.insert(children, history_message(results[i], nil))
@@ -164,7 +207,7 @@ local history_cache: { key: string, times: { any }?, expires: number }? = nil
 local history_pending: string? = nil
 
 function M.times(cx: Cx, agent: AgentBlock?, rows: { Row }?, update: Sidebar.Update, just_opened: boolean)
-	if not agent or not rows or #rows == 0 then
+	if not agent or not rows or #rows == 0 or not Sidebar.is_local(cx, agent.pane) then
 		if not just_opened then update(cx, M.view(rows)) end
 		return
 	end
@@ -174,22 +217,25 @@ function M.times(cx: Cx, agent: AgentBlock?, rows: { Row }?, update: Sidebar.Upd
 		local text = row.prompt:gsub(utf8.char(0xF03E) .. "%s*#%d+", ""):gsub("%s+$", "")
 		hashes[i] = tern.sha256(text)
 	end
-	local key = tostring(agent.pane) .. ":" .. table.concat(hashes)
+	local request = M.state.generation
+	local key = tostring(request) .. ":" .. table.concat(hashes)
 	local cache = history_cache
 	if cache and cache.key == key and cache.expires > tern.now() then
 		update(cx, M.view(rows, cache.times))
 		return
 	end
 	if not just_opened then update(cx, M.view(rows)) end
-	if history_pending == key or not Sidebar.is_local(cx, agent.pane) then return end
+	if history_pending == key then return end
 	history_pending = key
 	local started = pcall(function()
-		tern.process.run({ "/usr/bin/python3", "prompt-times.py", tostring(agent.pane) }, {
+		tern.process.run({ "/usr/bin/python3", "prompt-times.py", tostring(agent.pane), tern.plugin.data }, {
 			stdin = tern.json.encode(hashes), timeout_ms = 2500,
 		}, function(result: ProcessResult, current: Cx?)
 			if history_pending ~= key then return end
 			history_pending = nil
-			if not current then return end
+			if not current or M.state.generation ~= request then return end
+			-- Don't start a process/refresh loop while the reply is streaming.
+			if agent.state == "working" and changed(current, M.state) then return end
 			local times
 			if result.status == 0 then
 				local ok, decoded = pcall(tern.json.decode, result.stdout)
@@ -205,14 +251,21 @@ end
 function M.action(cx: Cx, tab: number, act: string)
 	local agent = Agents.source(cx, tab, nil)
 	if not agent or Agents.preferred[tab] ~= agent.pane or M.state.pane ~= agent.pane then return end
+	if changed(cx, M.state) then
+		Sidebar.refresh(cx)
+		cx:toast("info", "History changed. Select the message again.")
+		return
+	end
 	if act == "history-search" then
 		local state = M.state
 		cx:prompt({ placeholder = "Search prompts and replies", value = state.query, icon = "search", action = "search" }):next(function(input, _, current)
 			if not current or not input or M.state ~= state or Agents.preferred[tab] ~= agent.pane
 				or current.session:tab_of(agent.pane) ~= tab then return end
 			local query = input:match("^%s*(.-)%s*$") or ""
+			local messages = current.agents:transcript(agent.pane, { last = if query ~= "" then 1000 else PROBE })
+			if signature(messages) ~= state.tail then Sidebar.refresh(current); return end
 			state.query = if query ~= "" then query else nil
-			state.results = if query ~= "" then M.search(current.agents:transcript(agent.pane, { last = 1000 }), query) else nil
+			state.results = if query ~= "" then M.search(messages, query) else nil
 			Sidebar.offset = 0
 			Sidebar.refresh(current)
 		end)

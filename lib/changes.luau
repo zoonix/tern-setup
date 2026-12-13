@@ -9,7 +9,7 @@ local M = {}
 local changes_request = 0
 
 type Change = { path: string, staged: boolean }
-type Preview = { row: Change, patch: string?, error: string? }
+type Preview = { row: Change, patch: string?, error: string?, loading: boolean? }
 type Changes = { pane: number, root: string, status: GitStatus, rows: { Change }, preview: Preview? }
 M.state = nil :: Changes?
 
@@ -44,6 +44,7 @@ function M.patch_view(preview: Preview): Node
 end
 
 function M.view(status: GitStatus, preview: Preview?): (Node, { Change })
+	Sidebar.clamp_page(#status.conflicts + #status.staged + #status.unstaged)
 	local rows: { Change } = {}
 	local children = {}
 	local total = 0
@@ -97,12 +98,16 @@ local function draw_changes(cx: Cx, state: Changes)
 end
 
 local function load_patch(cx: Cx, state: Changes, preview: Preview)
+	if preview.loading then return end
+	preview.loading = true
 	local row = preview.row
 	cx.git:diff(state.root, { path = row.path, staged = row.staged }):next(function(patch, err, current)
-		if not current or M.state ~= state or state.preview ~= preview or not current.session:pane(state.pane) then return end
+		preview.loading = nil
+		local latest = M.state
+		if not current or not latest or latest.preview ~= preview or not current.session:pane(latest.pane) then return end
 		if patch == preview.patch and err == preview.error then return end
 		preview.patch, preview.error = patch, err
-		draw_changes(current, state)
+		draw_changes(current, latest)
 	end)
 end
 
@@ -110,18 +115,32 @@ function M.scan(cx: Cx, sidebar: number, target: number?, update: Sidebar.Update
 	changes_request += 1
 	local serial = changes_request
 	local request = Sidebar.revision
-	if not target then update(cx, ui.text("Focus a local terminal in a project.")); return end
-	Sidebar.project_root(cx, target, function(current, root, reason)
-		if request ~= Sidebar.revision or serial ~= changes_request then return end
-		if not root then
+	local cwd = Sidebar.local_cwd(cx, target)
+	if not target or not cwd then
+		M.state = nil
+		update(cx, ui.text("Focus a local terminal in a project."))
+		return
+	end
+	cx.git:repo(target):next(function(repo, reason, current)
+		if not current or request ~= Sidebar.revision or serial ~= changes_request or Sidebar.local_cwd(current, target) ~= cwd then return end
+		local header = Sidebar.project
+		if header and header.sidebar == sidebar and header.target == target and header.cwd == cwd then
+			Sidebar.apply_repo(current, header, repo, "changes")
+		end
+		if not repo then
 			M.state = nil
-			update(current, ui.text(Sidebar.clip(reason or "Could not resolve project.", 512)))
+			update(current, ui.text(Sidebar.clip(reason or "Could not resolve Git repository.", 512)))
 			return
 		end
-		current.git:status(root):next(function(status, err, latest)
-			if not latest or request ~= Sidebar.revision or serial ~= changes_request then return end
-			local header = Sidebar.project
-			if header and header.sidebar == sidebar and header.target == target then
+		local root = repo.root
+		if M.state and M.state.root ~= root then
+			M.state = nil
+			Sidebar.offset = 0
+			update(current, ui.text("Reading changes…"))
+		end
+		current.git:status(repo):next(function(status, err, latest)
+			if not latest or request ~= Sidebar.revision or serial ~= changes_request or Sidebar.local_cwd(latest, target) ~= cwd then return end
+			if header and Sidebar.project == header and header.sidebar == sidebar and header.target == target and header.repo == repo then
 				Sidebar.update_totals(latest, header, status)
 			end
 			if not status then

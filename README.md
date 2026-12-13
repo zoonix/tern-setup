@@ -1,15 +1,17 @@
 # Personal Tern setup
 
-OMP Sidebar adds a resizable right-hand pane to Tern and leaves the built-in Files pane alone. The header identifies the project and host. History and Todo follow the selected OMP agent; other views follow the workspace terminal. Click the project name to collapse or expand details. Tern remembers this choice.
+OMP Sidebar adds a resizable right-hand pane to Tern and leaves the built-in Files pane alone. Each window remembers whether the sidebar is enabled. Tern still shares the layout when two windows display the same session. The header identifies the project and host. History and Todo follow the selected OMP agent; other views follow the workspace terminal. Click the project name to collapse or expand details. Tern remembers this choice.
 
 For local projects the header shows the Git branch, commits ahead or behind the upstream, staged plus unstaged line counts, and the number of local TCP listeners. Click the server count to open Servers. Remote panes show the folder and host without local scans.
 
 Select a view at the top:
 
 - **History** shows recent prompts, the last completed reply, and saved prompt timestamps in UTC. **Search** looks for literal text in the selected agent’s latest 1,000 prompts and replies, newest first. Search again to update results or **Clear** to return to recent activity. Hover a message to read a shortened message in full, copy its full text, or save it to Scratch as a quoted note or task. **Reuse** puts a prompt into an empty OMP draft without sending it.
+  - Search and expanded messages reset when the latest eight messages change, including when a reply updates. Tern does not expose a conversation ID, so two conversations with identical recent messages look the same. History omits timestamps when multiple journal branches match.
 - **Todo** shows the selected OMP agent’s live todo list and progress. **Add** appends an item and the box beside an open item marks it done; both run OMP’s own `/todo` command in that session, so send or clear a draft in its prompt first. Complete ambiguous or whitespace-padded tasks directly in OMP.
 - **Changes** lists conflicted, staged, and unstaged files. Click **Diff** for an inline preview, **Hide** to collapse it, or the filename to open the editor. A partially staged file has separate staged and working-tree previews. **Copy patch** copies the full returned patch even when the preview is shortened. **Ask OMP** sends a review request immediately and focuses the selected agent. It asks OMP to inspect that file’s current staged or unstaged changes without editing, even if the preview is shortened. The agent must be idle, in the same local project, with an empty prompt. **Open Git** opens Tern’s Git block. The list and expanded diff refresh while Changes is selected.
 - **Servers** lists local TCP listeners and project scripts. **Open** opens localhost and **Stop** rechecks the listener before sending `SIGTERM`. **Start** runs one script in a dedicated terminal. **Pin** moves favorites to the top. Check **Workspace** beside each service you want, then click **Start workspace** to launch the selection. Pins and selections are saved separately per project. Nothing starts automatically. Busy managed terminals are skipped.
+  - Listeners refresh every five seconds while Servers is open. Scripts refresh separately every 30 seconds. Click **Refresh** to pick up a manifest change immediately. A broken manifest shows a warning without hiding running servers or scripts from other readable packages.
   - **Server terminals** shows startup errors and exit codes. **Logs** previews recent output. **Show** brings the terminal into a bottom split; **Hide** collapses it without stopping the server. **Restart** reruns its command. After you focus a server terminal or reload the plugin, starting again uses a fresh tab and leaves the old shell alone. The list refreshes while Servers is selected.
   - Scripts come from the project’s `composer.json`, `package.json`, and packages declared in `workspaces` (array or `packages` object) or `pnpm-workspace.yaml` (uses macOS `/usr/bin/ruby` for YAML). Use directory globs such as `apps/*`, `packages/**` and `!**/test/**`. Symlinked directories and `node_modules` are skipped. `packageManager` selects npm, pnpm, Yarn or Bun before lockfile detection. Packages inherit the project manager unless they specify their own.
 - **Scratch** is a project note and a checklist in one. Start a line with `- [ ]` and a space, use **Turn into task** on an existing line, or **Add** a task at the end. Enter continues a checklist; Enter on an empty checkbox returns to regular text. In History, click **+** on a prompt or reply to edit it into a task for the agent’s project.
@@ -18,7 +20,7 @@ Select a view at the top:
 
 - **Open tasks** lists unchecked lines. Click the square to complete a task, its label to jump to the note, or the send icon to prompt OMP. **Run next** sends the first open task in document order. Sending a prompt doesn’t mark it done.
 - **To OMP** adds open tasks to OMP’s Scratch phase. Use **Select** first to send only selected tasks. Changing the note resets the selection. An **OMP** badge marks a match on the visible checklist. **From OMP** imports unfinished todos. Both directions skip existing matches.
-- **Archive** saves checked lines to `archive.md` beside the private pad before removing them. **Archived** opens that file. **Clear** removes checked lines without archiving. **Undo** reverses the last completion or clear until the note changes.
+- **Archive** saves checked lines to `archive.md` beside the private pad before removing them. If removal fails, retry in the same window before reloading the plugin to avoid copying the same batch twice. **Archived** opens that file. **Clear** removes checked lines without archiving. **Undo** reverses the last completion or clear until the note changes.
 - **Boards** opens Tern’s picker for discovered project boards such as `TODO.md`, separate from your private notes.
 
 A bar along the bottom shows in every view whether the tab’s OMP session is working, idle, or waiting for you, and its model. **Stop** interrupts the current turn and **Focus** jumps to the session. Each tab remembers its selected view across reloads and restarts.
@@ -62,6 +64,8 @@ Use **Toggle OMP sidebar** in the command palette. To add the button, open **Edi
 In **Edit widgets…**, place **Open in Zed**, **Open in VS Code**, and **Open in GitHub Desktop** before **OMP Sidebar** to group them on the right. Each also has an **Open project in …** palette command. They open the focused project’s Git root in the installed macOS app. Zed and VS Code open the project folder when it isn’t in Git; GitHub Desktop needs a Git repository.
 
 Verified on Tern 0.9.53 on macOS. Prompt timestamps require `/usr/bin/python3` and a local, saved OMP session. History still shows prompts and replies if timestamps aren’t available. Servers also requires Python 3 and macOS `lsof`; starting a script requires its package manager.
+
+The timestamp helper keeps one local index at `plugin-data/omp-sidebar/prompt-times.json`. It contains file metadata, hashes, journal entry links and UTC timestamps, not message text. Switching journals replaces the index. Delete it to force a rebuild.
 
 ### Upgrading from `omp-history`
 

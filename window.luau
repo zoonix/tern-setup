@@ -13,6 +13,24 @@ local ui = tern.ui
 local OWNER = "omp-sidebar"
 local TITLE = "OMP Sidebar"
 local mounted: { [number]: boolean } = {}
+local visibility_key: string? = nil
+local enabled = false
+
+local function canvas_owner(cx: Cx): string
+	local key = cx:window_key()
+	return "OMP Sidebar for window " .. (if key == "" then "1" else key)
+end
+
+local function is_enabled(cx: Cx): boolean
+	local key = "enabled:" .. cx:window_key()
+	if visibility_key ~= key then
+		visibility_key = key
+		local saved = tern.kv.get(key)
+		enabled = if saved == nil then tern.kv.get("enabled") == true else saved == true
+		tern.chrome.refresh()
+	end
+	return enabled
+end
 local scope = ""
 local view_key = ""
 local poll: { mode: string, timer: TimerHandle }? = nil
@@ -142,7 +160,7 @@ local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, 
 end
 
 local function render(cx: Cx)
-	if tern.kv.get("enabled") ~= true then Sidebar.clear_project(); poll_view(nil); return end
+	if not is_enabled(cx) then Sidebar.clear_project(); poll_view(nil); return end
 	local focused = cx.session:focused()
 	local tab = if focused then cx.session:tab_of(focused) else nil
 	if Sidebar.shown and Sidebar.shown.tab ~= tab then
@@ -216,7 +234,7 @@ local function render(cx: Cx)
 	if not layout then return end
 	-- shortcut: Tern splits a leaf, not the entire tab; use a window rail if Tern exposes one.
 	local pane, err = cx.canvas:open({
-		title = TITLE,
+		title = TITLE, about = canvas_owner(cx),
 		target = upper_right(layout.root), dir = "right", ratio = saved_width(), focus = false,
 		view = Sidebar.view(mode, if mode == "history" then History.view(rows)
 			elseif mode == "todo" then ui.text("Reading OMP checklist…")
@@ -235,16 +253,20 @@ end
 Sidebar.on_refresh(render)
 
 local function toggle(cx: Cx)
-	if tern.kv.get("enabled") == true then
+	local next_enabled = not is_enabled(cx)
+	tern.kv.set(visibility_key :: string, next_enabled)
+	enabled = next_enabled
+	if not enabled then
 		Sidebar.revision += 1
 		scope = ""
 		Sidebar.clear_project()
 		remember_width(cx)
-		tern.kv.set("enabled", false)
 		History.state = History.new(0)
 		poll_view(nil)
+		local window = canvas_owner(cx)
 		for _, canvas in cx.canvas:list() do
-			if canvas.owner == OWNER then
+			local legacy = (not canvas.about or canvas.about == "") and Sidebar.shown and Sidebar.shown.pane == canvas.pane
+			if canvas.owner == OWNER and (canvas.about == window or legacy) then
 				local tab = cx.session:tab_of(canvas.pane)
 				local docked = if tab then Scratch.docked(cx, tab, canvas.pane) else nil
 				if docked then Scratch.close(cx, docked) end
@@ -258,7 +280,6 @@ local function toggle(cx: Cx)
 		table.clear(mounted)
 		table.clear(Scratch.by_tab)
 	else
-		tern.kv.set("enabled", true)
 		Sidebar.refresh(cx)
 	end
 	tern.chrome.refresh()
@@ -279,7 +300,7 @@ local function show_view(cx: Cx, mode: string)
 		Sidebar.refocus(cx, tab)
 	end
 	mounted[tab] = nil
-	if tern.kv.get("enabled") ~= true then toggle(cx) else Sidebar.refresh(cx) end
+	if not is_enabled(cx) then toggle(cx) else Sidebar.refresh(cx) end
 end
 
 for index, tab in Sidebar.VIEWS do
@@ -317,7 +338,6 @@ tern.chrome.widget("toggle", {
 	description = "Show or hide the right-hand OMP sidebar",
 	icon = "sidebar",
 	render = function(): WidgetView?
-		local enabled = tern.kv.get("enabled") == true
 		return {
 			text = "Sidebar",
 			title = if enabled then "Hide OMP sidebar" else "Show OMP sidebar",
@@ -475,6 +495,7 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		Sidebar.refresh(cx)
 	elseif Sidebar.selected[tab] == "servers" then
 		if event.act == "servers-refresh" then
+			Servers.invalidate_scripts()
 			Sidebar.refocus(cx, tab)
 			Sidebar.refresh(cx)
 			return true

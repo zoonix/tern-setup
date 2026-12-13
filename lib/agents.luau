@@ -145,6 +145,7 @@ end
 
 function M.view(cx: Cx): Node
 	local agents = M.live(cx)
+	Sidebar.clamp_page(#agents)
 	local children = { ui.node("row", { justify = "between", align = "center" }, {
 		ui.text(`Agents ({#agents})`), Sidebar.button("New agent", "new-agent", { icon = "plus" }),
 	}) }

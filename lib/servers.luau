@@ -10,9 +10,19 @@ type Managed = { pane: number, name: string, command: string, status: string, bu
 type Listener = { pid: number, port: number, command: string, birth: string, pane: number? }
 type Script = { id: string, name: string, command: string }
 type Flags = { [string]: boolean }
-type ServerData = { error: string?, root: string?, scripts: { Script }, listeners: { Listener }, managed: { Managed } }
+type Shell = { pid: number, birth: string }
+type ServerData = {
+	error: string?, root: string?, scripts: { Script }, warning: string?,
+	listeners: { Listener }, managed: { Managed }, shells: { [string]: Shell }?,
+}
+type Catalog = { root: string, due: number, scripts: { Script }, warning: string? }
 
 local scanning = false
+local catalog: Catalog? = nil
+
+function M.invalidate_scripts()
+	catalog = nil
+end
 
 M.state = nil :: { pane: number, target: number?, data: ServerData }?
 
@@ -77,6 +87,7 @@ function M.view(state: ServerData?): Node
 		add(ui.text(Sidebar.clip(state and state.error or "Looking for servers and scripts…", 512)))
 		return ui.col(children)
 	end
+	Sidebar.clamp_page(#state.listeners + #state.managed + #state.scripts)
 	add(ui.rule("Listening"))
 	if #state.listeners == 0 then add(ui.text("Nothing is listening from this project.")) end
 	local by_pane: { [number]: Managed }, started: Flags = {}, {}
@@ -119,8 +130,12 @@ function M.view(state: ServerData?): Node
 		if prefs.include[script.id] then count += 1 end
 	end
 	add(ui.rule("Scripts"))
-	if #state.scripts == 0 then add(ui.text("No package.json or composer.json scripts here."))
-	else add(Sidebar.button(`Start workspace ({count})`, "start-workspace", { disabled = count == 0 })) end
+	if state.warning then add(ui.text(Sidebar.clip(state.warning, 512))) end
+	if #state.scripts > 0 then
+		add(Sidebar.button(`Start workspace ({count})`, "start-workspace", { disabled = count == 0 }))
+	elseif not state.warning then
+		add(ui.text("No package.json or composer.json scripts here."))
+	end
 	for _, pinned in { true, false } do
 		for _, script in state.scripts do
 			local id = script.id
@@ -171,7 +186,35 @@ function M.scan(cx: Cx, sidebar: number, target: number?, update: Sidebar.Update
 			header.servers_due = tern.now() + 30000
 		end
 		M.state = { pane = sidebar, target = target, data = result }
-		update(current, M.view(result))
+		local root = result.root
+		if not root then update(current, M.view(result)); return end
+
+		local cached = catalog
+		local now = tern.now()
+		if cached and cached.root == root then
+			result.scripts, result.warning = cached.scripts, cached.warning
+			update(current, M.view(result))
+			if now < cached.due then return end
+		else
+			result.scripts, result.warning = {}, "Looking for scripts…"
+			update(current, M.view(result))
+		end
+
+		-- Keep listener controls live while workspaces are being traversed.
+		local fresh: Catalog = { root = root, due = now + 30000, scripts = result.scripts, warning = result.warning }
+		catalog = fresh
+		local function discovered(latest: Cx, value: any)
+			if catalog ~= fresh then return end
+			fresh.scripts = if value and value.scripts then value.scripts else {}
+			fresh.warning = if value then value.warning or value.error else "Could not read project scripts."
+			local active = M.state
+			if request ~= Sidebar.revision or not active or active.data.root ~= root then return end
+			active.data.scripts, active.data.warning = fresh.scripts, fresh.warning
+			update(latest, M.view(active.data))
+		end
+		if not Sidebar.local_helper({ "/usr/bin/python3", "servers.py", root, "scripts" }, "", discovered) then
+			discovered(current, nil)
+		end
 	end
 	local cwd = Sidebar.local_cwd(cx, target)
 	if not cwd then
@@ -182,11 +225,12 @@ function M.scan(cx: Cx, sidebar: number, target: number?, update: Sidebar.Update
 	if not state or state.pane ~= sidebar or state.target ~= target then
 		update(cx, M.view())
 	end
-	local owned: { [string]: { number } } = {}
+	local owned: { [string]: { [string]: Shell | boolean } } = {}
+	local shells = if state then state.data.shells else nil
 	for id, record in managed_panes(cx) do
 		local panes = owned[record.root]
 		if not panes then panes = {}; owned[record.root] = panes end
-		table.insert(panes, tonumber(id) :: number)
+		panes[id] = (shells and shells[id]) or false
 	end
 	scanning = true
 	if not Sidebar.local_helper({ "/usr/bin/python3", "servers.py", cwd, "scan" }, tern.json.encode(owned), show) then
