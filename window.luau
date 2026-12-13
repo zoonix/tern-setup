@@ -154,7 +154,7 @@ local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, 
 	elseif mode == "scratch" then
 		Scratch.show(cx, sidebar, tab, agent, target, update)
 	elseif mode == "changes" then
-		Changes.scan(cx, sidebar, target, update)
+		Changes.scan(cx, sidebar, target, update, agent)
 	else
 		Servers.scan(cx, sidebar, target, update)
 	end
@@ -401,7 +401,8 @@ tern.on("focus", function(event: { pane: number, tab: number }, cx: Cx)
 	Sidebar.schedule()
 end)
 for _, name in { "agent_state", "agent_finished", "cwd", "command_finished" } do
-	tern.on(name, function(event: { pane: number, result: string? }, cx: Cx)
+	tern.on(name, function(event: AgentStateEvent | AgentFinishedEvent | { pane: number }, cx: Cx)
+		if name == "agent_state" then Changes.agent_state(cx, event :: AgentStateEvent) end
 		if name == "agent_state" or name == "agent_finished" then
 			Agents.update_attention(cx, if name == "agent_finished" then event :: AgentFinishedEvent else nil)
 		end
@@ -418,6 +419,7 @@ end
 tern.on("pane_closed", function(event: { pane: number }, cx: Cx)
 	if Agents.waiting_count > 0 then Agents.update_attention(cx) end
 	Servers.pane_closed(event.pane)
+	Changes.forget(event.pane)
 	Sidebar.schedule()
 end)
 tern.on("tab_closed", function(event: { tab: number })

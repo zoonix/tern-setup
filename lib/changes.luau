@@ -10,8 +10,54 @@ local changes_request = 0
 
 type Change = { path: string, staged: boolean }
 type Preview = { row: Change, patch: string?, error: string?, loading: boolean? }
-type Changes = { pane: number, root: string, status: GitStatus, rows: { Change }, preview: Preview? }
+type Fingerprints = { [string]: string }
+type Baseline = { pane: number, root: string?, files: Fingerprints?, pending: boolean, filter: string }
+type Changes = { pane: number, root: string, status: GitStatus, rows: { Change }, preview: Preview?, baseline: Baseline? }
 M.state = nil :: Changes?
+
+local baselines: { [number]: Baseline } = {}
+
+local function snapshot(cx: Cx, cwd: string, done: (Cx, any) -> ())
+	if not Sidebar.local_helper({ "/usr/bin/python3", "baseline.py", cwd }, "", done) then done(cx, nil) end
+end
+
+function M.agent_state(cx: Cx, event: AgentStateEvent)
+	local pane = event.pane
+	if event.new == "exited" then baselines[pane] = nil; return end
+	if event.new ~= "working" or event.old == "working" then return end
+	if event.old == "waiting_input" and baselines[pane] then return end
+	baselines[pane] = nil
+	local cwd = Sidebar.local_cwd(cx, pane)
+	if not cwd then return end
+	local baseline: Baseline = { pane = pane, pending = true, filter = "all" }
+	baselines[pane] = baseline
+	snapshot(cx, cwd, function(_, result)
+		if baselines[pane] ~= baseline then return end
+		baseline.pending = false
+		if result then baseline.root, baseline.files = result.root, result.files end
+		if Sidebar.shown and Sidebar.selected[Sidebar.shown.tab] == "changes" then Sidebar.schedule() end
+	end)
+end
+
+function M.forget(pane: number)
+	baselines[pane] = nil
+end
+
+local function filtered(status: GitStatus, before: Fingerprints, now: Fingerprints?): GitStatus
+	local function select_files(files: { GitFile }): { GitFile }
+		local selected = {}
+		for _, file in files do
+			local path = file.path
+			local old = file.old_path
+			local existing = before[path] or (type(old) == "string" and before[old])
+			if (not now and existing) or (now and (not before[path] or now[path] ~= before[path])) then
+				table.insert(selected, file)
+			end
+		end
+		return selected
+	end
+	return { staged = select_files(status.staged), unstaged = select_files(status.unstaged), conflicts = select_files(status.conflicts) }
+end
 
 local CHANGE_TONES = { added = "success", deleted = "error", modified = "info" }
 
@@ -45,7 +91,7 @@ function M.patch_view(preview: Preview): Node
 	return ui.col(children)
 end
 
-function M.view(status: GitStatus, preview: Preview?): (Node, { Change })
+function M.view(status: GitStatus, preview: Preview?, baseline: Baseline?): (Node, { Change })
 	Sidebar.clamp_page(#status.conflicts + #status.staged + #status.unstaged)
 	local rows: { Change } = {}
 	local children = {}
@@ -89,7 +135,24 @@ function M.view(status: GitStatus, preview: Preview?): (Node, { Change })
 	section("Staged", status.staged, true)
 	section("Changes", status.unstaged, false)
 	if total == 0 then
-		return ui.node("empty", { icon = "check", title = "No changes", text = "The working tree is clean." }), rows
+		local filtered_view = baseline and baseline.filter ~= "all"
+		table.insert(children, ui.node("empty", { icon = "check", title = "No changes",
+			text = if filtered_view then "No current changes match this filter." else "The working tree is clean." }))
+	end
+	if baseline then
+		if baseline.files then
+			local controls = {}
+			for _, choice in { { "all", "All changes" }, { "since", "Since turn" }, { "before", "Already modified" } } do
+				table.insert(controls, Sidebar.button(choice[2], "baseline-" .. choice[1], { on = baseline.filter == choice[1] }))
+			end
+			local note = if baseline.filter == "since" then "Changed since turn started · includes concurrent edits"
+				elseif baseline.filter == "before" then "Already modified before the turn" else "Latest turn"
+			table.insert(children, 1, ui.node("text", { tone = "muted", text = `{note} · pane #{baseline.pane}` }))
+			table.insert(children, 1, ui.node("row", { wrap = true, gap = "xs" }, controls))
+		else
+			table.insert(children, 1, ui.node("text", { tone = "muted",
+				text = if baseline.pending then "Capturing turn baseline…" else "Turn baseline unavailable. Showing all changes." }))
+		end
 	end
 	table.insert(children, 1, ui.node("row", { justify = "between", align = "center" }, {
 		ui.text(if total == 1 then "1 change" else `{total} changes`),
@@ -100,7 +163,7 @@ function M.view(status: GitStatus, preview: Preview?): (Node, { Change })
 end
 
 local function draw_changes(cx: Cx, state: Changes)
-	local body, rows = M.view(state.status, state.preview)
+	local body, rows = M.view(state.status, state.preview, state.baseline)
 	state.rows = rows
 	cx.canvas:set(state.pane, { view = Sidebar.view("changes", body) })
 end
@@ -119,7 +182,7 @@ local function load_patch(cx: Cx, state: Changes, preview: Preview)
 	end)
 end
 
-function M.scan(cx: Cx, sidebar: number, target: number?, update: Sidebar.Update)
+function M.scan(cx: Cx, sidebar: number, target: number?, update: Sidebar.Update, agent: AgentBlock?)
 	changes_request += 1
 	local serial = changes_request
 	local request = Sidebar.revision
@@ -156,21 +219,42 @@ function M.scan(cx: Cx, sidebar: number, target: number?, update: Sidebar.Update
 				update(latest, ui.node("empty", { icon = "diff", title = "Could not read changes", text = err, tone = "error" }))
 				return
 			end
-			local previous = M.state
-			local preview = if previous and previous.root == root and previous.pane == sidebar then previous.preview else nil
-			local body, rows = M.view(status, preview)
-			local state: Changes = { pane = sidebar, root = root, status = status, rows = rows }
-			M.state = state
-			update(latest, body)
-			if preview then
-				for _, row in rows do
-					if same_change(row, preview.row) then
-						state.preview = preview
-						load_patch(latest, state, preview)
-						break
+			local pane = if agent then agent.pane else target
+			local baseline: Baseline? = baselines[pane]
+			if baseline and baseline.root and baseline.root ~= root then baseline = nil end
+			local function show(current: Cx, visible: GitStatus)
+				local previous = M.state
+				local preview = if previous and previous.root == root and previous.pane == sidebar then previous.preview else nil
+				local body, rows = M.view(visible, preview, baseline)
+				local state: Changes = { pane = sidebar, root = root, status = visible, rows = rows, baseline = baseline }
+				M.state = state
+				update(current, body)
+				if preview then
+					for _, row in rows do
+						if same_change(row, preview.row) then
+							state.preview = preview
+							load_patch(current, state, preview)
+							break
+						end
 					end
 				end
 			end
+			local before = baseline and baseline.files
+			if not baseline or not before or baseline.filter == "all" then show(latest, status); return end
+			if baseline.filter == "before" then show(latest, filtered(status, before, nil)); return end
+			if not next(before) then show(latest, status); return end
+			local active = baseline
+			snapshot(latest, root, function(current, result)
+				if request ~= Sidebar.revision or serial ~= changes_request or baselines[pane] ~= active
+					or Sidebar.local_cwd(current, target) ~= cwd then return end
+				if not result or result.root ~= root then
+					active.filter = "all"
+					current:toast("error", "Could not compare with the turn baseline. Showing all changes.")
+					show(current, status)
+					return
+				end
+				show(current, filtered(status, before, result.files))
+			end)
 		end)
 	end)
 end
@@ -210,6 +294,17 @@ end
 function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 	local state = M.state
 	if not state or state.pane ~= event.pane then return false end
+	local filter = event.act:match("^baseline%-(%a+)$")
+	if filter == "all" or filter == "since" or filter == "before" then
+		local baseline = state.baseline
+		if not baseline or not baseline.files or baselines[baseline.pane] ~= baseline then return false end
+		if filter == baseline.filter then return true end
+		baseline.filter = filter
+		Sidebar.offset = 0
+		M.state = nil
+		Sidebar.refresh(cx)
+		return true
+	end
 	if event.act == "open-git" then
 		cx.git:open(state.root):next(function(_pane, err, current)
 			if err and current then current:toast("error", "Could not open Git", err) end

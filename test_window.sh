@@ -528,6 +528,60 @@ do
     refresh()
     requests[loading + 1].callback('stale patch',nil,cx)
     assert(Changes.state.root == '/parent' and not Changes.state.preview and Sidebar.project.root == '/parent')
+    local helper, redraw = Sidebar.local_helper, Sidebar.refresh
+    local captures = {}
+    Sidebar.local_helper = function(argv, _, done)
+        table.insert(captures, done)
+        return true
+    end
+    local function start(pane, old)
+        events.agent_state({pane=pane,old=old or 'idle',new='working'},cx)
+    end
+    start(2)
+    assert(#captures == 0) -- remote
+    start(1)
+    start(1,'waiting_input')
+    assert(#captures == 1)
+    start(1)
+    captures[2](cx,{root='/one',files={both='old',existing='unchanged'}})
+    captures[1](cx,{root='/one',files={}})
+    refresh()
+    assert(not Changes.state.baseline) -- different repository
+    descriptor.root = '/one'
+    local current = {staged={{path='both',staged='modified'}}, conflicts={}, unstaged={
+        {path='existing',unstaged='modified'}, {path='both',unstaged='modified'}, {path='new',unstaged='untracked'}}}
+    Sidebar.refresh = function()
+        Changes.scan(cx,9,1,ignore,a)
+        pending(descriptor,nil,cx)
+        statusReply(current,nil,cx)
+    end
+    Sidebar.refresh()
+    local function filter(id)
+        assert(Changes.action(cx,1,{pane=9,act='baseline-' .. id}))
+    end
+    assert(#Changes.state.rows == 4)
+    filter('before')
+    assert(#Changes.state.rows == 3 and Changes.state.rows[2].path == 'existing')
+    filter('since')
+    captures[3](cx,{root='/one',files={both='edited',existing='unchanged',new='added'}})
+    local visible = Changes.state.rows
+    assert(#visible == 3 and visible[1].staged and visible[2].path == 'both' and visible[3].path == 'new')
+    Sidebar.refresh()
+    filter('all')
+    captures[4](cx,{root='/one',files={}})
+    assert(#Changes.state.rows == 4)
+    filter('since')
+    captures[5](cx,nil)
+    assert(#Changes.state.rows == 4 and Changes.state.baseline.filter == 'all' and toast == 'error')
+    start(1)
+    captures[6](cx,{root='/one',files={}})
+    Sidebar.refresh()
+    filter('since')
+    assert(#captures == 6 and #Changes.state.rows == 4)
+    Changes.forget(1)
+    Sidebar.refresh()
+    assert(not Changes.state.baseline)
+    Sidebar.local_helper, Sidebar.refresh = helper, redraw
     Sidebar.clear_project()
     Sidebar.roots, Sidebar.collapsed = originalRoots, false
 end

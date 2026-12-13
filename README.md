@@ -11,6 +11,8 @@ Select a view at the top:
   - Search and expanded messages reset when the latest eight messages change, including when a reply updates. Tern does not expose a conversation ID, so two conversations with identical recent messages look the same. History omits timestamps when multiple journal branches match.
 - **Todo** shows the selected OMP agent’s live todo list and progress. **Add** appends an item and the box beside an open item marks it done; both run OMP’s own `/todo` command in that session, so send or clear a draft in its prompt first. Complete ambiguous or whitespace-padded tasks directly in OMP.
 - **Changes** lists conflicted, staged, and unstaged files. Click **Diff** for an inline preview, **Hide** to collapse it, or the filename to open the editor. A partially staged file has separate staged and working-tree previews. **Copy patch** copies the full returned patch even when the preview is shortened. **Ask OMP** sends a review request immediately and focuses the selected agent. It asks OMP to inspect that file’s current staged or unstaged changes without editing, even if the preview is shortened. The agent must be idle, in the same local project, with an empty prompt. **Open Git** opens Tern’s Git block. The list and expanded diff refresh while Changes is selected.
+  - When a local agent starts working, the sidebar records fingerprints of dirty files in memory. For the selected agent’s latest turn in the same repository, **All changes** shows the whole list, **Since turn** shows new or changed files, and **Already modified** shows files that were dirty at the start. Files edited again can appear in both filters. Resuming after a request for input keeps the baseline.
+  - These are filters on current Git changes, not an edit history. Concurrent edits count, and files that are clean again disappear. **Diff** and **Ask OMP** still use the full staged or unstaged file diff. Capture runs asynchronously and can miss edits made before it finishes. It requires `/usr/bin/python3` and Git. Reloading clears the baselines.
 - **Servers** lists local TCP listeners and project scripts. **Open** opens localhost and **Stop** rechecks the listener before sending `SIGTERM`. **Search** filters scripts. Click a package to collapse or expand it. **Pin** moves a script to Favorites. **Start** runs one script in a dedicated terminal.
   - Choose **Edit selection**, check the scripts you want, then click **Done**. Review the selection before clicking **Start workspace**. Pins and selections are saved separately per project. Nothing starts automatically. Busy managed terminals are skipped.
   - Listeners refresh every five seconds while Servers is open. Scripts refresh separately every 30 seconds. Click **Refresh** to pick up a manifest change immediately. A broken manifest shows a warning without hiding running servers or scripts from other readable packages.
@@ -92,7 +94,7 @@ Check the Lua against the API your Tern ships, and run the helper tests. [`luau-
 ```sh
 tern plugin types .
 luau-lsp analyze --platform=standard --definitions=@tern=tern.d.luau window.luau lib/*.luau
-python3 -m unittest test_servers test_prompt_times
+python3 -m unittest test_servers test_prompt_times test_baseline
 ./test_window.sh  # requires the standalone luau interpreter
 ```
 
