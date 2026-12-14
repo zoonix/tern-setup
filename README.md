@@ -110,13 +110,15 @@ Scripts come from `composer.json`, `package.json` and packages declared in `work
 
 ### Project backlog
 
-Use [Tern Board](https://docs.stencil.so/tern/guide/blocks.html#board-blocks) for project tasks. Focus a project terminal and run **New board block** (⌥⌘K). Tern saves cards to a project Markdown file such as `TODO.md`. **Scratch → Boards** opens an existing project board. Board changes are separate from the selected agent’s live OMP Todo.
+Use [Tern Board](https://docs.stencil.so/tern/guide/blocks.html#board-blocks) for project tasks. From a project terminal, press **⌥⌘K** (**New board block**) to open the project’s existing board, usually `TODO.md`. “New” refers to the pane. If there’s no task file yet, Tern creates it when you make the first change.
+
+To open a different Markdown file as a board, use **Open board…** or choose a discovered project board under **Scratch → Boards**. Board changes are separate from the selected agent’s live OMP Todo.
 
 ### Scratch
 
 Scratch is a private project notepad. Existing notes and checkboxes stay in the pad; **Archived** opens an existing archive. To move a task to a board, copy it manually. Nothing copies private notes into the checkout.
 
-**Run next Scratch task** still sends the first unchecked item in the private pad to the selected OMP session in the same project, without checking it off. If Tern reports a disk conflict, use **Compare** in the editor before choosing which version to keep.
+**Run next Scratch task** sends the first unchecked item in the private pad to the selected OMP session in the same project, without checking it off. If Tern reports a disk conflict, use **Compare** in the editor before choosing which version to keep.
 
 Switching away or hiding the sidebar saves and closes the editor. If the save fails or more edits arrive during the save, the editor stays open. Files may follow the editor into Tern’s data folder. Focus your terminal to return to the project.
 
@@ -167,7 +169,8 @@ Check the Luau code against the API your Tern ships and run the regression tests
 ```sh
 tern plugin types .
 luau-lsp analyze --platform=standard --definitions=@tern=tern.d.luau window.luau lib/*.luau
-python3 -m unittest test_servers test_prompt_times test_sessions test_baseline test_repo_context
+/usr/bin/python3 -m unittest test_servers test_prompt_times test_sessions \
+  test_baseline test_repo_context
 ./test_window.sh  # requires the standalone luau interpreter
 ```
 

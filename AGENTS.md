@@ -11,20 +11,21 @@ This repository contains a window-only [Tern](https://docs.stencil.so/tern/) plu
 | `lib/sidebar.luau` | Project and host resolution, header, navigation, pagination and helper processes |
 | `lib/commands.luau` | Palette actions that operate on the current session or project |
 | `lib/agents.luau` | Agent selection, attention counts, completion inbox, session dock and prompt delivery |
-| `lib/history.luau`, `prompt-times.py` | Transcript search and reuse, local journal timestamps and their index |
+| `lib/history.luau`, `prompt-times.py`, `sessions.py` | Transcript search and reuse, journal timestamps and saved session discovery |
 | `lib/todo.luau` | Live OMP checklist and `/todo` commands |
-| `lib/scratch.luau` | Project notes, editor lifecycle, task exchange and archive recovery |
-| `lib/changes.luau`, `baseline.py` | Git status, inline patches, review requests and turn fingerprints |
+| `lib/scratch.luau` | Private project notes, editor lifecycle, existing archives and the native Board picker |
+| `lib/changes.luau`, `lib/review.luau`, `baseline.py`, `repo_context.py` | Git status, inline patches, review feedback, turn fingerprints, PR status and worktrees |
 | `lib/servers.luau`, `servers.py` | Listener discovery, workspace scripts, managed terminals and process validation |
 
-Keep Luau modules in strict mode. Use Tern’s native canvas, editor and Git APIs where they cover the operation. Check signatures in the installed SDK’s `tern.d.luau`; regenerate it with `tern plugin types .` when missing or after upgrading Tern. Don’t edit or commit the generated file.
+Keep Luau modules in strict mode. Use Tern’s native canvas, editor, Board and Git APIs where they cover the operation. Check signatures in the installed SDK’s `tern.d.luau`; regenerate it with `tern plugin types .` when missing or after upgrading Tern. Don’t edit or commit the generated file.
 
 ## Invariants
 
 - **Resolve the right target.** The selected OMP session and the last workspace terminal can differ. Use `Agents.source` for the session and `Sidebar.workspace_pane` for the workspace. Check `Sidebar.local_cwd` before passing a path to a local helper. A remote path can look like a local one.
 - **Recheck after asynchronous work.** Use the fresh callback context. Discard replies for a superseded request, closed pane or changed project. Before a side effect, verify the identity and version of the item the user saw. A row number or PID alone can point to a different target after refresh.
 - **Protect user input.** Use `Agents.paste_prompts` for prompt delivery. Preserve drafts and distinguish reuse from sending. Never type into a busy or user-controlled server shell. Starting a script requires an explicit action. Revalidate a listener before sending a signal.
-- **Protect notes and history.** Save Scratch before closing its editor. Archive checked items before removing them and preserve retry behavior. Keep private notes under plugin data, not in the checkout. Keep reply previews and turn baselines in memory. Don’t log prompts, patches or terminal contents.
+- **Separate backlogs from agent plans.** Use Tern Board for project tasks and OMP Todo for the selected agent’s live checklist. Don’t duplicate project task management in Scratch or sync private notes into a board.
+- **Protect notes and history.** Save Scratch before closing its editor. Keep private notes and existing archives under plugin data, not in the checkout. Keep reply previews and turn baselines in memory. Don’t log prompts, patches or terminal contents.
 - **Keep comparisons honest.** Git baselines filter current dirty paths, not authorship. Preserve the distinction between staged and unstaged patches. Neither capture nor review should mutate Git state.
 - **Bound rendering.** Use `Sidebar.clip` and the shared pagination helpers for long or repeated content. Keep the full source available for copy and review. Give repeated controls target-specific accessible labels. Preserve existing command IDs and shortcuts.
 
@@ -34,7 +35,7 @@ Run checks from the repository root. See [development setup](README.md#develop) 
 
 - Luau: `luau-lsp analyze --platform=standard --definitions=@tern=tern.d.luau window.luau lib/*.luau`.
 - Window behavior: `./test_window.sh` uses the standalone `luau` interpreter. If you add a module, include it in the fixture’s module list before its dependents. Cover stale callbacks and target changes for actions that send, save, launch or stop anything.
-- Python helpers: run the matching module with `/usr/bin/python3 -m unittest test_baseline`, `test_servers` or `test_prompt_times`. Use temporary repositories and synthetic session data.
+- Python helpers: run `/usr/bin/python3 -m unittest` with the matching module: `test_baseline`, `test_prompt_times`, `test_repo_context`, `test_servers` or `test_sessions`. Use temporary repositories and synthetic session data.
 - UI: exercise the changed flow in an isolated Tern window. Check narrow and wide layouts, switching tabs and returning focus to the intended pane. The Luau fixture can’t verify native rendering or shell timing.
 
 Update the README when commands, settings, storage or visible behavior change. Report which checks ran and any live behavior you couldn’t exercise.
