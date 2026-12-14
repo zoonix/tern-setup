@@ -38,8 +38,6 @@ done
 cat window.luau >> "$file"
 printf '\n' >> "$file"
 cat >> "$file" <<'LUA'
-local pad = Scratch.scan('```md\n- [ ] example\n- [x] example\n```\n- [ ] real\r\n- [X] finished')
-assert(#pad.open == 1 and pad.open[1].label == 'real' and pad.count == 1 and pad.done[6])
 assert(Todo.quoted('say "hello" \\ path') == '"say \\"hello\\" \\\\ path"')
 assert(Scratch.path('/repo') ~= '/repo/scratch.md')
 Sidebar.selected[1] = 'todo'; Sidebar.save_view(1)
@@ -181,17 +179,6 @@ do
     assert(closed)
     cx.session.pane, cx.session.read, cx.layout.close = pane, inspect, close
 end
-local state = {root='/one', sidebar=9, tasks=true, version=0}
-Scratch.by_tab[1] = state; Sidebar.selected[1] = 'scratch'
-Scratch.set_text(state, '- [ ] first')
-Scratch.edit(cx, 1, state, 'scratch-check-' .. state.version .. '-1')
-read('external change', nil, cx)
-assert(state.text == 'external change' and not appended)
-Scratch.edit(cx, 1, state, 'scratch-append', '- [ ] second')
-read('new typing', nil, cx)
-assert(appended[1] == Scratch.path('/one') and appended[2] == '\n- [ ] second\n')
-Scratch.read(cx, 1, state); Scratch.by_tab[1] = nil
-read('stale', nil, cx); assert(state.text == 'new typing' .. appended[2])
 Todo.confirm_tasks(cx, a, {hello=false}); assert(toast == 'info')
 table.remove(timers)(cx); assert(toast == 'info')
 surface.main = {k='checklist',p={phases={{items={{text='Hello',status='pending'}}}}}}
@@ -432,7 +419,7 @@ do
     assert(#review.comments == 0)
     cx.pick, cx.prompt = pick, prompt
 end
-Sidebar.selected[1], Scratch.by_tab[1] = 'scratch', state
+Sidebar.selected[1] = 'todo'
 local phases = {{items={{text='Existing', status='active'}}}}
 surface.main = {k='row', c={{k='editor',p={text='',sendable=true}}, {k='checklist',p={phases=phases}}}}
 do
@@ -460,140 +447,6 @@ do
     assert(toast == 'success')
     phases[1].items = original
 end
-Scratch.set_text(state, '- [x] done\n- [ ] first\n- [ ] existing\n- [ ] last')
-Scratch.mark_matches(state, phases)
-assert(not state.scan.open[1].in_omp and state.scan.open[2].in_omp)
-Sidebar.offset = Sidebar.PAGE
-local taskRows = Scratch.view(state).c
-assert(Sidebar.offset == 0 and taskRows[3].c[1].p.actions.click == 'scratch-check-' .. state.version .. '-2')
-do
-    local note = state.text
-    local nextTask = taskRows[1].c[3].p.actions.click
-    sent = nil
-    click(nextTask)
-    read('- [ ] another window',nil,cx)
-    assert(not sent and state.scan.open[1].label == 'another window')
-    read = nil
-    click(nextTask)
-    assert(not read and not sent)
-    Scratch.set_text(state,note)
-end
-click('scratch-next-' .. state.version)
-read(state.text,nil,cx)
-assert(sent[2]:find('first',1,true) and #state.scan.open == 3)
-click('scratch-select')
-click('scratch-pick-' .. state.version .. '-3')
-click('scratch-pick-' .. state.version .. '-4')
-do
-    sent, Sidebar.roots['/one'] = nil, nil
-    click('scratch-selected')
-    click('scratch-pick-' .. state.version .. '-2')
-    resolve({root='/one'}, nil, cx)
-    assert(not sent)
-    local checklist, pick, confirm = surface.main.c[2], cx.pick, nil
-    surface.main.c[2] = nil
-    cx.pick = function() return {next=function(_, callback) confirm=callback end} end
-    click('scratch-selected-' .. state.version)
-    read(state.text,nil,cx)
-    click('scratch-pick-' .. state.version .. '-2')
-    confirm({send=true}, nil, cx)
-    assert(not sent)
-    surface.main.c[2], cx.pick = checklist, pick
-end
-click('scratch-selected-' .. state.version)
-read(state.text,nil,cx)
-assert(sent[2]:find('/todo append Scratch \"last\"',1,true) and not sent[2]:find('first') and not sent[2]:find('existing'))
-click('scratch-select')
-click('scratch-pick-' .. state.version .. '-2')
-Scratch.set_text(state, '- [ ] replacement')
-sent = nil
-click('scratch-selected')
-assert(not sent)
-state.tasks, state.picks = false, nil
-local note = 'notes\n- [x] finished\n```\n- [x] example\n```\n- [ ] first'
-Scratch.set_text(state, note)
-local edit, edited
-cx.docs.edit = function(_, path, spec)
-    assert(path == Scratch.path('/one'))
-    edit = spec
-    return {next=function(_, callback) edited=callback end}
-end
-do
-    local layout, pane, inspect = cx.session.layout, cx.session.pane, cx.session.read
-    local editor = {kind='file',path=Scratch.path('/other')}
-    cx.session.layout = function() return {root={split='down',{pane=9},{pane=7}}} end
-    cx.session.pane = function(_, id) if id == 7 then return editor end; return pane(cx,id) end
-    cx.session.read = function() return {kind='file',caret={line=1}} end
-    read = nil
-    click('scratch-convert')
-    assert(not read and not edit)
-    editor.path = Scratch.path('/one')
-    appended, read = nil, nil
-    click('scratch-archive-' .. state.version)
-    saved(false,'changed on disk',cx)
-    assert(not read and not appended and not edit and not state.busy)
-    click('scratch-clear-' .. state.version)
-    saved(true,nil,cx)
-    read(note .. '\n- [x] new',nil,cx)
-    assert(not edit and not state.busy)
-    local stale = state.version
-    Scratch.set_text(state,note)
-    saved = nil
-    click('scratch-clear-' .. stale)
-    assert(not saved and not edit)
-    click('scratch-convert')
-    Scratch.by_tab[1] = nil
-    read(note,nil,cx)
-    assert(not edit and not state.busy)
-    Scratch.by_tab[1] = state
-    cx.session.layout, cx.session.pane, cx.session.read = layout, pane, inspect
-end
-do
-    local archive = 'previous'
-    local function archiveNote()
-        appended, saved, edit = nil, nil, nil
-        click('scratch-archive-' .. state.version)
-        read(note, nil, cx)
-        read(archive, nil, cx)
-        if appended then
-            assert(appended[1] == Scratch.path('/one', true))
-            archive ..= appended[2]
-        end
-    end
-    archiveNote()
-    assert(archive == 'previous\n- [x] finished\n')
-    saved(false, 'full', cx)
-    assert(not edit and state.text == note)
-    read(note, nil, cx)
-    archiveNote()
-    assert(not appended)
-    saved(true, nil, cx)
-    read(note, nil, cx)
-    assert(edit.find == note and edit.replace == 'notes\n```\n- [x] example\n```\n- [ ] first')
-    edited(nil, 'source changed', cx)
-    note = 'new notes\n' .. note
-    read(note, nil, cx)
-    archiveNote()
-    assert(not appended)
-    saved(true, nil, cx)
-    note ..= '\n- [x] finished'
-    read(note, nil, cx)
-    assert(not edit and state.text == note)
-    archiveNote()
-    assert(archive == 'previous\n- [x] finished\n- [x] finished\n')
-    saved(true, nil, cx)
-    read(note, nil, cx)
-    assert(edit.find == note and edit.replace == 'new notes\nnotes\n```\n- [x] example\n```\n- [ ] first\n')
-    edited({}, nil, cx)
-    saved(false,'changed on disk',cx)
-    Scratch.set_text(state,note)
-    archiveNote()
-    assert(not appended)
-    saved(true,nil,cx)
-    read(note,nil,cx)
-    edited({},nil,cx)
-    saved(true,nil,cx)
-end
 Sidebar.selected[1] = 'history'
 ui.md = ui.text
 tern.process = {run=function(_, _, callback)
@@ -601,11 +454,6 @@ tern.process = {run=function(_, _, callback)
 end}
 tern.fs = {exists=function() return true end}
 cx.agents.transcript = function() return {{role='user',text='plan\nthis'}} end
-cx.prompt = function(_, opts)
-    assert(opts.value == 'plan this')
-    return {next=function(_, callback) callback('edited task',nil,cx) end}
-end
-
 local function action(message, name)
     for _, item in message.p.actions do
         if item.act:find('history-' .. name .. '-', 1, true) == 1 then return item.act end
@@ -613,9 +461,9 @@ local function action(message, name)
     error('Missing action: ' .. name)
 end
 local prompt = History.view(History.read(cx, a)).c[2]
-click(action(prompt, 'task'))
+click(action(prompt, 'note'))
 read('notes', nil, cx)
-assert(appended[1] == Scratch.path('/one') and appended[2] == '\n- [ ] edited task\n')
+assert(appended[1] == Scratch.path('/one') and appended[2] == '\n> **You**\n> plan\n> this\n')
 saved(true,nil,cx)
 assert(toast == 'success')
 sent = nil
@@ -680,7 +528,7 @@ click(action(rendered[3], 'copy'))
 assert(copied == long)
 click(action(rendered[3], 'note'))
 read('notes\n',nil,cx)
-assert(appended[2]:find('> - [ ] Find.Me', 1, true) and #Scratch.scan(appended[2]).open == 0)
+assert(appended[2]:find('> - [ ] Find.Me', 1, true))
 saved(true,nil,cx)
 click(action(rendered[3], 'expand'))
 local tail = rendered[2].c[1]
@@ -742,16 +590,50 @@ do
     assert(not History.state.results and rendered[2].c[1] == 'another session')
 end
 Sidebar.refresh = old_refresh
-local opened
-cx.board = {boards=function() return {next=function(_, callback)
-    callback({{path='/one/TODO.md'}, {path='/one-other/TODO.md'}},nil,cx)
-end} end, open=function(_, path) opened=path end}
-cx.pick = function(_, opts)
-    assert(#opts.items == 1)
-    return {next=function(_, callback) callback(opts.items[1],nil,cx) end}
+do
+    local board, pick, open = cx.board, cx.pick, cx.docs.open
+    local state = {root='/one', sidebar=9, text=''}
+    Sidebar.selected[1], Scratch.by_tab[1] = 'scratch', state
+    local list, choose, opened
+    cx.board = {
+        boards=function() return {next=function(_, callback) list=callback end} end,
+        open=function(_, path) opened=path end,
+    }
+    cx.pick = function(_, opts)
+        assert(#opts.items == 1)
+        return {next=function(_, callback) choose=function() callback(opts.items[1],nil,cx) end end}
+    end
+    local boards = {{path='/one/TODO.md'}, {path='/one-other/TODO.md'}}
+    click('scratch-boards')
+    list({boards[2]},nil,cx)
+    assert(not choose and errorText == 'No project boards found')
+    click('scratch-boards')
+    list(boards,nil,cx)
+    Scratch.by_tab[1] = {root='/other', sidebar=9}
+    choose()
+    assert(not opened)
+    Scratch.by_tab[1] = state
+    click('scratch-boards')
+    list(boards,nil,cx)
+    choose()
+    assert(opened == '/one/TODO.md')
+
+    cx.docs.open = function(_, path) opened=path end
+    click('scratch-show-archive')
+    assert(opened == Scratch.path('/one', true))
+    appended = nil
+    click('scratch-import')
+    read('source note',nil,cx)
+    read('new private typing',nil,cx)
+    assert(not appended)
+    click('scratch-import')
+    read('source note',nil,cx)
+    read('',nil,cx)
+    assert(appended[1] == Scratch.path('/one') and appended[2] == 'source note')
+    saved(true,nil,cx)
+    cx.board, cx.pick, cx.docs.open = board, pick, open
+    Sidebar.selected[1], Scratch.by_tab[1] = 'history', nil
 end
-Scratch.project_boards(cx, '/one')
-assert(opened == '/one/TODO.md')
 local adds, dels = Sidebar.line_totals({staged={{staged_stat={3,1}}}, unstaged={{unstaged_stat={2,4}}, {}}})
 assert(adds == 5 and dels == 5)
 local pending
@@ -903,7 +785,7 @@ assert(not read)
 commands['quick-add'](cx)
 answer('  check keyboard shortcuts  ',nil,cx)
 read('existing note',nil,cx)
-assert(appended[1] == Scratch.path('/one') and appended[2] == '\n- [ ] check keyboard shortcuts\n')
+assert(appended[1] == Scratch.path('/one') and appended[2] == '\ncheck keyboard shortcuts\n')
 saved(true,nil,cx)
 assert(not store['enabled:'])
 focused, answer = 2, nil
@@ -1001,9 +883,8 @@ do
     cx.prompt = function() return {next=function(_, cb) cb('finished', nil, cx) end} end
     commands['search-history'](cx)
     assert(openedMode == 'history' and History.state.results[1].text == 'finished')
-    local scratch = {sidebar=9,root='/one',tasks=true,version=0}
+    local scratch = {sidebar=9,root='/one',text='- [x] done\n```\n- [ ] example\n```\n- [ ] next task'}
     Scratch.by_tab[1] = scratch
-    Scratch.set_text(scratch, '- [x] done\n- [ ] next task')
     sent = nil
     commands['run-next'](cx)
     assert(not sent and toast == 'info')
@@ -1027,7 +908,7 @@ do
     Sidebar.selected[1], copied = 'scratch', nil
     Sidebar.roots['/one'], pending = nil, nil
     commands['run-next'](cx)
-    Scratch.set_text(scratch, '- [ ] changed during lookup')
+    scratch.text = '- [ ] changed during lookup'
     pending({root='/one'},nil,cx)
     assert(not sent and toast == 'info')
     focused = 2 -- Stay in the original tab when the agent moves.

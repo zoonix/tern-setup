@@ -10,22 +10,20 @@ local queued = false
 M.revision = 0
 
 M.selected = {} :: { [number]: string }
-M.listing = {} :: { [number]: boolean }
 
 function M.load_view(tab: number)
 	if M.selected[tab] then return end
 	local id = tostring(tab)
 	local value = tern.kv.get("view:" .. id)
 	if value then
-		M.selected[tab], M.listing[tab] = value.mode, value.tasks
+		M.selected[tab] = value.mode
 	else
 		M.selected[tab] = (tern.kv.get("views") or {})[id] or "history"
-		M.listing[tab] = (tern.kv.get("task-lists") or {})[id]
 	end
 end
 
 function M.save_view(tab: number)
-	tern.kv.set("view:" .. tostring(tab), { mode = M.selected[tab], tasks = M.listing[tab] == true })
+	tern.kv.set("view:" .. tostring(tab), { mode = M.selected[tab] })
 end
 
 -- The entry point owns the render loop; views request a refresh without requiring it.

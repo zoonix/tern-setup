@@ -73,18 +73,6 @@ function M.task_key(text: string): string
 	return (text:gsub("%c", " "):match("^%s*(.-)%s*$") or ""):lower()
 end
 
-function M.omp_tasks(phases: { any }?): { [string]: boolean }
-	local have: { [string]: boolean } = {}
-	if phases then
-		for _, phase in phases do
-			for _, item in phase.items or {} do
-				if type(item.text) == "string" then have[M.task_key(item.text)] = true end
-			end
-		end
-	end
-	return have
-end
-
 function M.confirm_tasks(cx: Cx, agent: AgentBlock, expected: { [string]: boolean })
 	local pane = agent.pane
 	local deadline = tern.now() + 4000

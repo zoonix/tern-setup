@@ -113,21 +113,16 @@ function M.read(cx: Cx, agent: AgentBlock?): { Row }?
 	return rows
 end
 
-local function save_message(cx: Cx, agent: AgentBlock, message: HistoryMessage, task: boolean)
+local function save_message(cx: Cx, agent: AgentBlock, message: HistoryMessage)
 	local state = M.state
 	Sidebar.project_root(cx, agent.pane, function(current, root, reason)
 		if state ~= M.state then return end
 		if changed(current, state) then Sidebar.refresh(current); return end
 		if not root then current:toast("error", "Could not find the agent's project", reason); return end
-		if not task then
-			-- Quote every line so sample checklists never become actionable tasks.
-			local author = if message.prompt then "You" else "OMP"
-			local body = message.text:gsub("\r\n?", "\n"):gsub("\n", "\n> ")
-			Scratch.append(current, root, `> **{author}**\n> {body}`, "note")
-			return
-		end
-		local value = message.text:gsub("%s+", " "):match("^%s*(.-)%s*$")
-		Scratch.prompt_task(current, root, value)
+		-- Quote every line so sample checklists never become actionable tasks.
+		local author = if message.prompt then "You" else "OMP"
+		local body = message.text:gsub("\r\n?", "\n"):gsub("\n", "\n> ")
+		Scratch.append(current, root, `> **{author}**\n> {body}`)
 	end)
 end
 
@@ -142,7 +137,6 @@ local function history_message(message: HistoryMessage, time: any): Node
 	local actions = {
 		{ act = "history-copy-" .. id, icon = "copy", title = "Copy full text" .. target },
 		{ act = "history-note-" .. id, icon = "file", title = "Save as Scratch note" .. target },
-		{ act = "history-task-" .. id, icon = "plus", title = "Save as Scratch task" .. target },
 	}
 	if prompt then
 		table.insert(actions, { act = "history-reuse-" .. id, icon = "arrow-left", title = "Reuse in OMP without sending" .. target })
@@ -374,8 +368,8 @@ function M.action(cx: Cx, tab: number, act: string)
 		elseif action == "reuse" and message.prompt then
 			reuse(cx, agent, message.text)
 			return
-		elseif action == "task" or action == "note" then
-			save_message(cx, agent, message, action == "task")
+		elseif action == "note" then
+			save_message(cx, agent, message)
 			return
 		else return end
 	end

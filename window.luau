@@ -152,7 +152,7 @@ local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, 
 			view_key = key
 		end
 	elseif mode == "scratch" then
-		Scratch.show(cx, sidebar, tab, agent, target, update)
+		Scratch.show(cx, sidebar, tab, target, update)
 	elseif mode == "changes" then
 		Changes.scan(cx, sidebar, target, update, agent)
 	else
@@ -327,8 +327,8 @@ tern.command({
 	id = "next-waiting", title = "Next waiting agent", icon = "app-omp", keys = { "ctrl+cmd+j" }, run = Agents.next_waiting,
 })
 tern.command({
-	id = "quick-add", title = "Quick-add Scratch task", icon = "plus", keys = { "ctrl+cmd+a" },
-	run = function(cx: Cx) with_project(cx, Scratch.prompt_task) end,
+	id = "quick-add", title = "Quick-add Scratch note", icon = "plus", keys = { "ctrl+cmd+a" },
+	run = function(cx: Cx) with_project(cx, Scratch.prompt_note) end,
 })
 tern.chrome.widget("agents", {
 	name = "Agent attention",
@@ -426,7 +426,6 @@ tern.on("tab_closed", function(event: { tab: number })
 	mounted[event.tab] = nil
 	Agents.preferred[event.tab] = nil
 	Sidebar.selected[event.tab] = nil
-	Sidebar.listing[event.tab] = nil
 	tern.kv.set("view:" .. tostring(event.tab), nil)
 	Scratch.by_tab[event.tab] = nil
 	Sidebar.work[event.tab] = nil
@@ -447,10 +446,7 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		Sidebar.refresh_project(cx, header.sidebar, header.target, Sidebar.selected[tab] or "history")
 	elseif event.act == "page-prev" or event.act == "page-next" then
 		Sidebar.offset = math.max(0, Sidebar.offset + (if event.act == "page-next" then Sidebar.PAGE else -Sidebar.PAGE))
-		local state = Scratch.by_tab[tab]
-		if Sidebar.selected[tab] == "scratch" and state then
-			cx.canvas:set(event.pane, { view = Sidebar.view("scratch", Scratch.view(state)) })
-		elseif Sidebar.selected[tab] == "servers" and Servers.state then
+		if Sidebar.selected[tab] == "servers" and Servers.state then
 			cx.canvas:set(event.pane, { view = Sidebar.view("servers", Servers.view(Servers.state.data)) })
 		else
 			Sidebar.refresh(cx)

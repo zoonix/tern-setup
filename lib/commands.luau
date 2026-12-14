@@ -31,14 +31,11 @@ local function project_action(cx: Cx, tab: number, focused: number, mode: string
 	end
 	if mode == "scratch" then
 		local state = Scratch.by_tab[tab]
-		if not state or state.sidebar ~= pane or not state.scan or not state.scan.open[1] then
-			cx:toast("info", "No open Scratch task available.")
-			return
-		end
-		local version = state.version
+		if not state or state.sidebar ~= pane then cx:toast("info", "Wait for Scratch to open."); return end
+		local text = state.text
 		checked(state.root, function(current)
-			if Scratch.by_tab[tab] ~= state or state.version ~= version then current:toast("info", "Scratch changed. Try again."); return end
-			Scratch.action(current, tab, { pane = pane, owner = "omp-sidebar", node = "", act = "scratch-next" })
+			if Scratch.by_tab[tab] ~= state or state.text ~= text then current:toast("info", "Scratch changed. Try again."); return end
+			Scratch.run_next(current, tab, state)
 		end)
 	elseif mode == "changes" then
 		local state = Changes.state

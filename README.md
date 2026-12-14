@@ -60,7 +60,7 @@ History shows recent prompts, the last completed reply and available timestamps 
 
 Choose a conversation to focus its live pane or resume it in a new tab in its original folder. The sidebar won’t launch a second copy if OMP reports the session is in use or ownership can’t be verified. It reads local journals under `OMP_AGENT_DIR/sessions` when configured, otherwise `~/.omp/agent/sessions` and `~/.pi/agent/sessions`. The list isn’t saved.
 
-Hover over a message to read or copy the full text, save it as a quoted Scratch note, or use **+** to edit it into a task for the agent’s project. **Reuse** puts a prompt into an empty OMP draft without sending it.
+Hover over a message to read or copy the full text or save it as a quoted Scratch note. **Reuse** puts a prompt into an empty OMP draft without sending it.
 
 Search and expanded messages reset when any of the latest eight messages changes. Tern doesn’t expose a conversation ID, so conversations with identical recent messages can look the same. History omits timestamps when multiple journal branches match.
 
@@ -108,18 +108,15 @@ Pins and workspace selections are saved separately per project. Nothing starts a
 
 Scripts come from `composer.json`, `package.json` and packages declared in `workspaces` (an array or a `packages` object) or `pnpm-workspace.yaml`. Directory globs include `apps/*`, `packages/**` and `!**/test/**`. Discovery skips symlinked directories and `node_modules`. An explicit `packageManager` takes precedence over lockfiles. Packages inherit the project’s npm, pnpm, Yarn or Bun selection unless they specify their own.
 
+### Project backlog
+
+Use [Tern Board](https://docs.stencil.so/tern/guide/blocks.html#board-blocks) for project tasks. Focus a project terminal and run **New board block** (⌥⌘K). Tern saves cards to a project Markdown file such as `TODO.md`. **Scratch → Boards** opens an existing project board. Board changes are separate from the selected agent’s live OMP Todo.
+
 ### Scratch
 
-Start a line with `- [ ]` and a space, choose **Turn into task** on an existing line, or click **Add**. Enter continues a checklist. Enter on an empty checkbox returns to regular text.
+Scratch is a private project notepad. Existing notes and checkboxes stay in the pad; **Archived** opens an existing archive. To move a task to a board, copy it manually. Nothing copies private notes into the checkout.
 
-- **Open tasks** lists unchecked lines. Click a square to complete a task, its label to jump to the note, or the send icon to prompt OMP. **Run next** sends the first open task in document order. Sending doesn’t mark it done.
-- **To OMP** adds open tasks to OMP’s Scratch phase. Use **Select** first to send a subset. Editing the note resets the selection. An **OMP** badge marks a match on the visible checklist. **From OMP** imports unfinished todos. Both directions skip existing matches.
-- **Archive** saves checked lines to `archive.md` beside the pad before removing them. If removal fails, retry in the same window before reloading to avoid copying the batch twice. **Archived** opens that file. **Clear** removes checked lines without archiving. **Undo** reverses the last completion or clear until the note changes.
-- **Boards** opens Tern’s picker for project boards such as `TODO.md`, separate from the private pad.
-
-Scratch only exchanges tasks with an OMP session in the same local project. If OMP hides its checklist, **To OMP** asks before sending without duplicate checks. The sidebar confirms an update only when it appears on the checklist.
-
-Scratch rechecks the live note before sending tasks or removing checked lines. If another window changed it, review the refreshed list and try again. If Tern reports a disk conflict, use **Compare** in the editor before choosing which version to keep. Archive and Clear wait for the open pad to save first.
+**Run next Scratch task** still sends the first unchecked item in the private pad to the selected OMP session in the same project, without checking it off. If Tern reports a disk conflict, use **Compare** in the editor before choosing which version to keep.
 
 Switching away or hiding the sidebar saves and closes the editor. If the save fails or more edits arrive during the save, the editor stays open. Files may follow the editor into Tern’s data folder. Focus your terminal to return to the project.
 
@@ -133,7 +130,7 @@ Switching away or hiding the sidebar saves and closes the editor. If the save fa
 | ⌃⌘4 | Show OMP Servers | `plugin.omp-sidebar.servers` |
 | ⌃⌘5 | Show OMP Scratch | `plugin.omp-sidebar.scratch` |
 | ⌃⌘J | Next waiting agent | `plugin.omp-sidebar.next-waiting` |
-| ⌃⌘A | Quick-add Scratch task | `plugin.omp-sidebar.quick-add` |
+| ⌃⌘A | Quick-add Scratch note | `plugin.omp-sidebar.quick-add` |
 | — | Show agent control center | `plugin.omp-sidebar.agents` |
 | — | Show agent completion inbox | `plugin.omp-sidebar.inbox` |
 | — | Search OMP history | `plugin.omp-sidebar.search-history` |
@@ -143,7 +140,7 @@ Switching away or hiding the sidebar saves and closes the editor. If the save fa
 | — | Review current diff with OMP | `plugin.omp-sidebar.review-diff` |
 | — | Start workspace | `plugin.omp-sidebar.start-workspace` |
 
-Hold Control and Command together. View shortcuts open the sidebar if hidden. Quick-add appends a task to the local workspace project’s Scratch pad without switching views or sending anything to OMP. The prompt names the project. Press Enter to save or Escape to cancel.
+Hold Control and Command together. View shortcuts open the sidebar if hidden. Quick-add appends a note to the local workspace project’s Scratch pad without switching views or sending anything to OMP. The prompt names the project. Press Enter to save or Escape to cancel.
 
 From any view, search the selected session, copy its last completed reply, or reuse its latest prompt as an unsent draft. **Run next Scratch task**, **Review current diff with OMP** and **Start workspace** require Scratch, an expanded text diff in Changes, and Servers respectively. These actions send or launch immediately.
 
