@@ -316,12 +316,12 @@ for index, tab in Sidebar.VIEWS do
 		end,
 	})
 end
+local function show_inbox(cx: Cx)
+	Agents.inbox = true
+	show_view(cx, "agents")
+end
 tern.command({
-	id = "inbox", title = "Show agent completion inbox", icon = "app-omp",
-	run = function(cx: Cx)
-		Agents.inbox = true
-		show_view(cx, "agents")
-	end,
+	id = "inbox", title = "Show agent completion inbox", icon = "app-omp", run = show_inbox,
 })
 tern.command({
 	id = "next-waiting", title = "Next waiting agent", icon = "app-omp", keys = { "ctrl+cmd+j" }, run = Agents.next_waiting,
@@ -345,6 +345,24 @@ tern.chrome.widget("agents", {
 		return { text = "Agents", title = "Show agent control center", command = "plugin.omp-sidebar.agents" }
 	end,
 })
+
+tern.chrome.widget("inbox", {
+	name = "Inbox",
+	description = "Review the latest agent completions without opening the sidebar",
+	icon = "inbox",
+	render = Agents.inbox_widget,
+})
+tern.on("widget_action", function(event: WidgetActionEvent, cx: Cx): boolean
+	if event.widget ~= "inbox" then return false end
+	if event.row == "full" and event.act == "open" then
+		show_inbox(cx)
+	elseif event.act == "focus" or event.act == "read" or event.act == "dismiss" then
+		Agents.inbox_action(cx, `inbox-{event.act}-{event.row}`)
+	else
+		return false
+	end
+	return true
+end)
 
 tern.chrome.widget("toggle", {
 	name = TITLE,
@@ -417,7 +435,7 @@ for _, name in { "agent_state", "agent_finished", "cwd", "command_finished" } do
 	end)
 end
 tern.on("pane_closed", function(event: { pane: number }, cx: Cx)
-	if Agents.waiting_count > 0 then Agents.update_attention(cx) end
+	Agents.update_attention(cx)
 	Servers.pane_closed(event.pane)
 	Changes.forget(event.pane)
 	Sidebar.schedule()

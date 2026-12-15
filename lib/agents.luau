@@ -101,7 +101,9 @@ M.unread = 0
 M.inbox = false
 
 -- Keep reply previews in this window only. A pane can finish several turns.
-type Completion = { id: number, pane: number, project: string, failed: boolean, preview: string?, unread: boolean, at: number }
+type Completion = {
+	id: number, pane: number, project: string, failed: boolean, preview: string?, unread: boolean, at: number, live: boolean,
+}
 local completions: { Completion } = {}
 local serial = 0
 
@@ -117,12 +119,20 @@ end
 function M.update_attention(cx: Cx, finished: AgentFinishedEvent?)
 	local count = 0
 	local completed: AgentBlock? = nil
+	local live: { [number]: boolean }? = if #completions > 0 then {} else nil
 	for _, agent in cx.agents:list() do
 		if agent.state == "waiting_input" then count += 1 end
 		if finished and finished.pane == agent.pane then completed = agent end
+		if live and agent.state ~= "exited" then live[agent.pane] = true end
 	end
 	local changed = count ~= M.waiting_count
 	M.waiting_count = count
+	if live then
+		for _, item in completions do
+			local active = live[item.pane] == true
+			if item.live ~= active then item.live = active; changed = true end
+		end
+	end
 	if finished and (finished.result == "done" or finished.result == "failed") then
 		local cwd = if completed then completed.cwd else ""
 		local message = if completed then completed.last_message else nil
@@ -131,7 +141,7 @@ function M.update_attention(cx: Cx, finished: AgentFinishedEvent?)
 			id = serial, pane = finished.pane, at = tern.now(), failed = finished.result == "failed",
 			project = Sidebar.clip(cwd:match("[^/]+/?$") or "Agent", 36),
 			preview = if type(message) == "string" then (Sidebar.clip(message, 240):gsub("%s+", " ")) else nil,
-			unread = cx.session:focused() ~= finished.pane,
+			unread = cx.session:focused() ~= finished.pane, live = completed ~= nil and completed.state ~= "exited",
 		})
 		if #completions > 20 then table.remove(completions) end
 		refresh_count()
@@ -206,6 +216,27 @@ function M.inbox_action(cx: Cx, act: string)
 		end
 	end
 	Sidebar.refresh(cx)
+end
+
+function M.inbox_widget(): WidgetView
+	local card: { WidgetCardRow } = {}
+	for i = 1, math.min(3, #completions) do
+		local item = completions[i]
+		local actions: { WidgetCardButton } = {}
+		if item.live then table.insert(actions, { id = "focus", label = "Focus" }) end
+		if item.unread then table.insert(actions, { id = "read", label = "Mark read" }) end
+		table.insert(actions, { id = "dismiss", label = "Dismiss" })
+		local result = if item.failed then "Failed" else "Done"
+		local status = if item.unread then "New · " .. result else result
+		table.insert(card, { id = tostring(item.id), text = `{status} · {item.project}`, actions = actions,
+			tone = if item.failed then "error" else nil })
+		if item.preview and item.preview ~= "" then
+			table.insert(card, { text = Sidebar.clip(item.preview, 197), tone = "muted" })
+		end
+	end
+	if #card == 0 then table.insert(card, { text = "No completed turns yet." }) end
+	table.insert(card, { id = "full", text = `Inbox · {#completions} recent`, actions = {{ id = "open", label = "Open full inbox" }} })
+	return { text = if M.unread > 0 then `{M.unread} unread` else "Inbox", card = card }
 end
 
 local function inbox_view(agents: { AgentBlock }): Node

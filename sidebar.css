@@ -1,6 +1,7 @@
-/* Push the plugin's widgets to the right and keep adjacent widgets together. */
 #widgetbar .wg[data-plugin="omp-sidebar"] { margin-left: auto; }
-#widgetbar .wg[data-plugin="omp-sidebar"] + .wg[data-plugin="omp-sidebar"] { margin-left: 0; }
+/* Tern can insert a popover host between adjacent widgets. */
+#widgetbar .wg[data-plugin="omp-sidebar"] + .wg[data-plugin="omp-sidebar"],
+#widgetbar .wg[data-plugin="omp-sidebar"] + .wg-host + .wg[data-plugin="omp-sidebar"] { margin-left: 0; }
 .sf-row[data-role="omp-sidebar-line"] {
 	justify-content: space-between;
 }

@@ -34,6 +34,7 @@ Open **Edit widgets…** to add any of these controls:
 
 - **OMP Sidebar** toggles the pane. Place it last to keep it on the right. The header button hides the pane.
 - **Agent attention** cycles through waiting agents. If nobody is waiting, it opens the inbox when there are unread turns, otherwise the live overview.
+- **Inbox** shows the unread count. Click it for the three latest completions without opening the sidebar. You can **Focus** a live agent, **Mark read**, or **Dismiss** from the card. Choose **Open full inbox** for all retained turns and longer previews.
 - **Open in Zed**, **Open in VS Code** and **Open in GitHub Desktop** open the focused project’s Git root in the installed app. Zed and VS Code also accept a folder outside Git. Place these widgets before **OMP Sidebar** to group them, or use the **Open project in …** palette commands.
 
 ## Using the sidebar
