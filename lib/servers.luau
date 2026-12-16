@@ -7,14 +7,14 @@ local M = {}
 
 type Record = { root: string, name: string, command: string }
 type Managed = { pane: number, name: string, command: string, status: string, busy: boolean, output_shown: boolean, logs: string? }
-type Listener = { pid: number, port: number, command: string, birth: string, pane: number?, omp: boolean? }
+type Listener = { pid: number, port: number, address: string, command: string, birth: string, pane: number?, omp: boolean? }
 type Script = { id: string, path: string, name: string, command: string }
 type Flags = { [string]: boolean }
 type Shell = { pid: number, birth: string }
 type ServerData = {
 	error: string?, root: string?, scripts: { Script }, warning: string?,
 	listeners: { Listener }, managed: { Managed }, shells: { [string]: Shell }?,
-	selection: { Script }?, review_pages: number?,
+	selection: { Script }?, review_pages: number?, scan_key: string?,
 }
 type Catalog = { root: string, due: number, scripts: { Script }, warning: string? }
 
@@ -80,7 +80,7 @@ local function status(info: PaneInfo, pane: number, command: string): string
 end
 
 local function listener_id(root: string, server: Listener): string
-	return tern.sha256(`{root}\0{server.pid}:{server.port}:{server.birth}`)
+	return tern.sha256(`{root}\0{server.pid}:{server.address}:{server.port}:{server.birth}`)
 end
 
 local query = ""
@@ -117,7 +117,18 @@ local function summary(selection: { Script }): (string, boolean)
 	return names, false
 end
 
-local function review(children: { Node }, selection: { Script }): number
+local function workspace_id(root: string, selection: { Script }): string
+	local ids = { root }
+	for _, script in selection do table.insert(ids, script.id) end
+	return tern.sha256(table.concat(ids, "\0"))
+end
+
+local function workspace_button(root: string, selection: { Script }): Node
+	return Sidebar.button(`Start workspace ({#selection})`, "start-workspace=" .. workspace_id(root, selection),
+		{ disabled = #selection == 0 })
+end
+
+local function review(children: { Node }, root: string, selection: { Script }): number
 	table.insert(children, line({ ui.text(`Workspace ({#selection})`), Sidebar.button("Back", "servers-review") }))
 	-- Each page fits the canvas byte limit, even for unusually long commands.
 	local rows: { Script | string } = {}
@@ -141,9 +152,13 @@ local function review(children: { Node }, selection: { Script }): number
 	end
 	Sidebar.pagination(children, #rows)
 	if Sidebar.offset + Sidebar.PAGE >= #rows then
-		table.insert(children, Sidebar.button(`Start workspace ({#selection})`, "start-workspace"))
+		table.insert(children, workspace_button(root, selection))
 	end
 	return math.ceil(#rows / Sidebar.PAGE)
+end
+
+local function scan_key(state: ServerData, prefs: { [string]: Flags }): string
+	return tern.sha256(tern.json.encode({ listeners = state.listeners, managed = state.managed, prefs = prefs, offset = Sidebar.offset }))
 end
 
 function M.view(state: ServerData?): Node
@@ -159,6 +174,7 @@ function M.view(state: ServerData?): Node
 		table.clear(collapsed)
 	end
 	local _, prefs = preferences(root)
+	state.scan_key = scan_key(state, prefs)
 	local selected: { Script }, favorites: { Script } = {}, {}
 	local groups: { [string]: { Script } }, paths: { string } = {}, {}
 	local filter = query:lower()
@@ -186,7 +202,7 @@ function M.view(state: ServerData?): Node
 			if not previous[i] or previous[i].id ~= script.id then Sidebar.offset = 0; break end
 		end
 		reviewing = selected
-		state.review_pages = review(children, selected)
+		state.review_pages = review(children, root, selected)
 		return ui.col(children)
 	end
 	reviewing = nil
@@ -212,12 +228,14 @@ function M.view(state: ServerData?): Node
 		local record = if server.pane then by_pane[server.pane] else nil
 		local name = if record then "Workspace · " .. record.name
 			elseif server.omp then "OMP · " .. server.command else server.command
-		local target = `:{server.port} · {name}`
+		local target = `{server.address}:{server.port} · {name}`
 		local id = listener_id(root, server)
-		add(line({ ui.badge(":" .. server.port, "success"), label(name, target),
+		add(line({ ui.badge(":" .. server.port, "success"), label(`{name} · {server.address}`, target) }))
+		add(line({
 			control("Open", "open-server-" .. id, "Open " .. target),
 			control("Stop", "stop-server-" .. id, "Stop " .. target),
-			control("Preview", "preview-server-" .. id, "Preview " .. target .. " beside the workspace") }))
+			control("Preview", "preview-server-" .. id, "Preview " .. target .. " beside the workspace"),
+		}))
 	end
 	if #state.listeners == 0 and #state.managed == 0 then add(ui.text("Nothing is listening from this project.")) end
 	if #state.managed > 0 and index < Sidebar.offset + Sidebar.PAGE and index + #state.managed > Sidebar.offset then
@@ -244,7 +262,7 @@ function M.view(state: ServerData?): Node
 		if overflow then
 			add(Sidebar.button(`Review selection ({#selected})`, "servers-review"))
 		elseif not editing then
-			add(Sidebar.button(`Start workspace ({#selected})`, "start-workspace", { disabled = #selected == 0 }))
+			add(workspace_button(root, selected))
 		end
 		add(line({ ui.text("Scripts"), control("Search", "servers-search", "Search scripts", { icon = "search" }) }))
 		if query ~= "" then
@@ -255,6 +273,7 @@ function M.view(state: ServerData?): Node
 		add(ui.text("No package.json or composer.json scripts here."))
 	end
 
+	local project_id = tern.sha256(root)
 	local function group(rows: { Script }, path: string?)
 		local folded = path and collapsed[path]
 		local count = if folded then 1 else #rows
@@ -284,7 +303,7 @@ function M.view(state: ServerData?): Node
 				local pin = if path then "Pin" else "Unpin"
 				add(line({ description, control(pin, "pin-" .. id, pin .. " " .. name, { on = not path, variant = "quiet" }),
 					if started[shell_command(root, script)] then ui.text("Started")
-						else control("Start", "start-" .. id, "Start " .. name, { title = "Start " .. title }) }))
+						else control("Start", `start-{id}={project_id}`, "Start " .. name, { title = "Start " .. title }) }))
 			end
 		end
 	end
@@ -292,6 +311,15 @@ function M.view(state: ServerData?): Node
 	for _, path in paths do group(groups[path], path) end
 	Sidebar.pagination(children, total)
 	return ui.col(children)
+end
+
+local function same_scripts(a: { Script }, b: { Script }): boolean
+	if a == b then return true end
+	if #a ~= #b then return false end
+	for i, script in a do
+		if script.id ~= b[i].id then return false end
+	end
+	return true
 end
 
 function M.scan(cx: Cx, sidebar: number, target: number?, update: Sidebar.Update)
@@ -322,31 +350,47 @@ function M.scan(cx: Cx, sidebar: number, target: number?, update: Sidebar.Update
 		end
 		local header = Sidebar.project
 		if header and header.sidebar == sidebar and header.target == target and result.root then
-			header.servers = #result.listeners
+			if header.servers ~= #result.listeners then
+				header.servers = #result.listeners
+				if not Sidebar.collapsed then Sidebar.paint_project(current, header) end
+			end
 			header.servers_due = tern.now() + 30000
 		end
-		M.state = { pane = sidebar, target = target, data = result }
+		local previous = M.state
 		local root = result.root
-		if not root then update(current, M.view(result)); return end
+		if not root then
+			M.state = { pane = sidebar, target = target, data = result }
+			update(current, M.view(result))
+			return
+		end
 
 		local cached = catalog
 		local now = tern.now()
 		if cached and cached.root == root then
 			result.scripts, result.warning = cached.scripts, cached.warning
-			update(current, M.view(result))
-			if now < cached.due then return end
 		else
 			result.scripts, result.warning = {}, "Looking for scripts…"
+		end
+		if previous and previous.pane == sidebar and previous.target == target and previous.data.root == root
+			and previous.data.scripts == result.scripts and previous.data.warning == result.warning
+			and previous.data.scan_key == scan_key(result, select(2, preferences(root))) then
+			-- Shell identities are only used by the next scan, not by the view.
+			previous.data.shells = result.shells
+		else
+			M.state = { pane = sidebar, target = target, data = result }
 			update(current, M.view(result))
 		end
+		if cached and cached.root == root and now < cached.due then return end
 
 		-- Keep listener controls live while workspaces are being traversed.
 		local fresh: Catalog = { root = root, due = now + 30000, scripts = result.scripts, warning = result.warning }
 		catalog = fresh
 		local function discovered(latest: Cx, value: any)
 			if catalog ~= fresh then return end
-			fresh.scripts = if value and value.scripts then value.scripts else {}
-			fresh.warning = if value then value.warning or value.error else "Could not read project scripts."
+			local scripts = if value and value.scripts then value.scripts else {}
+			local warning = if value then value.warning or value.error else "Could not read project scripts."
+			if warning == fresh.warning and same_scripts(fresh.scripts, scripts) then return end
+			fresh.scripts, fresh.warning = scripts, warning
 			local active = M.state
 			if request ~= Sidebar.revision or not active or active.data.root ~= root then return end
 			active.data.scripts, active.data.warning = fresh.scripts, fresh.warning
@@ -468,7 +512,7 @@ local function show_output(cx: Cx, sidebar: number, target: number, pane: number
 end
 
 local function redraw(cx: Cx, pane: number, data: ServerData)
-	cx.canvas:set(pane, { view = Sidebar.view("servers", M.view(data)) })
+	Sidebar.paint(cx, pane, "servers", M.view(data))
 end
 
 local function matches_selection(scripts: { Script }, include: Flags, selection: { Script }): boolean
@@ -482,17 +526,13 @@ local function matches_selection(scripts: { Script }, include: Flags, selection:
 	return index == #selection
 end
 
-function M.start_workspace(cx: Cx, pane: number): ()
+local function start(cx: Cx, pane: number, script: Script?)
 	local state, shown = M.state, Sidebar.shown
 	if not state or state.pane ~= pane or not shown or shown.pane ~= pane or not state.target or not state.data.root then
 		cx:toast("info", "Wait for Servers to load this project.")
 		return
 	end
 	local target, selection = state.target, state.data.selection
-	if not selection or #selection == 0 then
-		cx:toast("info", "Use Edit selection to choose workspace scripts.")
-		return
-	end
 	local revision = Sidebar.revision
 	Sidebar.project_root(cx, target, function(current, root, err)
 		local tab = shown.tab
@@ -502,6 +542,16 @@ function M.start_workspace(cx: Cx, pane: number): ()
 			or current.session:tab_of(target) ~= tab or not focused or current.session:tab_of(focused) ~= tab
 			or Sidebar.workspace_pane(current, tab, focused, nil) ~= target or state.data.selection ~= selection then
 			current:toast("info", "Servers changed. Try again.", err)
+			return
+		end
+		if script then
+			if table.find(state.data.scripts, script) then
+				start_script(current, root, script, tern.kv.get("server-panes") or {})
+			end
+			return
+		end
+		if not selection or #selection == 0 then
+			current:toast("info", "Use Edit selection to choose workspace scripts.")
 			return
 		end
 		-- A second window can edit the shared preset after this one rendered it.
@@ -525,6 +575,10 @@ function M.start_workspace(cx: Cx, pane: number): ()
 		local records: { [string]: Record } = tern.kv.get("server-panes") or {}
 		for _, script in selection do start_script(current, root, script, records) end
 	end)
+end
+
+function M.start_workspace(cx: Cx, pane: number)
+	start(cx, pane, nil)
 end
 
 local function preview_server(cx: Cx, sidebar: number, target: number, root: string, url: string)
@@ -570,12 +624,19 @@ local function preview_server(cx: Cx, sidebar: number, target: number, root: str
 end
 
 function M.action(cx: Cx, event: CanvasAction): boolean
-	if event.act == "start-workspace" then M.start_workspace(cx, event.pane); return true end
 	local state = M.state
 	if not state or state.pane ~= event.pane then return false end
 	local target, data = state.target, state.data
 	local root = data.root
 	if not target or not root then return false end
+	if event.act == "start-workspace" then
+		if data.selection and event.value == workspace_id(root, data.selection) then
+			M.start_workspace(cx, event.pane)
+		else
+			cx:toast("info", "Workspace changed. Review it before starting.")
+		end
+		return true
+	end
 	if event.act == "servers-search" then
 		local request = Sidebar.revision
 		cx:prompt({ placeholder = "Search scripts, packages and commands", value = query, icon = "search", action = "search" }):next(function(input, _, current)
@@ -607,7 +668,7 @@ function M.action(cx: Cx, event: CanvasAction): boolean
 		for _, script in data.scripts do
 			if script.id ~= id then continue end
 			if action == "start" then
-				start_script(cx, root, script, tern.kv.get("server-panes") or {})
+				if event.value == tern.sha256(root) then start(cx, event.pane, script) end
 				return true
 			elseif action == "package" then
 				collapsed[script.path] = not collapsed[script.path]
@@ -668,7 +729,8 @@ function M.action(cx: Cx, event: CanvasAction): boolean
 		return true
 	end
 	if verb == "open" or verb == "preview" then
-		local url = "http://localhost:" .. server.port
+		local host = if server.address == "0.0.0.0" then "127.0.0.1" elseif server.address == "[::]" then "[::1]" else server.address
+		local url = `http://{host}:{server.port}`
 		if verb == "open" then cx:open(url) else preview_server(cx, event.pane, target, root, url) end
 		return true
 	end
@@ -677,7 +739,7 @@ function M.action(cx: Cx, event: CanvasAction): boolean
 		cx:toast("error", "Focus a local terminal in a project.")
 		return true
 	end
-	local input = tern.json.encode({ root = root, pid = server.pid, port = server.port, birth = server.birth })
+	local input = tern.json.encode({ root = root, pid = server.pid, address = server.address, port = server.port, birth = server.birth })
 	local started = Sidebar.local_helper({ "/usr/bin/python3", "servers.py", cwd, "stop" }, input, function(current, result)
 		if not result or result.error then
 			current:toast("error", "Could not stop server", result and result.error)

@@ -55,12 +55,14 @@ local function changed(cx: Cx, state: History): boolean
 end
 
 -- Idle /new and /resume need not emit an agent state event.
-local function watch(state: History)
+local function watch(state: History, delay: number?)
 	if state.watching then return end
 	state.watching = true
-	tern.timer(1500, function(current: Cx?)
+	tern.timer(delay or 1500, function(current: Cx?)
 		state.watching = nil
-		if not current or state ~= M.state or not (state.results or state.expanded) then return end
+		local shown = Sidebar.shown
+		if not current or state ~= M.state or not shown or Sidebar.selected[shown.tab] ~= "history"
+			or current.session:tab_of(shown.pane) ~= shown.tab or current.session:tab_of(state.pane) ~= shown.tab then return end
 		if changed(current, state) then Sidebar.refresh(current) else watch(state) end
 	end)
 end
@@ -81,19 +83,8 @@ function M.read(cx: Cx, agent: AgentBlock?): { Row }?
 		M.state = state
 		Sidebar.offset = 0
 	end
-	-- An idle, resumed agent can appear before its transcript, with no later state event.
-	if opening and #messages == 0 then
-		local delay = 500
-		local function on_ready(current: Cx?)
-			if not current or state ~= M.state or state.results or next(state.visible) then return end
-			Sidebar.refresh(current)
-			if state == M.state and not next(state.visible) and delay < 4000 then
-				delay *= 2
-				tern.timer(delay, on_ready)
-			end
-		end
-		tern.timer(delay, on_ready)
-	end
+	-- Working agents emit state changes; avoid polling a streaming reply.
+	if agent.state == "idle" then watch(state, if opening and #messages == 0 then 500 else nil) end
 	local rows: { Row } = {}
 	local reply: string?, shown_reply = nil, false
 	local pending = agent.state ~= "idle"

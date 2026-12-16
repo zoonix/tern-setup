@@ -27,18 +27,45 @@ function M.save_view(tab: number)
 end
 
 -- The entry point owns the render loop; views request a refresh without requiring it.
-local render: (cx: Cx) -> ()
+local render: (cx: Cx, claim: boolean?) -> ()
 
-function M.on_refresh(callback: (cx: Cx) -> ())
+function M.on_refresh(callback: (cx: Cx, claim: boolean?) -> ())
 	render = callback
 end
 
-function M.refresh(cx: Cx)
-	render(cx)
+function M.refresh(cx: Cx, claim: boolean?)
+	render(cx, claim)
+end
+
+function M.canvas_owner(cx: Cx): string
+	local key = cx:window_key()
+	return "OMP Sidebar for window " .. (if key == "" then "1" else key)
+end
+
+-- A queued reply can arrive after another window has taken over this canvas.
+function M.owns_canvas(cx: Cx, pane: number): boolean
+	for _, canvas in cx.canvas:list() do
+		if canvas.pane == pane then return canvas.owner == tern.plugin.id and canvas.about == M.canvas_owner(cx) end
+	end
+	return false
 end
 
 M.work = {} :: { [number]: number } -- the terminal or agent pane last focused in each tab
 M.roots = {} :: { [string]: { path: string, expires: number } }
+
+local ROOT_TTL = 30000
+local prune_due = 0
+
+local function cache_root(cwd: string, root: string, now: number)
+	-- Sweep on writes at most once per TTL, without keeping an idle timer.
+	if now >= prune_due then
+		prune_due = now + ROOT_TTL
+		for dir, entry in M.roots do
+			if entry.expires <= now then M.roots[dir] = nil end
+		end
+	end
+	M.roots[cwd] = { path = root, expires = now + ROOT_TTL }
+end
 
 local function pane_host(cx: Cx, pane: number): ManagedHost?
 	for _, host in cx.hosts:list() do
@@ -110,15 +137,17 @@ function M.project_header(p: Project?): Node
 	local items: { Node } = {}
 	local hide = M.button("", "hide-sidebar", { icon = "sidebar", variant = "quiet", title = "Hide OMP sidebar", aria = "Hide OMP sidebar" })
 	if not p then
-		table.insert(items, ui.node("row", { justify = "between", align = "center" }, { ui.text("OMP Sidebar"), hide }))
+		table.insert(items, ui.node("row", { justify = "between", align = "center", wrap = true }, { ui.text("OMP Sidebar"), hide }))
 	else
 		local name = p.root:match("[^/]+/?$") or p.root
 		local title = if M.collapsed then "Expand project" else "Collapse project"
-		table.insert(items, ui.node("row", { role = "omp-sidebar-line" }, {
+		table.insert(items, ui.node("row", { role = "omp-sidebar-line", wrap = true, gap = "xs" }, {
 			M.button((if M.collapsed then "▸ " else "▾ ") .. M.clip(name, 26), "toggle-project", {
 				variant = "quiet", title = title .. " · " .. M.clip(p.root, 400), aria = title .. ": " .. M.clip(name, 80),
 			}),
-			ui.row({ ui.badge(M.clip(p.host, 18), if p.is_local then "neutral" else "info"), hide }),
+			ui.node("row", { align = "center", wrap = true, gap = "xs" }, {
+				ui.badge(M.clip(p.host, 18), if p.is_local then "neutral" else "info"), hide,
+			}),
 		}))
 		if not M.collapsed and p.is_local then
 			local facts = {}
@@ -152,7 +181,7 @@ local function header_patch(p: Project?): CanvasChange
 end
 
 function M.paint_project(cx: Cx, p: Project)
-	if M.project == p and cx.session:pane(p.sidebar) then
+	if M.project == p and M.owns_canvas(cx, p.sidebar) then
 		cx.canvas:set(p.sidebar, header_patch(p))
 	end
 end
@@ -175,23 +204,45 @@ M.VIEWS = {
 	{ "changes", "Changes" }, { "servers", "Servers" }, { "scratch", "Scratch" },
 }
 
+local function key_body(body: Node)
+	local props: { [string]: any } = body.p or {}
+	props.key = "body"
+	body.p = props
+end
+
 function M.view(mode: string, body: Node): Node
-	local function group(first: number): Node
-		local tabs = {}
-		for i = first, first + 2 do
-			local tab = M.VIEWS[i]
-			table.insert(tabs, M.button(tab[2], "select-" .. tab[1], { on = mode == tab[1], grow = 1 }))
-		end
-		return ui.node("row", { basis = "content", grow = 1, gap = "xs" }, tabs)
+	key_body(body)
+	local tabs = {}
+	for _, tab in M.VIEWS do
+		table.insert(tabs, M.button(tab[2], "select-" .. tab[1], { on = mode == tab[1], grow = 1, basis = "content" }))
 	end
 	local rows = {
 		M.project_header(M.project),
-		ui.node("row", { wrap = true, gap = "xs" }, { group(1), group(4) }),
+		ui.node("row", { wrap = true, gap = "xs" }, tabs),
 		ui.rule(""),
 		body,
 	}
 	if mode == "scratch" then return ui.node("col", { gap = "sm", role = "omp-sidebar-scratch" }, rows) end
 	return ui.col(rows)
+end
+
+local painted: { pane: number, revision: number, mode: string, digest: string? }? = nil
+
+function M.paint(cx: Cx, pane: number, mode: string, body: Node)
+	key_body(body)
+	-- Scratch and Todo already compare their inputs before building nodes.
+	local digest = if mode == "scratch" or mode == "todo" then nil else tern.sha256(tern.json.encode(body))
+	local last = painted
+	local same = last and last.pane == pane and last.revision == M.revision and last.mode == mode
+	if same and digest and last and last.digest == digest then return end
+	if not M.owns_canvas(cx, pane) then return end
+	if same then
+		local nodes: { [string]: Node | false } = { body = body }
+		cx.canvas:set(pane, { set = nodes })
+	else
+		cx.canvas:set(pane, { view = M.view(mode, body) })
+	end
+	painted = { pane = pane, revision = M.revision, mode = mode, digest = digest }
 end
 
 function M.no_session(): Node
@@ -224,6 +275,10 @@ end
 
 function M.apply_repo(cx: Cx, active: Project, repo: GitRepo?, mode: string)
 	local root = if repo then repo.root else active.cwd
+	local previous = active.repo
+	local changed = root ~= active.root or not M.collapsed and ((repo == nil) ~= (previous == nil)
+		or (repo and previous and (repo.branch ~= previous.branch or repo.ahead ~= previous.ahead
+			or repo.behind ~= previous.behind or repo.head ~= previous.head)))
 	if root ~= active.root then
 		active.servers, active.added, active.removed = nil, nil, nil
 		active.servers_due = 0
@@ -231,12 +286,12 @@ function M.apply_repo(cx: Cx, active: Project, repo: GitRepo?, mode: string)
 	active.root, active.repo = root, repo
 	local now = tern.now()
 	if repo then
-		M.roots[active.cwd] = { path = root, expires = now + 30000 }
+		cache_root(active.cwd, root, now)
 	else
 		M.roots[active.cwd] = nil
 		active.added, active.removed = nil, nil
 	end
-	M.paint_project(cx, active)
+	if changed then M.paint_project(cx, active) end
 	if M.collapsed then return end
 	if repo and mode ~= "changes" then
 		cx.git:status(repo):next(function(status, _, latest)
@@ -259,8 +314,10 @@ function M.refresh_project(cx: Cx, sidebar: number, target: number?, mode: strin
 	local info = if target then cx.session:pane(target) else nil
 	local cwd = if info then info.cwd else nil
 	if not target or not cwd or cwd == "" then
-		M.clear_project()
-		cx.canvas:set(sidebar, header_patch(nil))
+		if M.project then
+			M.clear_project()
+			cx.canvas:set(sidebar, header_patch(nil))
+		end
 		return
 	end
 	local p = M.project
@@ -304,16 +361,16 @@ function M.project_root(cx: Cx, pane: number, done: (Cx, string?, string?) -> ()
 		return
 	end
 	local known = M.roots[cwd]
-	if known and known.expires > tern.now() then
-		done(cx, known.path)
-		return
+	if known then
+		if known.expires > tern.now() then done(cx, known.path); return end
+		M.roots[cwd] = nil
 	end
 	local function resolved(current: Cx, root: string?, err: string?)
 		if M.local_cwd(current, pane) ~= cwd then
 			done(current, nil, "The project changed. Try again.")
 			return
 		end
-		if root then M.roots[cwd] = { path = root, expires = tern.now() + 30000 } end
+		if root then cache_root(cwd, root, tern.now()) end
 		done(current, root, err)
 	end
 	cx.git:repo(pane):next(function(repo, err, current)

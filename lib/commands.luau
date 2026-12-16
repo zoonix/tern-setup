@@ -44,12 +44,13 @@ local function project_action(cx: Cx, tab: number, focused: number, mode: string
 			cx:toast("info", "Open a text diff in Changes first.")
 			return
 		end
+		local id = preview.id
 		checked(state.root, function(current)
-			if Changes.state ~= state or state.preview ~= preview or preview.loading or preview.error then
+			if Changes.state ~= state or state.preview ~= preview or preview.id ~= id or preview.loading or preview.error then
 				current:toast("info", "Diff changed. Try again.")
 				return
 			end
-			Changes.action(current, tab, { pane = pane, owner = "omp-sidebar", node = "", act = "review-patch" })
+			Changes.action(current, tab, { pane = pane, owner = "omp-sidebar", node = "", act = `review-patch-{id}` })
 		end)
 	else
 		local state = Servers.state
@@ -57,8 +58,9 @@ local function project_action(cx: Cx, tab: number, focused: number, mode: string
 			cx:toast("info", "Wait for Servers to load this project.")
 			return
 		end
+		local selection = state.data.selection
 		checked(state.data.root, function(current)
-			if Servers.state ~= state then current:toast("info", "Servers changed. Try again."); return end
+			if Servers.state ~= state or state.data.selection ~= selection then current:toast("info", "Servers changed. Try again."); return end
 			Servers.start_workspace(current, pane)
 		end)
 	end

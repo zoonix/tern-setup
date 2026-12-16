@@ -1,5 +1,6 @@
 from fnmatch import fnmatchcase
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 
 
 FIRST = ("dev", "start", "serve", "preview", "watch")
@@ -16,8 +18,8 @@ OMP = {"omp", "oh-my-pi"}
 AGENTS = OMP | {"claude", "codex", "hermes"}
 
 
-def output(*argv, empty_ok=False):
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=3)
+def output(*argv, empty_ok=False, timeout=3):
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     if result.returncode and not (empty_ok and result.returncode == 1):
         raise RuntimeError(f"{Path(argv[0]).name} exited with status {result.returncode}.")
     return result.stdout
@@ -153,9 +155,9 @@ def scripts(root, warnings=None):
     return [row for _, row in sorted(rows, key=lambda pair: pair[0])]
 
 
-def _processes(*selection):
+def _processes(*selection, timeout=3):
     # OMP sets its process title to "omp"; lsof and ps comm can show a runtime version.
-    for line in output("/bin/ps", *selection, "-o", "pid=,ppid=,lstart=,args=", empty_ok=True).splitlines():
+    for line in output("/bin/ps", *selection, "-o", "pid=,ppid=,lstart=,args=", empty_ok=True, timeout=timeout).splitlines():
         pid, parent, details = line.split(maxsplit=2)
         # macOS lstart is 24 characters, including padding for single-digit days.
         program = details[24:].lstrip().partition(" ")[0].rsplit("/", 1)[-1].lower()
@@ -163,31 +165,47 @@ def _processes(*selection):
 
 
 def listeners(root, pid=None):
-    argv = ["/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]
+    argv = ["/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcftn"]
     if pid is not None:
         argv += ["-a", "-p", str(pid)]
-    commands, pairs = {}, set()
+    commands, sockets = {}, set()
+    family = ""
     for process, tag, value in fields(output(*argv, empty_ok=True)):
         if tag == "c":
             commands[process] = value
+        elif tag == "f":
+            family = ""
+        elif tag == "t":
+            family = value
         elif tag == "n" and commands.get(process, "").lower() not in AGENTS:
-            port = value.rsplit(":", 1)[-1]
-            if port.isdecimal() and 0 < int(port) <= 65535:
-                pairs.add((int(port), process))
-    if not pairs:
+            host, _, port = value.rpartition(":")
+            if not port.isdecimal() or not 0 < int(port) <= 65535:
+                continue
+            if host == "*":
+                host = "::" if family == "IPv6" else "0.0.0.0"
+            elif host.startswith("[") and host.endswith("]"):
+                host = host[1:-1]
+            try:
+                address = ipaddress.ip_address(host)
+            except ValueError:
+                continue
+            if "%" in host:  # Scoped IPv6 literals aren't portable browser URLs.
+                continue
+            sockets.add((int(port), process, f"[{address}]" if address.version == 6 else str(address)))
+    if not sockets:
         return []
-    pids = ",".join(str(p) for p in sorted({p for _, p in pairs}))
+    pids = ",".join(str(p) for p in sorted({p for _, p, _ in sockets}))
     cwds = {p: Path(value).resolve() for p, tag, value in fields(output(
         "/usr/sbin/lsof", "-a", "-d", "cwd", "-p", pids, "-Fpn", empty_ok=True)) if tag == "n"}
     births = {p: birth for p, _, birth, program in _processes("-p", pids) if program not in AGENTS}
-    return [{"pid": p, "port": port, "command": commands.get(p, ""), "birth": births[p]}
-            for port, p in sorted(pairs) if p in births and p in cwds and
+    return [{"pid": p, "port": port, "address": address, "command": commands.get(p, ""), "birth": births[p]}
+            for port, p, address in sorted(sockets) if p in births and p in cwds and
             (root == cwds[p] or root in cwds[p].parents)]
 
 
-def tern_cli(*args):
+def tern_cli(*args, timeout=3):
     tern = shutil.which("tern") or "/Applications/Tern.app/Contents/MacOS/tern"
-    return json.loads(output(tern, *args, "--json"))
+    return json.loads(output(tern, *args, "--json", timeout=timeout))
 
 
 def project_root(cwd):
@@ -202,7 +220,7 @@ def project_root(cwd):
 
 
 def stop(root, expected):
-    if not any(all(row[key] == expected[key] for key in ("pid", "port", "birth"))
+    if not any(all(row[key] == expected[key] for key in ("pid", "port", "birth", "address"))
                for row in listeners(root, expected["pid"])):
         raise RuntimeError("That server is no longer listening. Refresh and try again.")
     os.kill(expected["pid"], signal.SIGTERM)
@@ -222,15 +240,21 @@ def attach_panes(rows, owners, parents, omp_pids):
     return rows
 
 
-def managed_listeners(rows, panes):
+def managed_listeners(rows, panes, deadline):
     if not rows:
         return rows, {}
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return rows, {}
     parents, births, omp_pids = {}, {}, set()
-    for pid, parent, birth, program in _processes("-e"):
-        parents[pid] = parent
-        births[pid] = birth
-        if program in OMP:
-            omp_pids.add(pid)
+    try:
+        for pid, parent, birth, program in _processes("-e", timeout=min(remaining, 3)):
+            parents[pid] = parent
+            births[pid] = birth
+            if program in OMP:
+                omp_pids.add(pid)
+    except subprocess.TimeoutExpired:
+        return rows, {}
     rows = [row for row in rows if births.get(row["pid"]) == row["birth"] and row["pid"] not in omp_pids]
     # Reuse a pane's shell only while its PID and start time still match.
     owners, shells = {}, {}
@@ -238,8 +262,11 @@ def managed_listeners(rows, panes):
         if cached and births.get(cached["pid"]) == cached["birth"]:
             pid = cached["pid"]
         else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                continue  # Cached panes further down still have valid identities.
             try:
-                child = tern_cli("process", pane).get("child") or {}
+                child = tern_cli("process", pane, timeout=min(remaining, 0.5)).get("child") or {}
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 continue  # A managed pane can close during the scan.
             pid = child.get("pid")
@@ -251,6 +278,8 @@ def managed_listeners(rows, panes):
 
 
 def main(cwd, action):
+    # Leave time for JSON delivery inside the window helper's five-second timeout.
+    deadline = time.monotonic() + 4
     if action == "scripts":
         # The listener scan already resolved this project root.
         warnings = []
@@ -268,7 +297,7 @@ def main(cwd, action):
         stop(root, expected)
         return {}
     owned = json.load(sys.stdin)
-    rows, shells = managed_listeners(listeners(root), owned.get(str(root)))
+    rows, shells = managed_listeners(listeners(root), owned.get(str(root)), deadline)
     return {"root": str(root), "listeners": rows, "shells": shells}
 
 

@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import shlex
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -9,6 +10,14 @@ import servers
 
 
 class ServerTests(unittest.TestCase):
+    def test_distinct_binds_on_the_same_port(self):
+        sockets = ("p13\ncnode\nf1\ntIPv6\nn*:3000\nf2\ntIPv4\nn*:3000\n"
+                   "n127.0.0.2:3000\nn127.0.0.2:3000\nn[::1]:3000\nnbad@host:3000\n")
+        with patch.object(servers, "output", side_effect=[sockets, "p13\nn/project\n",
+                                                         "13 1 Sun Dec 13 08:28:15 2026 node\n"]):
+            rows = servers.listeners(Path("/project"))
+        self.assertCountEqual([row["address"] for row in rows], ["[::]", "0.0.0.0", "127.0.0.2", "[::1]"])
+
     def test_high_ports_and_invalid_ports(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
@@ -25,7 +34,7 @@ class ServerTests(unittest.TestCase):
         processes = (f"10 1 {birth} omp\n11 10 {birth} /bin/zsh\n12 11 {birth} node dev\n"
                      f"13 1 {birth} node /project/omp --agent omp\n14 13 {birth} node dev\n")
         with patch.object(servers, "output", side_effect=[sockets, cwds, processes, processes]):
-            rows, _ = servers.managed_listeners(servers.listeners(root), None)
+            rows, _ = servers.managed_listeners(servers.listeners(root), None, float('inf'))
         self.assertEqual([(row["port"], row.get("omp")) for row in rows], [(3000, True), (4000, None)])
         self.assertEqual(rows[0]["birth"], birth)
 
@@ -35,9 +44,30 @@ class ServerTests(unittest.TestCase):
                      f"12 11 {birth} node\n13 11 {birth} node\n14 99 {birth} node\n")
         rows = [{"pid": 12, "birth": birth}, {"pid": 13, "birth": "old"}, {"pid": 14, "birth": birth}]
         with patch.object(servers, "output", return_value=processes):
-            result, _ = servers.managed_listeners(rows, {"200": {"pid": 11, "birth": birth}})
+            result, _ = servers.managed_listeners(rows, {"200": {"pid": 11, "birth": birth}}, float('inf'))
         self.assertEqual(result, [{"pid": 12, "birth": birth, "pane": 200, "omp": True},
                                   {"pid": 14, "birth": birth}])
+
+    def test_slow_panes_do_not_hide_listeners_or_cached_owners(self):
+        birth = "Sun Dec 13 08:28:15 2026"
+        processes = f"10 1 {birth} zsh\n12 10 {birth} node\n14 1 {birth} node\n"
+        rows = [{"pid": 12, "birth": birth}, {"pid": 14, "birth": birth}]
+        cached = {"pid": 10, "birth": birth}
+        panes = {"1": False, "2": False, "3": False, "4": cached}
+        with patch.object(servers, "output", return_value=processes), \
+             patch.object(servers.time, "monotonic", side_effect=[2, 3, 3.75, 4]), \
+             patch.object(servers, "tern_cli", side_effect=subprocess.TimeoutExpired("tern", 1)) as cli:
+            result, shells = servers.managed_listeners(rows, panes, 4)
+        self.assertEqual([call.kwargs["timeout"] for call in cli.call_args_list], [0.5, 0.25])
+        self.assertEqual(result, [{"pid": 12, "birth": birth, "pane": 4}, {"pid": 14, "birth": birth}])
+        self.assertEqual(shells, {"4": cached})
+
+    def test_process_tree_timeout_keeps_discovered_listeners(self):
+        rows = [{"pid": 12, "port": 3000, "birth": "started"}]
+        with patch.object(servers.time, "monotonic", return_value=3.75), \
+             patch.object(servers, "output", side_effect=subprocess.TimeoutExpired("ps", 0.25)) as ps:
+            self.assertEqual(servers.managed_listeners(rows, {}, 4), (rows, {}))
+        self.assertEqual(ps.call_args.kwargs["timeout"], 0.25)
 
     def test_only_non_repositories_fall_back_to_the_folder(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -142,8 +172,9 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(servers.main(".", "scan")["listeners"], [listener])
 
     def test_stop_rejects_a_reused_pid(self):
-        expected = {"pid": 42, "port": 3000, "birth": "old"}
-        with patch.object(servers, "listeners", return_value=[dict(expected, birth="new")]), \
+        expected = {"pid": 42, "port": 3000, "birth": "old", "address": "127.0.0.1"}
+        with patch.object(servers, "listeners", return_value=[dict(expected, birth="new"),
+                                                            dict(expected, address="[::1]")]), \
              patch.object(servers.os, "kill") as kill:
             with self.assertRaisesRegex(RuntimeError, "no longer listening"):
                 servers.stop(Path("/project"), expected)

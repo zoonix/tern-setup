@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 
-def snapshot(cwd):
+def snapshot(cwd, paths=None):
     def git(*args):
         return subprocess.check_output(['/usr/bin/git', '--no-optional-locks', '-C', cwd, *args])
 
@@ -22,6 +22,8 @@ def snapshot(cwd):
         # Ordinary and unmerged entries include modes and the index object IDs.
         fields = record.split(b' ', {b'1': 8, b'u': 10, b'?': 1}[record[:1]])
         name = fields[-1].decode()
+        if paths is not None and name not in paths:
+            continue
         digest = hashlib.sha256(record)
         if record.startswith(b'?') or fields[1][1:] not in (b'.', b'D'):
             path = root / name
@@ -33,6 +35,9 @@ def snapshot(cwd):
             digest.update(str(stat.S_IFMT(mode) | (mode & 0o111)).encode())
             if stat.S_ISLNK(mode):
                 digest.update(os.fsencode(os.readlink(path)))
+            elif stat.S_ISDIR(mode) and record[:1] != b'?' and fields[2].startswith(b'S') and (path / '.git').exists():
+                # Porcelain flags a changed gitlink but omits the checked-out commit.
+                digest.update(git('-C', str(path), 'rev-parse', '--verify', 'HEAD'))
             elif stat.S_ISREG(mode):
                 with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
                     for chunk in iter(lambda: stream.read(131072), b''):
@@ -42,4 +47,6 @@ def snapshot(cwd):
 
 
 if __name__ == '__main__':
-    print(json.dumps(snapshot(sys.argv[1])))
+    # Empty stdin captures all dirty paths. Git filenames cannot contain NUL.
+    names = sys.stdin.buffer.read()
+    print(json.dumps(snapshot(sys.argv[1], set(names.decode().split('\0')) if names else None)))

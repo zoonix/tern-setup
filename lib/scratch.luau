@@ -68,15 +68,20 @@ function M.editor(cx: Cx, tab: number): number?
 end
 
 -- Saves first so the last keystrokes never wait on auto-save; a failed save keeps the editor open.
-local closing_scratch: { [number]: {} } = {}
+local closing_scratch: { [number]: { tab: number, path: string, saving: boolean } } = {}
+
+function M.pane_closed(pane: number)
+	closing_scratch[pane] = nil
+end
 
 function M.close(cx: Cx, pane: number)
 	local info = cx.session:pane(pane)
 	local path = if info then info.path else nil
-	if not path or closing_scratch[pane] then return end
-	local request = {}
-	closing_scratch[pane] = request
 	local tab = cx.session:tab_of(pane)
+	local previous = closing_scratch[pane]
+	if not path or not tab or (previous and previous.saving) then return end
+	local request = { tab = tab, path = path, saving = true }
+	closing_scratch[pane] = request
 	cx.docs:save(path):next(function(saved, err, current)
 		if closing_scratch[pane] ~= request then return end
 		closing_scratch[pane] = nil
@@ -87,7 +92,14 @@ function M.close(cx: Cx, pane: number)
 		local clean = type(file) == "table" and file.kind == "file" and not file.dirty
 		if clean then
 			current.layout:close(pane)
-		elseif not saved then
+			return
+		end
+		-- Keep ownership until Edit reclaims this float or the pane closes.
+		if same then
+			request.saving = false
+			closing_scratch[pane] = request
+		end
+		if not saved then
 			current:toast("error", "Could not save the scratch pad", err)
 		elseif same then
 			current:toast("info", "Scratch changed while saving. The editor is still open.")
@@ -135,7 +147,9 @@ local function edit(cx: Cx, state: Scratch, tab: number, files: any)
 		and (not existing or cx.session:tab_of(existing.pane) == tab)
 	if pin then cx:action("files_pin") end
 	if existing then
-		if closing_scratch[existing.pane] then
+		local request = closing_scratch[existing.pane]
+		if request and request.tab == tab and request.path == path and existing.floating
+			and cx.session:tab_of(existing.pane) == tab then
 			closing_scratch[existing.pane] = nil
 			state.editor = existing.pane
 		end
@@ -161,11 +175,22 @@ end
 
 -- Share Markdown task recognition with Run next. Positions are bytes in the original note.
 local function scan_tasks(text: string, visit: ((number, number, number, string) -> ())?): string?
-	local fence = ""
+	local fence, indent = "", 0
 	for offset, raw in text:gmatch("()([^\n]+)") do
 		local line = raw :: string
-		local ticks, rest = line:match("^ ? ? ?(```+)(.*)$")
-		if not ticks then ticks, rest = line:match("^ ? ? ?(~~~+)(.*)$") end
+		local candidate = line
+		if fence ~= "" and indent > 0 then
+			local first = line:find("%S")
+			if not first then continue end
+			if first <= indent then fence = "" else candidate = line:sub(indent + 1) end
+		end
+		if fence == "" then
+			local prefix = line:match("^ ? ? ?[-+*][ \t]+") or line:match("^ ? ? ?%d+[.)][ \t]+")
+			indent = if prefix then #prefix else 0
+			if prefix then candidate = line:sub(indent + 1) end
+		end
+		local ticks, rest = candidate:match("^ ? ? ?(```+)(.*)$")
+		if not ticks then ticks, rest = candidate:match("^ ? ? ?(~~~+)(.*)$") end
 		if fence ~= "" then
 			if ticks and rest and #ticks >= #fence and ticks:sub(1, 1) == fence:sub(1, 1) and rest:match("^%s*$") then
 				fence = ""
@@ -273,7 +298,7 @@ local function read(cx: Cx, tab: number, state: Scratch)
 		if not current or revision ~= Sidebar.revision or not active(current, tab, state) or state.importing then return end
 		if text == state.text and state.read_error == (text == nil) then return end
 		state.text, state.read_error = text, text == nil
-		current.canvas:set(state.sidebar, { view = Sidebar.view("scratch", view(state)) })
+		Sidebar.paint(current, state.sidebar, "scratch", view(state))
 	end)
 end
 
@@ -455,25 +480,28 @@ function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 	if not state or state.sidebar ~= event.pane then return false end
 	if event.act == "scratch-edit" or event.act == "scratch-add" or (state.tasks and state.tasks[event.act]) then
 		local revision, target = Sidebar.revision, state.target
-		local function perform(ready: Cx, files: any)
-			Sidebar.project_root(ready, target, function(current, root)
-				local focused = current.session:focused()
-				if not focused or current.session:tab_of(focused) ~= tab or revision ~= Sidebar.revision
-					or not active(current, tab, state) or root ~= state.root or current.session:tab_of(target) ~= tab
-					or Sidebar.workspace_pane(current, tab, focused, nil) ~= target then return end
-				if event.act == "scratch-edit" then
-					if focused == target then edit(current, state, tab, files) end
-				elseif event.act == "scratch-add" then M.prompt_note(current, state.root)
-				else toggle_task(current, tab, state, event.act) end
-			end)
-		end
-		if event.act == "scratch-edit" then
+		local editing = event.act == "scratch-edit"
+		if editing and cx.session:focused() == event.pane then
 			if cx.session:tab_of(target) ~= tab or not Sidebar.local_cwd(cx, target) then return true end
-			if cx.session:focused() == event.pane then cx.layout:focus(target) end
-			files_status(cx, target, perform)
-		else
-			perform(cx, nil)
+			cx.layout:focus(target)
 		end
+		local function selected(current: Cx): boolean
+			local focused = current.session:focused()
+			return focused ~= nil and current.session:tab_of(focused) == tab and revision == Sidebar.revision
+				and active(current, tab, state) and current.session:tab_of(target) == tab
+				and (not editing or focused == target) and Sidebar.workspace_pane(current, tab, focused, nil) == target
+		end
+		Sidebar.project_root(cx, target, function(current, root)
+			if root ~= state.root or not selected(current) then return end
+			if editing then
+				local cwd = Sidebar.local_cwd(current, target)
+				if not cwd then return end
+				files_status(current, target, function(latest, files)
+					if selected(latest) and Sidebar.local_cwd(latest, target) == cwd then edit(latest, state, tab, files) end
+				end)
+			elseif event.act == "scratch-add" then M.prompt_note(current, state.root)
+			else toggle_task(current, tab, state, event.act) end
+		end)
 	elseif event.act == "scratch-show-archive" then
 		cx.docs:open(M.path(state.root, true), { how = "tab" })
 	elseif event.act == "scratch-boards" then

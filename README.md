@@ -18,7 +18,7 @@ To update a copied installation, run `tern plugin install . --force`. For a live
 
 ### Requirements
 
-Tested with Tern 0.9.53 on macOS. Changes, Servers, Scratch and the external app launchers require a local project. Remote panes show the folder and host without running local scans.
+Tested with Tern 0.9.58 on macOS. Changes, Servers, Scratch and the external app launchers require a local project. Remote panes show the folder and host without running local scans.
 
 | Feature | Additional requirements |
 | --- | --- |
@@ -43,7 +43,7 @@ The header shows the workspace project and host. Click the project name to colla
 
 The bottom bar shows the selected OMP session’s state and model. **Focus** jumps to that session. **Stop** interrupts its current turn. History and Todo follow that selection. Changes, Servers and Scratch follow the workspace terminal.
 
-Each tab remembers its view. Each window remembers whether the sidebar is enabled, though Tern shares the layout when two windows show the same session. Tern also saves the sidebar width, header collapse state and widget selection locally.
+Each tab remembers its view. Each window remembers whether the sidebar is enabled. When you move a tab to another window or share a session, select a sidebar view in the new window to take over the existing sidebar. Only the controlling window refreshes it. Tern also saves the sidebar width, header collapse state and widget selection locally.
 
 ### Agents
 
@@ -67,7 +67,7 @@ Choose a conversation to focus its live pane or resume it in a new tab in its or
 
 Hover over a message to read or copy the full text or save it as a quoted Scratch note. **Reuse** puts a prompt into an empty OMP draft without sending it.
 
-Search and expanded messages reset when any of the latest eight messages changes. Tern doesn’t expose a conversation ID, so conversations with identical recent messages can look the same. History omits timestamps when multiple journal branches match.
+While History is visible, it checks the latest eight messages for idle conversation switches such as `/new` and `/resume`. Changes reset search and expanded messages. Tern doesn’t expose a conversation ID, so conversations with identical recent messages can look the same. History omits timestamps when multiple journal branches match.
 
 ### Todo
 
@@ -77,7 +77,7 @@ Todo shows the selected agent’s live checklist and progress. **Add** appends a
 
 **PR & worktrees** shows the current checkout first, then up to four other worktrees with their branches and paths. On a branch, opening the panel asks `gh` for the associated GitHub pull request, including its state and review decision. Local worktrees remain visible if GitHub is unavailable. Close and reopen the panel to refresh. Switching branches or commits clears the snapshot.
 
-Open a filename in the editor or click **Diff** for an inline preview. **Hide** closes the preview. A partially staged file has separate staged and working-tree entries. **Copy patch** copies the full returned patch even when the preview is shortened. **Open Git** opens Tern’s Git block.
+Open a filename in the editor or click **Diff** for an inline preview. **Hide** closes the preview. A partially staged file has separate staged and working-tree entries. **Copy patch** copies the full returned patch even when the preview is shortened. If a refresh replaces the row or preview before your click arrives, select it again. **Open Git** opens Tern’s Git block.
 
 **Ask OMP** immediately sends a read-only review request for the file’s full staged or unstaged changes and focuses the agent. Choose an idle OMP session in the same local project with an empty prompt.
 
@@ -85,7 +85,7 @@ Open a filename in the editor or click **Diff** for an inline preview. **Hide** 
 
 **Comment** opens a searchable list of lines in the preview. Deleted lines use the old line number; additions and context use the new one. Collect up to 12 comments across files in the same repository. **Draft feedback** pastes them into the selected OMP composer without sending. **Send feedback** immediately asks for a read-only response. Both check the patches again and clear the batch after pasting. Remove outdated comments and reselect the lines before sending. Marks and unsent comments disappear when you reload the plugin or close the window.
 
-When a local agent starts working, the sidebar records fingerprints of dirty files in memory. For the selected agent’s latest turn in the same repository, choose:
+When a local agent starts working, the sidebar records fingerprints of dirty files in memory. For dirty submodules, it includes the checked-out commit, not the contents of individual files inside the submodule. For the selected agent’s latest turn in the same repository, choose:
 
 | Filter | Current Git changes shown |
 | --- | --- |
@@ -97,9 +97,9 @@ A file edited both before and during a turn appears in both filters. Files that 
 
 ### Servers
 
-**Open** opens a local listener in the browser. **Preview** opens a browser split beside the workspace and reuses it for other ports in the same tab and project. If you move it to another tab, close it or navigate away, Preview opens a fresh split.
+**Open** and **Preview** use the listener’s IPv4 or IPv6 address. For wildcard binds they use `127.0.0.1` or `[::1]`. **Open** uses your browser. **Preview** opens a browser split beside the workspace and reuses it for other ports in the same tab and project. If you move it to another tab, close it or navigate away, Preview opens a fresh split.
 
-**Workspace** identifies managed listeners. **OMP** means a listener’s process ancestry leads to OMP. Detached servers may have no label. **Stop** rechecks the listener before sending `SIGTERM`. Listeners refresh every five seconds while Servers is open. Scripts refresh every 30 seconds. Use **Refresh** after editing a manifest. A broken manifest produces a warning without hiding other packages or running servers.
+**Workspace** identifies managed listeners. **OMP** means a listener’s process ancestry leads to OMP. Detached servers and slow terminal lookups may leave a listener without a label. **Stop** rechecks the listener before sending `SIGTERM`. Listeners refresh every five seconds while Servers is open. Scripts refresh every 30 seconds. Use **Refresh** after editing a manifest. A broken manifest produces a warning without hiding other packages or running servers.
 
 To run a single script, use **Search**, expand its package and click **Start**. **Pin** moves the script to Favorites. To launch several services:
 
@@ -107,7 +107,7 @@ To run a single script, use **Search**, expand its package and click **Start**. 
 2. Click **Done** and review the selection.
 3. Click **Start workspace**. Busy managed terminals are skipped.
 
-Pins and workspace selections are saved separately per project. Nothing starts automatically. Only run scripts from projects you trust.
+Pins and workspace selections are saved separately per project. If the project, selected scripts or their order changes before a click reaches the sidebar, review the selection and click **Start workspace** again. Nothing starts automatically. Only run scripts from projects you trust.
 
 **Server terminals** shows startup errors and exit codes. **Logs** previews recent output. **Show** moves the terminal into a bottom split. **Hide** returns it to a background tab without parking it or stopping the server. **Restart** reruns the command. After you focus a managed terminal or reload the plugin, starting again uses a fresh tab and leaves the old shell alone.
 
@@ -121,9 +121,9 @@ To open a different Markdown file as a board, use **Open board…** or choose a 
 
 ### Scratch
 
-Scratch previews your project notepad as Markdown without splitting the workspace. The preview fills the space below the toolbar, which stays visible as you scroll. **Add note** appends a separate paragraph and scrolls to it. For long pads the preview shows the end of the document. **Edit** opens the full note in a floating editor or focuses an existing editor. The preview follows edits and never offers to run code blocks. **Archived** opens an existing archive. To move a task to a board, copy it manually. Nothing copies private notes into the checkout.
+Scratch previews your project notepad as Markdown without splitting the workspace. The preview fills the space below the toolbar, which stays visible as you scroll. **Add note** appends a separate paragraph and scrolls to it. For long pads the preview shows the end of the document. **Edit** opens the full note in a floating editor or focuses an existing editor. The preview checks for edits every second while editing in the Scratch float and every five seconds otherwise. It never offers to run code blocks. **Archived** opens an existing archive. To move a task to a board, copy it manually. Nothing copies private notes into the checkout.
 
-Click a Markdown checkbox (`- [ ]` or `- [x]`) to check or uncheck it. Scratch saves the change without sending anything to OMP or updating a board. Code fences stay read-only. For more than 160 tasks in the preview, use **Edit** for the rest.
+Click a Markdown checkbox (`- [ ]` or `- [x]`) to check or uncheck it. Scratch saves the change without sending anything to OMP or updating a board. Scratch ignores checkboxes in fenced code examples, including fences that start on a list item. For more than 160 tasks in the preview, use **Edit** for the rest.
 
 Tern persists the sidebar canvas and shares it with clients viewing the same session. They can see the displayed preview.
 
@@ -131,7 +131,7 @@ Tern persists the sidebar canvas and shares it with clients viewing the same ses
 
 **Edit** keeps the visible Files pane on your project while you type in the floating editor. If Files follows the workspace, Scratch temporarily pins that folder and restores following when you return to the workspace. Existing pins stay in place. If Tern’s local control connection is unavailable, Files may follow the editor instead. Select **Scratch** to return to the project.
 
-Switching sidebar views or hiding the sidebar saves and closes the floating editor Scratch opened. If the save fails or more edits arrive during the save, the editor stays open.
+Switching sidebar views or hiding the sidebar saves and closes the floating editor Scratch opened. If the save fails or more edits arrive during the save, the editor stays open. Return to Scratch and choose **Edit** to resume it. Leaving again retries the save.
 
 ## Keyboard shortcuts
 

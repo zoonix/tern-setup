@@ -8,12 +8,21 @@ local events, store, timers, widgets, commands = {}, {}, {}, {}, {}
 
 local function ignore() end
 
+-- The standalone interpreter has no JSON module. Compare nested inputs by value.
+local function encodeInputs(value)
+    if type(value) ~= 'table' then return string.format('%q',tostring(value)) end
+    local parts = {}
+    for key, item in value do table.insert(parts, tostring(key)..'='..encodeInputs(item)) end
+    table.sort(parts)
+    return '{'..table.concat(parts,',')..'}'
+end
+
 local function node(k, p, c) return { k = k, p = p, c = c } end
 local ui = { node = node, col = function(c) return node('col', nil, c) end,
     row = function(c) return node('row', nil, c) end, text = tostring, rule = tostring,
     button = function(label, p) return node('button', p) end, badge = tostring, span = tostring,
     progress = function(value, label) return node('progress', {value=value, label=label}) end }
-local tern = { ui = ui, plugin = { data = '/plugin-data' },
+local tern = { ui = ui, plugin = { id='omp-sidebar', data = '/plugin-data' }, json = {encode=tostring},
     chrome = { widget = function(id, spec) widgets[id] = spec end, refresh = ignore },
     command = function(spec) commands[spec.id] = spec.run end, on = function(name, fn) events[name] = fn end,
     timer = function(_, fn) table.insert(timers, fn) end, now = function() return 0 end,
@@ -35,6 +44,24 @@ for name in sidebar agents todo scratch history review changes servers commands;
     cat "lib/$name.luau" >> "$file"
     printf 'end)()\nmodules["./lib/%s"] = modules["./%s"]\n' "$name" "$name" >> "$file"
 done
+cat >> "$file" <<'LUA'
+do
+    local on = tern.on
+    tern.on = function(name, handler)
+        if name == 'notification_action' then error('tern.on: unknown window event `notification_action`') end
+        on(name, handler)
+    end
+    local legacy = (function()
+LUA
+cat lib/agents.luau >> "$file"
+cat >> "$file" <<'LUA'
+    end)()
+    local notice
+    legacy.notifications({toast=function(_, _, text) notice=text end})
+    assert(notice:find('0.9.58', 1, true))
+    tern.on = on
+end
+LUA
 cat window.luau >> "$file"
 printf '\n' >> "$file"
 cat >> "$file" <<'LUA'
@@ -47,13 +74,13 @@ assert(Sidebar.selected[1] == 'todo' and Sidebar.selected[2] == 'servers')
 local files = {}
 for i = 1, 1000 do files[i] = {path = 'file' .. i, unstaged = 'modified'} end
 local status = { conflicts = {}, staged = {{path = 'index'}}, unstaged = files }
-local _, changes = Changes.view(status)
+local _, changes = Changes.view('/one',status)
 assert(#changes == Sidebar.PAGE and changes[1].path == 'index' and changes[1].staged)
 Sidebar.offset = Sidebar.PAGE
-_, changes = Changes.view(status)
+_, changes = Changes.view('/one',status)
 assert(changes[1].path == 'file' .. Sidebar.PAGE and #changes == Sidebar.PAGE)
 local shrunk = {conflicts={},staged={},unstaged={table.unpack(files,1,Sidebar.PAGE)}}
-_, changes = Changes.view(shrunk)
+_, changes = Changes.view('/one',shrunk)
 assert(Sidebar.offset == 0 and #changes == Sidebar.PAGE and changes[1].path == 'file1')
 Sidebar.offset = Sidebar.PAGE
 local todoRows = Todo.view({pane=1}, {{items={{text='Last remaining task',status='active'}}}}).c
@@ -61,6 +88,9 @@ assert(Sidebar.offset == 0 and #todoRows == 3)
 local a, b = { pane = 1, command = 'omp', cwd = '/one' }, { pane = 2, command = 'omp', cwd = '/two' }
 local sent, errorText, surface, saved, read, appended, toast
 local windowKey = ''
+local function localCanvas()
+    return {{owner=OWNER,pane=9,about='OMP Sidebar for window 1'}}
+end
 local cx
 cx = {
     window_key = function() return windowKey end,
@@ -77,7 +107,7 @@ cx = {
             appended = {path, text}
             return {next=function(_, fn) fn({}, nil, cx) end}
         end },
-    canvas = {set = ignore}, layout = {close = function() error('closed after failed save') end},
+    canvas = {list=localCanvas, set = ignore}, layout = {close = function() error('closed after failed save') end},
 }
 Agents.preferred[1] = 2
 assert(Agents.source(cx, 1, nil) == b and Agents.source(cx, 1, 1) == a)
@@ -90,11 +120,12 @@ assert(Agents.paste_prompts(cx, b, {'hello'}) and sent[1] == 2)
 sent = nil
 do
     local data = {root='/one', scripts={}, managed={{pane=8,name='web',command='dev',status='running'}},
-        listeners={{pid=5,port=3000,birth='a',command='node',omp=true},
-                   {pid=6,port=4000,birth='b',command='node',pane=8}}}
+        listeners={{pid=5,port=3000,address='0.0.0.0',birth='a',command='node',omp=true},
+                   {pid=6,port=4000,address='[::]',birth='b',command='node',pane=8}}}
     Servers.state = {pane=9,target=1,data=data}
     local rows = Servers.view(data).c
-    assert(rows[3].c[2].p.text == 'OMP · node' and rows[4].c[2].p.text == 'Workspace · web')
+    assert(rows[3].c[2].p.text == 'OMP · node · 0.0.0.0' and rows[5].c[2].p.text == 'Workspace · web · [::]')
+    local previews = {rows[4].c[3], rows[6].c[3]}
     local panes = {[1]={kind='terminal',cwd='/one'},[9]={kind='plugin'}}
     local tab, op, reply, resolve = 2
     local preview = {
@@ -109,7 +140,7 @@ do
     Sidebar.project_root = function(_, _, callback) resolve=callback end
     local function click(row, defer)
         op = nil
-        assert(Servers.action(preview,{pane=9,act=rows[row].c[5].p.actions.click}))
+        assert(Servers.action(preview,{pane=9,act=previews[row].p.actions.click}))
         if not defer then resolve(preview, '/one') end
     end
     local function opened(id)
@@ -117,35 +148,35 @@ do
         panes[id] = {kind='browser',url=op.url..'/',tab=tab}
         reply({ok={block=id}},nil,preview)
     end
-    click(3)
-    assert(op.url == 'http://localhost:3000')
+    click(1)
+    assert(op.url == 'http://127.0.0.1:3000')
     opened(10)
-    click(4)
-    assert(op.op == 'goto' and op.block == 10 and op.url == 'http://localhost:4000')
+    click(2)
+    assert(op.op == 'goto' and op.block == 10 and op.url == 'http://[::1]:4000')
     panes[10].url = op.url..'/my-page'
     reply({ok={}},nil,preview)
-    click(3)
+    click(1)
     opened(11)
     panes[11].tab = 3
-    click(3)
+    click(1)
     opened(12)
     Servers.pane_closed(12)
-    click(3)
+    click(1)
     assert(op.op == 'open')
     local stale = reply
-    click(4)
+    click(2)
     opened(13)
-    panes[14] = {kind='browser',url='http://localhost:3000'}
+    panes[14] = {kind='browser',url='http://127.0.0.1:3000'}
     stale({ok={block=14}},nil,preview)
-    click(3)
+    click(1)
     assert(op.op == 'goto' and op.block == 13)
-    click(4)
+    click(2)
     opened(15)
     Servers.pane_closed(15)
-    click(3, true)
+    click(1, true)
     resolve(preview, '/other')
     assert(not op)
-    click(3, true)
+    click(1, true)
     tab = 3
     resolve(preview, '/one')
     assert(not op)
@@ -202,12 +233,10 @@ local rows = Agents.view(cx).c
 do
     local nav = Sidebar.view('agents', ui.col({})).c[2]
     local ids = {}
-    for _, group in nav.c do
-        for _, button in group.c do
-            local id = button.p.actions.click:sub(8)
-            assert(commands[id] and button.p.on == (id == 'agents'))
-            table.insert(ids, id)
-        end
+    for _, button in nav.c do
+        local id = button.p.actions.click:sub(8)
+        assert(commands[id] and button.p.on == (id == 'agents'))
+        table.insert(ids, id)
     end
     assert(table.concat(ids, ',') == 'agents,history,todo,changes,servers,scratch')
     assert(table.find(rows, 'Needs attention') < table.find(rows, 'Working'))
@@ -273,6 +302,17 @@ do
     for i=1,4 do table.insert(cards,field('card',{item='agent',status='running',ref='agent'..i})) end
     local bounded=visible()
     assert(bounded.agent3 and not bounded.agent4 and bounded['More work in OMP · Focus to view'])
+    local encode = tern.json.encode
+    tern.json.encode = encodeInputs
+    assert(Agents.view(cx,true) and not Agents.view(cx,true))
+    job.c[2].p.text = 'private output changed'
+    assert(not Agents.view(cx,true))
+    job.c[1].p.text = 'Compiling'
+    assert(Agents.view(cx,true))
+    surface.main.p.phases[1].items[2].status = 'done'
+    assert(Agents.view(cx,true))
+    surface.main.p.phases[1].items[2].status = 'active'
+    tern.json.encode = encode
     cx.session.surface = original
 end
 events.agent_state({pane=6}, cx)
@@ -286,7 +326,7 @@ assert(widgets.agents.render().command == 'plugin.omp-sidebar.agents')
 Agents.next_waiting(cx); assert(focused == 6 and errorText == 'No agents need input.')
 local both = {path='same.lua', staged='modified', unstaged='modified'}
 local mixed = {conflicts={}, staged={both}, unstaged={both}}
-local _, entries = Changes.view(mixed)
+local changeView, entries = Changes.view('/one',mixed)
 local requests, copied = {}, nil
 ui.diff = function(text, path) return node('diff', {text=text, path=path}) end
 cx.git = {diff=function(_, root, opts)
@@ -296,7 +336,25 @@ cx.copy = function(_, text) copied = text end
 Sidebar.selected[1] = 'changes'
 Changes.state = {pane=9, root='/one', status=mixed, rows=entries}
 
-local function click(act) events.canvas_action({owner=OWNER,pane=9,act=act}, cx) end
+local function buttonAction(view, name)
+    if type(view) ~= 'table' then return end
+    local action = view.p and view.p.actions and view.p.actions.click
+    if action and action:match('^[^=]+') == name then return action end
+    for _, child in view.c or {} do
+        local found = buttonAction(child, name)
+        if found then return found end
+    end
+end
+local function click(action)
+    local act, value = action:match('^(.-)=(.+)$')
+    events.canvas_action({owner=OWNER,pane=9,act=act or action,value=value}, cx)
+end
+local function diff(i)
+    click(assert(buttonAction(changeView,'diff-change-' .. i)))
+end
+local function askReview()
+    click(Changes.patch_view(Changes.state.preview).c[1].c[3].p.actions.click)
+end
 do
     local interrupted
     cx.agents.interrupt = function(_, id) interrupted = id end
@@ -309,51 +367,70 @@ do
     click(stop)
     assert(interrupted == roster[2].pane)
 end
-click('diff-change-1')
-click('diff-change-2')
+do
+    local state = Changes.state
+    local opened, open = false, cx.open
+    tern.fs = {exists=function() return true end}
+    cx.open = function() opened=true end
+    state.rows = {entries[2], entries[1]}
+    diff(1)
+    click(buttonAction(changeView,'open-change-1'))
+    state.rows = {{path='other.lua',staged=true}}
+    diff(1)
+    state.rows, state.root = entries, '/other'
+    diff(1)
+    assert(not opened and #requests == 0 and not state.preview)
+    state.root, cx.open = '/one', open
+end
+diff(1)
+diff(2)
 assert(requests[1].opts.staged and not requests[2].opts.staged and requests[2].opts.path == 'same.lua')
 local patch = '@@ -1 +1 @@\n-old\n+' .. string.rep('new', 10000)
 requests[2].callback(patch, nil, cx)
 requests[1].callback('stale', nil, cx)
-click('copy-patch')
-assert(copied == patch)
 local displayed = Changes.patch_view(Changes.state.preview).c
+click(displayed[1].c[2].p.actions.click)
+assert(copied == patch)
 assert(displayed[#displayed].k == 'diff' and #displayed[#displayed].p.text < #patch)
 Agents.preferred[1] = 1
 a.state = 'idle'
 cx.agents.list = function() return {a} end
-tern.json = {encode=function(s) return string.format('%q',s) end}
+tern.json = {encode=function(s) return if type(s) == 'string' then string.format('%q',s) else tostring(s) end}
 local resolve
 cx.git.repo = function() return {next=function(_, callback) resolve=callback end} end
 sent = nil
-click('review-patch')
-click('diff-change-2')
+askReview()
+diff(2)
 assert(Changes.state.preview == nil)
 resolve({root='/one'},nil,cx)
 assert(not sent)
-click('diff-change-2')
+diff(2)
 requests[3].callback(patch,nil,cx)
 Sidebar.roots['/one'] = {path='/other', expires=100}
-click('review-patch')
+askReview()
 assert(not sent and errorText == 'Changes and OMP projects differ')
 Sidebar.roots['/one'] = {path='/one', expires=100}
 a.state = 'working'
-click('review-patch')
+askReview()
 assert(not sent)
 a.state = 'idle'
 surface.main = {k='editor',p={text='draft',sendable=true}}
-click('review-patch')
+askReview()
 assert(not sent and errorText == "OMP's prompt has a draft")
 surface.main.p.text = ''
-click('review-patch')
+askReview()
 assert(sent[1] == 1 and sent[2]:find('index to working tree',1,true) and sent[2]:find('"same.lua"',1,true))
 assert(sent[2]:sub(-1) == '\r' and not sent[2]:find('newnew',1,true) and focused == 1)
 sent = nil
-click('diff-change-1')
-click('review-patch')
+diff(1)
+click(displayed[1].c[3].p.actions.click)
 assert(not sent)
 requests[4].callback('staged patch',nil,cx)
-click('review-patch')
+copied = nil
+click(displayed[1].c[2].p.actions.click)
+click(displayed[1].c[3].p.actions.click)
+assert(not sent and not copied)
+askReview()
 assert(sent[2]:find('HEAD to index',1,true) and not sent[2]:find('working tree',1,true))
 do
     local Review = modules['./review']
@@ -370,7 +447,7 @@ do
         answer(text,nil,cx)
     end
     local function expand(i, text)
-        click('diff-change-' .. i)
+        diff(i)
         requests[#requests].callback(text,nil,cx)
     end
     local diff = '--- a/file\n+++ b/file\n@@ -5,2 +7,2 @@\n context\n-before\n+after\n\\ No newline at end of file\n@@ -30 +42 @@\n-last\n+next'
@@ -408,7 +485,12 @@ do
     sent = nil
     expand(2,diff)
     add(3,'Check me')
+    Sidebar.roots['/one'] = nil
+    local before = #requests
     click('send-feedback-' .. review.version)
+    assert(#requests == before)
+    resolve({root='/one'},nil,cx)
+    assert(#requests == before + 1)
     requests[#requests].callback(diff .. ' changed',nil,cx)
     assert(not sent and review.comments[1].stale and not review.marks['wsame.lua'])
     click('remove-note-' .. review.version .. '-1')
@@ -427,8 +509,26 @@ do
     local function complete(label, other)
         phases[1].items = {{text=label,status='active'}, other}
         sent = nil
-        events.canvas_action({owner=OWNER,pane=9,act='todo-done',value=tern.sha256(label)}, cx)
+        local button = Todo.view(a, phases).c[3].c[1]
+        local act, value = button.p.actions.click:match('^(.-)=(.+)$')
+        events.canvas_action({owner=OWNER,pane=9,act=act,value=value}, cx)
     end
+    local list, prompt = cx.agents.list, cx.prompt
+    cx.agents.list = function() return {a,b} end
+    local answer
+    cx.prompt = function() return {next=function(_, cb) answer=cb end} end
+    local add = Todo.view(a, phases).c[1].c[2].p.actions.click
+    click(add)
+    Agents.preferred[1] = 2
+    sent = nil
+    answer('New task', nil, cx)
+    assert(not sent)
+    answer = nil
+    click(add)
+    assert(not answer)
+    complete('Shared task')
+    assert(not sent)
+    Agents.preferred[1], cx.agents.list, cx.prompt = 1, list, prompt
     for _, label in {'', ' ', '\t', '\u{a0}', '\u{2007}\u{3000}', '\u{feff}', ' padded ', 'a\nb'} do
         complete(label)
         assert(not sent)
@@ -460,7 +560,6 @@ end
 tern.process = {run=function(_, _, callback)
     callback({status=0,stdout='/plugin-data/scratch\n'},cx)
 end}
-tern.fs = {exists=function() return true end}
 cx.agents.transcript = function() return {{role='user',text='plan\nthis'}} end
 local function action(message, name)
     for _, item in message.p.actions do
@@ -556,9 +655,11 @@ click('page-next')
 assert(rendered[4].c[1] == 'query 5' and rendered[#rendered].c[1] == 'query 1')
 click('history-clear')
 assert(#History.search(many, 'not present') == 0)
+local oldShown = Sidebar.shown
+Sidebar.shown = {tab=1,pane=9}
 History.state = History.new(0)
 cx.agents.transcript = function() return {} end
-History.view(History.read(cx, a), a.cwd)
+Sidebar.refresh(cx)
 local resumed = string.rep('hello ', 200)
 timers[#timers](cx)
 assert(rendered[2].k == 'empty')
@@ -597,7 +698,35 @@ do
     answer('another', nil, cx)
     assert(not History.state.results and rendered[2].c[1] == 'another session')
 end
-Sidebar.refresh = old_refresh
+do
+    local probes = 0
+    cx.agents.transcript = function(_, pane, opts)
+        assert(pane == 1)
+        if opts.last == 8 then probes += 1 end
+        return messages
+    end
+    local previous = rendered
+    table.remove(timers)(cx)
+    assert(probes == 1 and rendered == previous)
+    messages = {}
+    table.remove(timers)(cx)
+    assert(rendered[2].k == 'empty')
+    messages = {{role='user',text='resumed while idle'}}
+    table.remove(timers)(cx)
+    assert(rendered[2].c[1] == 'resumed while idle')
+    Sidebar.selected[1] = 'scratch'
+    local before = probes
+    table.remove(timers)(cx)
+    assert(probes == before and not History.state.watching)
+end
+Sidebar.shown, Sidebar.refresh = oldShown, old_refresh
+local function canvasBody(change)
+    if change.set then return assert(change.set.body) end
+    for _, child in change.view.c do
+        if type(child) == 'table' and child.p and child.p.key == 'body' then return child end
+    end
+    error('missing keyed sidebar body')
+end
 do
     local session, layout, canvas, open, root = cx.session, cx.layout, cx.canvas, cx.docs.open, Sidebar.project_root
     local pane, preview, pending, closed, editing, parts
@@ -606,8 +735,10 @@ do
         pane=function(_, id) return if id == 1 then {kind='terminal',cwd='/one'} else pane end,
         panes=function() return {pane} end, read=function() return {kind='file',dirty=false} end,
     }
-    cx.canvas = {set=function(_, _, change)
-        local rows = change.view.c[4].c
+    cx.canvas = {list=localCanvas, set=function(_, _, change)
+        local body = canvasBody(change)
+        assert(body.p.grow == 1 and body.p.basis == 0)
+        local rows = body.c
         parts = rows[#rows].c
         preview = parts[1]
     end}
@@ -631,8 +762,9 @@ do
     pending(cx,'/one')
     read('# Notes',nil,cx)
     assert(not pane and preview.k == 'md' and preview.p.text == '# Notes' and preview.p.run == false)
-    local original = '```md\r\n- [ ] example\r\n```\r\n- [ ] café\r\n- [ ] café\r\n'
-    local checked = '```md\r\n- [ ] example\r\n```\r\n- [ ] café\r\n- [x] café\r\n'
+    local examples = '```md\r\n- [ ] example\r\n```\r\n- ```md\r\n  - [ ] nested\r\n  ```\r\n1. ~~~\r\n   - [ ] ordered\r\n    ~~~~\r\n'
+    local original = examples .. '- [ ] café\r\n- [ ] café\r\n'
+    local checked = examples .. '- [ ] café\r\n- [x] café\r\n'
     local function previewText(text)
         Scratch.show(cx,9,1,1,ignore)
         pending(cx,'/one')
@@ -677,26 +809,71 @@ do
     Sidebar.local_helper = function(_, _, done) status=done; return true end
     local following = {shown=true,pinned=false,pane=1,root='/one'}
     click('scratch-edit')
-    status(cx,following)
     pending(cx,'/other')
-    assert(not pane and pins == 0)
+    assert(not status and not pane and pins == 0)
     click('scratch-edit')
-    status(cx,following)
     pending(cx,'/one')
-    assert(pane.floating and editing == 7 and pins == 1)
+    cx.session.focused = function() return 2 end
+    status(cx,following)
+    assert(not pane and pins == 0)
+    cx.session.focused = function() return 1 end
+    status = nil
+    click('scratch-edit')
+    assert(not status)
+    pending(cx,'/one')
+    status(cx,{shown=true,pinned=true,pane=1,root='/one'})
+    assert(pane.floating and editing == 7 and pins == 0)
+    cx.session.read = function() return {kind='file',dirty=true,size=7} end
+    previewText('draft A')
+    assert(preview.p.text == 'draft A')
+    previewText('draft B')
+    assert(preview.p.text == 'draft B')
+    saved(true,nil,cx)
+    cx.session.read = function() return {kind='file',dirty=false} end
+    do
+        local timer, delays = tern.timer, {}
+        tern.timer = function(ms)
+            table.insert(delays, ms)
+            return {cancel=ignore}
+        end
+        poll_view('scratch',1)
+        Scratch.by_tab[1].editor = nil
+        poll_view('scratch',1)
+        Scratch.by_tab[1].editor = 7
+        poll_view('scratch',1)
+        poll_view(nil)
+        assert(delays[2] > delays[1] and delays[3] == delays[1])
+        tern.timer = timer
+    end
+    click('scratch-edit')
+    pending(cx,'/one')
+    status(cx,following)
+    assert(pins == 1)
     Scratch.restore_files(cx,1)
     status(cx,{shown=true,pinned=true,pane=1,root='/one'})
     assert(pins == 2)
     click('scratch-edit')
-    status(cx,{shown=true,pinned=true,pane=1,root='/custom'})
     pending(cx,'/one')
+    status(cx,{shown=true,pinned=true,pane=1,root='/custom'})
     assert(pins == 2)
     click('scratch-edit')
-    status(cx,following)
     pending(cx,'/one')
+    status(cx,following)
     Scratch.restore_files(cx,1)
     status(cx,{shown=true,pinned=true,pane=1,root='/custom'})
     assert(pins == 3)
+    for _, success in {false, true} do
+        Scratch.leave(cx,1)
+        cx.session.read = function() return {kind='file',dirty=true} end
+        saved(success,'disk full',cx)
+        assert(not closed)
+        cx.session.read = function() return {kind='file',dirty=false} end
+        previewText(original)
+        click('scratch-edit')
+        pending(cx,'/one')
+        status(cx,nil)
+        assert(Scratch.editor(cx,1) == 7)
+    end
     Sidebar.local_helper, cx.action = helper, oldAction
     Scratch.show(cx,9,1,1,ignore)
     pending(cx,'/one')
@@ -764,6 +941,21 @@ do
     cx.board, cx.pick, cx.docs.open = board, pick, open
     Sidebar.selected[1], Scratch.by_tab[1] = 'history', nil
 end
+do
+    local canvas, writes = cx.canvas, {}
+    cx.canvas = {list=localCanvas, set=function(_, _, change) table.insert(writes,change) end}
+    local encode = tern.json.encode
+    tern.json.encode = encodeInputs
+    Sidebar.paint(cx,9,'changes',ui.col({'Clean'}))
+    Sidebar.paint(cx,9,'changes',ui.col({'Clean'}))
+    assert(#writes == 1 and canvasBody(writes[1]).c[1] == 'Clean')
+    Sidebar.paint(cx,9,'changes',node('text',{text='One file'}))
+    assert(#writes == 2 and writes[2].set.body.p.text == 'One file' and canvasBody(writes[2]).p.key == 'body')
+    Sidebar.paint(cx,9,'servers',node('text',{text='One file'}))
+    assert(#writes == 3 and writes[3].view and canvasBody(writes[3]).p.text == 'One file')
+    tern.json.encode = encode
+    cx.canvas = canvas
+end
 local adds, dels = Sidebar.line_totals({staged={{staged_stat={3,1}}}, unstaged={{unstaged_stat={2,4}}, {}}})
 assert(adds == 5 and dels == 5)
 local pending
@@ -772,9 +964,37 @@ cx.git.repo = function(_, pane)
     return {next=function(_, callback) pending=callback end}
 end
 cx.hosts.list = function() return {{kind='local',panes={1}}, {kind='remote',name='Build',panes={2}}} end
+do
+    local roots, now = Sidebar.roots, tern.now
+    local clock = 60000
+    tern.now = function() return clock end
+    Sidebar.roots = {['/expired']={path='/old',expires=clock}, ['/one']={path='/old',expires=clock}}
+    local result
+    Sidebar.project_root(cx,1,function(_,root) result=root end)
+    assert(not result and not Sidebar.roots['/one'])
+    pending({root='/fresh'},nil,cx)
+    assert(result == '/fresh' and not Sidebar.roots['/expired'])
+    clock += 1
+    Sidebar.roots['/other'] = {path='/other',expires=clock+30000}
+    clock += 29999
+    Sidebar.apply_repo(cx,{cwd='/new',root='/new',sidebar=9,servers_due=clock+1},
+        {root='/new',branch='main',ahead=0,behind=0},'changes')
+    assert(not Sidebar.roots['/one'] and Sidebar.roots['/other'] and Sidebar.roots['/new'])
+    Sidebar.roots, tern.now = roots, now
+end
 Sidebar.refresh_project(cx,9,1,'history')
 Sidebar.project.repo = {branch='main',ahead=2,behind=1}
 assert(Sidebar.project_header(Sidebar.project).c[2].c[1].p.text == 'main ↑2 ↓1')
+do
+    local canvas, writes = cx.canvas, 0
+    cx.canvas = {list=localCanvas, set=function() writes += 1 end}
+    Sidebar.project.servers_due = 100
+    Sidebar.apply_repo(cx, Sidebar.project, {root='/one',branch='main',ahead=2,behind=1}, 'changes')
+    assert(writes == 0)
+    Sidebar.apply_repo(cx, Sidebar.project, {root='/one',branch='main',ahead=3,behind=1}, 'changes')
+    assert(writes == 1)
+    cx.canvas = canvas
+end
 Sidebar.collapsed = true
 assert(#Sidebar.project_header(Sidebar.project).c == 1)
 Sidebar.collapsed = false
@@ -782,7 +1002,8 @@ Sidebar.refresh_project(cx,9,2,'history')
 pending({root='/stale'},nil,cx)
 assert(Sidebar.project.host == 'Build' and Sidebar.project.root ~= '/stale' and #Sidebar.project_header(Sidebar.project).c == 1)
 do
-    local originalRoots = Sidebar.roots
+    local originalRoots, originalView = Sidebar.roots, Sidebar.selected[1]
+    Sidebar.selected[1] = 'changes'
     Sidebar.roots = {['/one']={path='/parent', expires=100}}
     local descriptor = {root='/one', branch='nested',ahead=0,behind=0}
     Sidebar.collapsed = true
@@ -826,13 +1047,13 @@ do
         assert(not Changes.state.context)
         Sidebar.local_helper = original
     end
-    Changes.action(cx,1,{pane=9,act='diff-change-1'})
+    click(buttonAction(Changes.view(Changes.state.root,Changes.state.status),'diff-change-1'))
     local loading = #requests
     refresh()
     refresh()
     assert(#requests == loading)
     requests[loading].callback('nested patch',nil,cx)
-    Changes.action(cx,1,{pane=9,act='copy-patch'})
+    click(Changes.patch_view(Changes.state.preview).c[1].c[2].p.actions.click)
     assert(copied == 'nested patch')
     refresh()
     assert(#requests == loading + 1)
@@ -841,8 +1062,9 @@ do
     requests[loading + 1].callback('stale patch',nil,cx)
     assert(Changes.state.root == '/parent' and not Changes.state.preview and Sidebar.project.root == '/parent')
     local helper, redraw = Sidebar.local_helper, Sidebar.refresh
-    local captures = {}
-    Sidebar.local_helper = function(argv, _, done)
+    local captures, inputs = {}, {}
+    Sidebar.local_helper = function(argv, input, done)
+        table.insert(inputs, input)
         table.insert(captures, done)
         return true
     end
@@ -862,10 +1084,14 @@ do
     descriptor.root = '/one'
     local current = {staged={{path='both',staged='modified'}}, conflicts={}, unstaged={
         {path='existing',unstaged='modified'}, {path='both',unstaged='modified'}, {path='new',unstaged='untracked'}}}
-    Sidebar.refresh = function()
-        Changes.scan(cx,9,1,ignore,a)
+    local function reply()
         pending(descriptor,nil,cx)
         statusReply(current,nil,cx)
+    end
+    Sidebar.refresh = function()
+        pending = nil
+        Changes.scan(cx,9,1,ignore,a)
+        if pending then reply() end
     end
     Sidebar.refresh()
     local function filter(id)
@@ -875,12 +1101,17 @@ do
     filter('before')
     assert(#Changes.state.rows == 3 and Changes.state.rows[2].path == 'existing')
     filter('since')
-    captures[3](cx,{root='/one',files={both='edited',existing='unchanged',new='added'}})
+    local paths = inputs[3]:split('\0')
+    table.sort(paths)
+    assert(inputs[2] == '' and table.concat(paths, ',') == 'both,existing')
+    captures[3](cx,{root='/one',files={both='edited',existing='unchanged'}})
     local visible = Changes.state.rows
     assert(#visible == 3 and visible[1].staged and visible[2].path == 'both' and visible[3].path == 'new')
     Sidebar.refresh()
     filter('all')
+    assert(not pending)
     captures[4](cx,{root='/one',files={}})
+    reply()
     assert(#Changes.state.rows == 4)
     filter('since')
     captures[5](cx,nil)
@@ -895,7 +1126,82 @@ do
     assert(not Changes.state.baseline)
     Sidebar.local_helper, Sidebar.refresh = helper, redraw
     Sidebar.clear_project()
-    Sidebar.roots, Sidebar.collapsed = originalRoots, false
+    Sidebar.roots, Sidebar.collapsed, Sidebar.selected[1] = originalRoots, false, originalView
+end
+do
+    local git, selected = cx.git, Sidebar.selected[1]
+    Sidebar.selected[1] = 'changes'
+    local repos, statuses, diffs = {}, {}, {}
+    local function queue(callbacks)
+        return {next=function(_,fn) table.insert(callbacks,fn) end}
+    end
+    cx.git = {
+        repo=function() return queue(repos) end,
+        status=function() return queue(statuses) end,
+        diff=function(_,root,opts)
+            return {next=function(_,fn) table.insert(diffs,{path=opts.path,done=fn,root=root}) end}
+        end,
+    }
+    local function scan() Changes.scan(cx,9,1,ignore) end
+    local repo = {root='/queue'}
+    local clean = {conflicts={},staged={},unstaged={}}
+    for i=1,12 do scan() end
+    assert(#repos == 1)
+    repos[1](repo,nil,cx)
+    scan()
+    statuses[1](clean,nil,cx)
+    assert(#repos == 2 and #statuses == 1)
+    repos[2](repo,nil,cx)
+    statuses[2](nil,'unavailable',cx)
+    assert(not Changes.state and #repos == 2)
+    scan()
+    scan()
+    Sidebar.revision += 1
+    scan()
+    assert(#repos == 4)
+    repos[3]({root='/superseded'},nil,cx)
+    assert(#statuses == 2 and #repos == 4)
+    repos[4](repo,nil,cx)
+    local review = modules['./review'].project(repo.root)
+    local files = {}
+    for i=1,8 do
+        local path = 'item' .. i
+        files[i] = {path=path,unstaged='modified'}
+        review.marks['w'..path] = {row={path=path,staged=false},digest=tern.sha256('same')}
+    end
+    review.comments = {{patch=review.marks.witem1,stale=false,text='check',line='new 1'}}
+    local status = {conflicts={},staged={},unstaged=files}
+    statuses[3](status,nil,cx)
+    assert(#diffs == 4)
+    local view = Changes.view(repo.root,status)
+    local function expand(path)
+        click(buttonAction(view,'diff-change-' .. path:match('%d+')))
+    end
+    expand(diffs[1].path)
+    assert(#diffs == 4 and Changes.state.preview.loading)
+    diffs[1].done('changed',nil,cx)
+    assert(Changes.state.preview.patch == 'changed' and not review.marks['w'..diffs[1].path] and #diffs == 5)
+    local _, queued = next(Changes.state.pending)
+    expand(queued.path)
+    assert(#diffs == 6 and diffs[6].path == queued.path)
+    diffs[6].done('same',nil,cx)
+    diffs[2].done(nil,'transient error',cx)
+    assert(#diffs == 7 and review.marks['w'..diffs[2].path])
+    for _,i in {3,4,5,7,8} do diffs[i].done('same',nil,cx) end
+    assert(#diffs == 8 and not Changes.state.pending)
+    local seen = {}
+    for _,request in diffs do
+        assert(request.root == repo.root and not seen[request.path])
+        seen[request.path] = true
+    end
+    scan()
+    repos[5](nil,'missing',cx)
+    scan()
+    assert(#repos == 6)
+    repos[6](repo,nil,cx)
+    statuses[4](clean,nil,cx)
+    assert(#Changes.state.rows == 0)
+    cx.git, Sidebar.selected[1], Changes.state = git, selected, nil
 end
 focused = 1
 cx.session.pane = function(_, id) return {kind='terminal', cwd=if id == 1 then '/one' else '/two'} end
@@ -1066,9 +1372,64 @@ do
     commands.toggle(cx)
     assert(closed[42] and not closed[41] and not store['enabled:2'] and store['enabled:'])
     assert(widgets.toggle.render().title == 'Show OMP sidebar')
+    cx.canvas.list = localCanvas
     windowKey = ''
     commands.history(cx)
     assert(widgets.toggle.render().title == 'Hide OMP sidebar' and not store['enabled:2'])
+end
+do
+    local canvas, layout, timer, refresh = cx.canvas, cx.session.layout, tern.timer, Sidebar.refresh
+    local text = ui.text
+    ui.text = function(value) return node('text',{text=value}) end
+    local replica, writes, deferred = localCanvas(), {}, nil
+    Sidebar.refresh = render
+    cx.canvas = {list=function() return replica end, set=function(_, pane, change)
+        assert(pane == 9)
+        table.insert(writes, change)
+    end}
+    local layoutReads, tick = 0
+    cx.session.layout = function()
+        layoutReads += 1
+        return {root={split='right',ratio=0.76,{pane=1},{pane=9}},floats={}}
+    end
+    tern.timer = function(ms, callback)
+        if ms == 120 then deferred = callback elseif ms == 1000 then tick = callback end
+        return {cancel=ignore}
+    end
+    Sidebar.selected[1], focused = 'todo', 1
+    render(cx)
+    local before = #writes
+    assert(canvasBody(writes[before]).k == 'empty')
+    layoutReads = 0
+    tick(cx)
+    assert(layoutReads == 0 and #writes == before)
+    focused = 2
+    tick(cx)
+    assert(layoutReads > 0 and Sidebar.project.target == 2)
+    focused = 1
+    tick(cx)
+    assert(Sidebar.project.target == 1)
+    before = #writes
+    replica[1].about = 'OMP Sidebar for window 2'
+    Sidebar.paint(cx,9,'changes',ui.text('late response'))
+    Sidebar.paint_project(cx,Sidebar.project)
+    tick(cx)
+    assert(#writes == before and not Sidebar.shown)
+    focused = 9
+    render(cx,true)
+    assert(focused == 1 and #writes == before+1 and writes[#writes].about == 'OMP Sidebar for window 1')
+    local first = deferred
+    deferred = nil
+    render(cx)
+    first(cx)
+    assert(#writes == before+1 and deferred)
+    replica[1].about = writes[#writes].about
+    deferred(cx)
+    assert(canvasBody(writes[#writes]).k == 'empty' and Sidebar.shown.pane == 9)
+    ui.text = text
+    poll_view(nil)
+    Sidebar.clear_project()
+    cx.canvas, cx.session.layout, tern.timer, Sidebar.refresh = canvas, layout, timer, refresh
 end
 Sidebar.shown, Sidebar.work[1], focused = {tab=1,pane=9}, 1, 9
 click('select-scratch')
@@ -1117,7 +1478,7 @@ do
     cx.prompt = function() return {next=function(_, cb) cb('finished', nil, cx) end} end
     commands['search-history'](cx)
     assert(openedMode == 'history' and History.state.results[1].text == 'finished')
-    local scratch = {sidebar=9,root='/one',text='- [x] done\n```\n- [ ] example\n```\n- [ ] next task'}
+    local scratch = {sidebar=9,root='/one',text='- [x] done\n```\n- [ ] example\n```\n+ ```md\n  - [ ] nested\n  ```\n1) ~~~\n   - [ ] sample\n- [ ] next task'}
     Scratch.by_tab[1] = scratch
     sent = nil
     commands['run-next'](cx)
@@ -1128,10 +1489,15 @@ do
     assert(sent[1] == 1 and sent[2] == '\27[200~next task\27[201~\r')
     sent, Sidebar.selected[1] = nil, 'changes'
     local row = {path='test.lua',staged=false}
-    Changes.state = {pane=9,root='/one',preview={row=row,patch='diff',version={row=row,digest=tern.sha256('diff')}}}
+    Changes.state = {pane=9,root='/one',preview={id=42,row=row,patch='diff',version={row=row,digest=tern.sha256('diff')}}}
     commands['review-diff'](cx)
     assert(sent[1] == 1 and sent[2]:find('test.lua',1,true))
-    sent, Changes.state.preview.loading = nil, true
+    sent, Sidebar.roots['/one'], pending = nil, nil, nil
+    commands['review-diff'](cx)
+    Changes.state.preview.id = 43
+    pending({root='/one'},nil,cx)
+    assert(not sent and errorText == 'Diff changed. Try again.')
+    Changes.state.preview.loading = true
     commands['review-diff'](cx)
     assert(not sent and toast == 'info')
     Sidebar.selected[1] = 'servers'
@@ -1169,24 +1535,27 @@ cx.run = function(_, id, text)
     table.insert(runs, text)
     panes[id] = {at_prompt=false, running={line=text:sub(1,-2)}}
 end
-local function serverAction(act) assert(Servers.action(cx,{pane=9,act=act})) end
+local function serverAction(action)
+    local act, value = action:match('^(.-)=(.+)$')
+    assert(Servers.action(cx,{pane=9,act=act or action,value=value}))
+end
 local function serverButton(view, act)
     for _, row in view.c do
         if type(row) ~= 'table' then continue end
         for _, item in row.c or {row} do
-            if type(item) == 'table' and item.p and item.p.actions and item.p.actions.click == act then
+            if type(item) == 'table' and item.p and item.p.actions and item.p.actions.click:match('^[^=]+') == act then
                 return item.p, row
             end
         end
     end
 end
 do
-    local one = {pid=123,port=3000,birth='start1',command='web'}
-    local two = {pid=124,port=4000,birth='start2',command='api'}
+    local one = {pid=123,port=3000,address='127.0.0.2',birth='start1',command='web'}
+    local two = {pid=124,port=4000,address='[::1]',birth='start2',command='api'}
     data.listeners = {one,two}
-    local buttons = Servers.view(data).c[3].c
-    local open, stop = buttons[3].p.actions.click, buttons[4].p.actions.click
-    assert(buttons[4].p.aria:find('3000') and buttons[4].p.title:find('web'))
+    local buttons = Servers.view(data).c[4].c
+    local open, stop = buttons[1].p.actions.click, buttons[2].p.actions.click
+    assert(buttons[2].p.aria:find('127.0.0.2:3000', 1, true) and buttons[2].p.title:find('web'))
     local url, stopped
     cx.open = function(_, value) url=value end
     local helper, encode = Sidebar.local_helper, tern.json.encode
@@ -1196,9 +1565,13 @@ do
     data.listeners = {two,one}
     serverAction(open)
     serverAction(stop)
-    assert(url == 'http://localhost:3000' and stopped.pid == 123 and stopped.birth == 'start1')
+    assert(url == 'http://127.0.0.2:3000' and stopped.pid == 123 and stopped.birth == 'start1' and stopped.address == one.address)
     url, stopped = nil, nil
-    one.birth = 'start3'
+    one.address = '127.0.0.1'
+    serverAction(open)
+    serverAction(stop)
+    assert(not url and not stopped)
+    one.address, one.birth = '127.0.0.2','start3'
     serverAction(open)
     serverAction(stop)
     assert(not url and not stopped)
@@ -1206,6 +1579,7 @@ do
     serverAction(stop)
     assert(not stopped)
     data.root, data.listeners = '/repo', {}
+    tern.json.encode = encodeInputs
     local now, clock, pendingScripts, view = tern.now, 0
     tern.now = function() return clock end
     local listeners = {one, two}
@@ -1230,6 +1604,16 @@ do
     listeners = {two}
     poll()
     assert(not pendingScripts and serverButton(view, 'start-b') and Servers.state.data.listeners[1] == two)
+    local unchanged = view
+    poll()
+    assert(view == unchanged)
+    local preset = {pin={b=true},include={}}
+    store['server-preset:' .. tern.sha256('/repo')] = preset
+    poll()
+    assert(view ~= unchanged and table.find(view.c, 'Favorites'))
+    preset.pin.b = nil
+    poll()
+    assert(not table.find(view.c, 'Favorites'))
     clock = 31000
     poll()
     local stale = assert(pendingScripts)
@@ -1280,20 +1664,45 @@ do
     Servers.view(data)
 end
 assert(#runs == 0)
-data.root = '/another'
-serverAction('start-workspace')
-assert(#runs == 0)
-data.root = '/repo'
+do
+    local button = serverButton(Servers.view(data), 'start-a').actions.click
+    Sidebar.roots['/another'] = {path='/another',expires=100}
+    panes[1].cwd = '/another'
+    serverAction(button)
+    assert(#runs == 0)
+    data.root = '/another'
+    serverAction(button)
+    assert(#runs == 0)
+    data.root, panes[1].cwd = '/repo', '/repo'
+    serverAction(button)
+    assert(#runs == 1 and runs[1] == "cd '/repo' && npm run web\r")
+    Servers.pane_closed(50)
+    runs, panes[50] = {}, nil
+end
+local function workspaceAction()
+    return assert(buttonAction(Servers.view(data), 'start-workspace'))
+end
+local originalWorkspace = workspaceAction()
+do
+    local key = 'server-preset:' .. tern.sha256('/another')
+    store[key] = {pin={},include={a=true}}
+    data.root, panes[1].cwd = '/another', '/another'
+    Servers.view(data)
+    serverAction(originalWorkspace)
+    assert(#runs == 0)
+    data.root, panes[1].cwd, store[key] = '/repo', '/repo', nil
+    Servers.view(data)
+end
 Servers.start_workspace(cx, 10)
 assert(#runs == 0)
 commands['start-workspace'](cx)
 assert(#runs == 1 and runs[1] == "cd '/repo' && npm run web\r")
-serverAction('start-workspace')
+serverAction(originalWorkspace)
 assert(#runs == 1)
 do
     local prefs = store['server-preset:' .. tern.sha256('/repo')]
     prefs.include.b = true
-    serverAction('start-workspace')
+    serverAction(originalWorkspace)
     assert(#runs == 1 and table.find(Servers.view(data).c, 'web, api'))
     prefs.include.b = nil
     local pane = {pane=50, name='web', command=runs[1]:sub(1,-2), status='running', busy=true, output_shown=false}
@@ -1342,16 +1751,23 @@ serverAction('servers-edit')
 serverAction('include-b')
 serverAction('servers-edit')
 assert(table.find(Servers.view(data).c, 'web, api'))
-serverAction('start-workspace')
+serverAction(originalWorkspace)
+local ordered = workspaceAction()
+data.scripts = {scripts[2],scripts[1]}
+Servers.view(data)
+serverAction(ordered)
+assert(#runs == 1)
+data.scripts = scripts
+serverAction(workspaceAction())
 assert(#runs == 2 and runs[2] == "cd '/repo' && npm run api\r")
 data.scripts = {scripts[2]}
 Servers.view(data)
 panes[50] = {at_prompt=true}
-serverAction('start-workspace')
+serverAction(workspaceAction())
 assert(#runs == 2)
 panes[51] = {kind='terminal',at_prompt=true,draft='echo sensitive'}
 events.focus({pane=51,tab=2}, cx)
-serverAction('start-workspace')
+serverAction(workspaceAction())
 assert(#runs == 3 and panes[51].draft == 'echo sensitive' and panes[52].running)
 panes[52] = {kind='terminal',at_prompt=true,draft='echo sensitive'}
 events.focus({pane=52,tab=2}, cx)
@@ -1375,10 +1791,15 @@ do
     Sidebar.offset = Sidebar.PAGE
     view = Servers.view(data)
     assert(serverButton(view, 'start-workspace') and view.c[3]:find('npm run task' .. (Sidebar.PAGE+1),1,true))
+    local reviewed = buttonAction(view, 'start-workspace')
     data.scripts[1] = {id='fff', path='tools', name='tools · other', command='cd ./tools && npm run other'}
     prefs.include.fff = true
     view = Servers.view(data)
     assert(Sidebar.offset == 0 and not serverButton(view, 'start-workspace') and view.c[3]:find('npm run other',1,true))
+    Sidebar.offset = Sidebar.PAGE
+    Servers.view(data)
+    serverAction(reviewed)
+    assert(#runs == 4)
     serverAction('servers-review')
     Sidebar.offset = Sidebar.PAGE
     assert(serverButton(Servers.view(data), 'start-' .. data.scripts[Sidebar.PAGE+1].id))

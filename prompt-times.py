@@ -107,18 +107,39 @@ def find_times(lines, wanted, cache=None):
         if item and item[0] in matches:
             matches[item[0]].append(ident)
 
+    # Sibling branches often share a long chain of non-prompt entries.
+    nearest = {}
+
+    def prompt_ancestor(ident):
+        skipped = []
+        while ident in by_id:
+            if ident in nearest:
+                ident = nearest[ident]
+                break
+            parent, item = by_id[ident]
+            if item:
+                break
+            nearest[ident] = None  # Break cycles before walking further.
+            skipped.append(ident)
+            ident = parent
+        for link in skipped:
+            nearest[link] = ident
+        return ident
+
     # /resume can select any earlier branch, not necessarily the last journal entry.
     times = None
     for leaf in matches[wanted[0]]:
         branch = []
         seen = set()
-        while leaf in by_id and leaf not in seen and len(branch) < len(wanted):
+        while leaf in by_id and leaf not in seen:
             seen.add(leaf)
-            leaf, item = by_id[leaf]
-            if item:
-                if item[0] != wanted[len(branch)]:
-                    break
-                branch.append(item[1])
+            parent, item = by_id[leaf]
+            if item[0] != wanted[len(branch)]:
+                break
+            branch.append(item[1])
+            if len(branch) == len(wanted):
+                break
+            leaf = prompt_ancestor(parent)
         if len(branch) == len(wanted):
             if times is not None:
                 return [None] * len(wanted)  # Two branches have identical visible prompts.

@@ -5,12 +5,31 @@ from pathlib import Path
 import runpy
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 history = runpy.run_path(str(Path(__file__).with_name('prompt-times.py')))
 
 
 class PromptTimesTests(unittest.TestCase):
+    def test_shared_ancestry_and_cycles(self):
+        class Entries(dict):
+            reads = 0
+
+            def __getitem__(self, key):
+                if isinstance(key, int):
+                    self.reads += 1
+                return super().__getitem__(key)
+
+        entries = Entries({i: (i - 1, None) for i in range(100)})
+        entries.update({str(i): (99, ('repeat', 'wrong')) for i in range(20)})
+        entries.update({'loop': ('loop', None), 'bad': ('loop', ('repeat', 'wrong')),
+                        'old': (None, ('first', 'earlier')), 'new': ('old', ('repeat', 'later'))})
+        find = history['find_times']
+        with patch.dict(find.__globals__, journal=lambda *_: entries):
+            self.assertEqual(find([], ['repeat', 'first'], 'cache'), ['later', 'earlier'])
+        self.assertLessEqual(entries.reads, 100)
+
     def test_identical_visible_branches_have_no_reliable_timestamp(self):
         entries = [dict(type='message', id=str(i), parentId=parent,
                         message=dict(role='user', content='repeat', timestamp=i * 60000))

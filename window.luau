@@ -11,16 +11,11 @@ local register_actions = require("./lib/commands")
 type Cx = WindowCx
 
 local ui = tern.ui
-local OWNER = "omp-sidebar"
+local OWNER = tern.plugin.id
 local TITLE = "OMP Sidebar"
 local mounted: { [number]: boolean } = {}
 local visibility_key: string? = nil
 local enabled = false
-
-local function canvas_owner(cx: Cx): string
-	local key = cx:window_key()
-	return "OMP Sidebar for window " .. (if key == "" then "1" else key)
-end
 
 local function is_enabled(cx: Cx): boolean
 	local key = "enabled:" .. cx:window_key()
@@ -33,8 +28,8 @@ local function is_enabled(cx: Cx): boolean
 	return enabled
 end
 local scope = ""
-local view_key = ""
-local poll: { mode: string, timer: TimerHandle }? = nil
+local todo_key = ""
+local poll: { delay: number, timer: TimerHandle }? = nil
 
 local function upper_right(tree: TabTree): number
 	return tree.pane or upper_right(tree[if tree.split == "right" then 2 else 1])
@@ -85,15 +80,22 @@ local function apply_width(cx: Cx, tab: number, pane: number): number?
 	return layout_share(cx, tab, pane)
 end
 
-local function poll_view(mode: string?)
+local intervals = { agents = 3000, todo = 1000, scratch = 1000, changes = 10000, servers = 5000 }
+local refresh_poll: (Cx) -> ()
+
+local function poll_view(mode: string?, tab: number?)
+	local delay = if mode then intervals[mode] else nil
+	if mode == "scratch" and tab then
+		local state = Scratch.by_tab[tab]
+		if state and state.text and not state.editor then delay = 5000 end
+	end
 	local current = poll
-	if current and current.mode == mode then return end
+	if current and current.delay == delay then return end
 	if current then current.timer:cancel(); poll = nil end
-	local delay = if mode then ({ agents = 3000, todo = 1000, scratch = 1000, changes = 10000, servers = 5000 })[mode] else nil
 	if not delay then return end
-	poll = { mode = mode :: string, timer = tern.timer(delay, function(cx: Cx?)
+	poll = { delay = delay, timer = tern.timer(delay, function(cx: Cx?)
 		poll = nil
-		if cx then Sidebar.refresh(cx) end
+		if cx then refresh_poll(cx) end
 	end) }
 end
 
@@ -127,25 +129,21 @@ end
 local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, agent: AgentBlock?, target: number?, rows: { History.Row }?, just_opened: boolean)
 	local function update(current: Cx, body: Node)
 		if current.session:tab_of(sidebar) == tab then
-			current.canvas:set(sidebar, { view = Sidebar.view(mode, body) })
+			Sidebar.paint(current, sidebar, mode, body)
 		end
 	end
 	if mode ~= "scratch" and Scratch.by_tab[tab] then Scratch.leave(cx, tab) end
 	if mode == "agents" then
-		local body = Agents.view(cx)
-		local key = tern.json.encode(body)
-		if key ~= view_key then
-			update(cx, body)
-			view_key = key
-		end
+		local body = Agents.view(cx, true)
+		if body then update(cx, body) end
 	elseif mode == "history" then
 		History.times(cx, agent, rows, update, just_opened)
 	elseif mode == "todo" then
 		local phases = if agent then Agents.omp_phases(cx, agent.pane) else nil
 		local key = `{Sidebar.offset}:` .. (if phases then tern.json.encode(phases) else "missing")
-		if key ~= view_key then
+		if key ~= todo_key then
 			update(cx, Todo.view(agent, phases))
-			view_key = key
+			todo_key = key
 		end
 	elseif mode == "scratch" then
 		Scratch.show(cx, sidebar, tab, target, update)
@@ -156,7 +154,52 @@ local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, 
 	end
 end
 
-local function render(cx: Cx)
+local function view_scope(cx: Cx, tab: number, sidebar: number?, mode: string, target: number?, agent: AgentBlock?): string
+	local info = if target then cx.session:pane(target) else nil
+	return `{tab}:{sidebar}:{mode}:{target}:{if agent then agent.pane else 0}:{if info then info.cwd else ""}`
+end
+
+-- A poll needs fresh data, not a walk of every tab's split tree.
+refresh_poll = function(cx: Cx)
+	local shown = Sidebar.shown
+	local focused = cx.session:focused()
+	if not shown or not focused or cx.session:tab_of(focused) ~= shown.tab
+		or cx.session:tab_of(shown.pane) ~= shown.tab or not Sidebar.owns_canvas(cx, shown.pane) then
+		Sidebar.refresh(cx)
+		return
+	end
+	local tab = shown.tab
+	local mode = Sidebar.selected[tab]
+	local agent = Agents.source(cx, tab, if Agents.preferred[tab] then nil else focused)
+	local target = Sidebar.workspace_pane(cx, tab, focused, agent)
+	if not intervals[mode] or scope ~= view_scope(cx, tab, shown.pane, mode, target, agent) then
+		Sidebar.refresh(cx)
+		return
+	end
+	poll_view(mode, tab)
+	Agents.set_dock(cx, shown.pane, agent)
+	request_view(cx, shown.pane, tab, mode, agent, target, nil, false)
+end
+
+-- Canvas metadata reaches the local replica asynchronously after a tab transfer.
+local function await_handoff(tab: number, pane: number)
+	local revision, deadline = Sidebar.revision, tern.now() + 5000
+	local function check(current: Cx?)
+		if not current or revision ~= Sidebar.revision or current.session:tab_of(pane) ~= tab then return end
+		local focused = current.session:focused()
+		if not focused or current.session:tab_of(focused) ~= tab then return end
+		if Sidebar.owns_canvas(current, pane) then
+			Sidebar.refresh(current)
+		elseif tern.now() < deadline then
+			tern.timer(120, check)
+		else
+			current:toast("info", "Sidebar ownership changed. Select the view again.")
+		end
+	end
+	tern.timer(120, check)
+end
+
+local function render(cx: Cx, claim: boolean?)
 	if not is_enabled(cx) then Sidebar.clear_project(); poll_view(nil); return end
 	local focused = cx.session:focused()
 	local tab = if focused then cx.session:tab_of(focused) else nil
@@ -165,11 +208,17 @@ local function render(cx: Cx)
 		Sidebar.shown = nil
 	end
 	local sidebar: number? = nil
+	local foreign: CanvasInfo? = nil
+	local window = Sidebar.canvas_owner(cx)
 	local listed: { [number]: boolean } = {}
 	for _, canvas in cx.canvas:list() do
 		listed[canvas.pane] = true
 		if canvas.owner ~= OWNER then continue end
 		local owner_tab = cx.session:tab_of(canvas.pane)
+		if canvas.about ~= window then
+			if owner_tab == tab then foreign = canvas end
+			continue
+		end
 		local layout = if owner_tab then cx.session:layout(owner_tab) else nil
 		if layout and layout.root.pane == canvas.pane and #layout.floats == 0 then
 			cx.layout:close(canvas.pane)
@@ -178,6 +227,29 @@ local function render(cx: Cx)
 		end
 	end
 	if not tab then Sidebar.clear_project(); poll_view(nil); return end
+	if not sidebar and foreign then
+		-- Polls never take a shared canvas back. Only a user opening a view can claim it.
+		Sidebar.clear_project()
+		poll_view(nil)
+		local take = claim or foreign.about == ""
+		if scope ~= "" or take then
+			Sidebar.shown, Agents.dock_key = nil, nil
+			Sidebar.revision += 1
+			scope = ""
+			Changes.state, Servers.state = nil, nil
+		end
+		if take then
+			if focused == foreign.pane then
+				local target = Sidebar.workspace_pane(cx, tab, nil, Agents.source(cx, tab, nil))
+				if target then cx.layout:focus(target) end
+			end
+			Sidebar.load_view(tab)
+			cx.canvas:set(foreign.pane, { about = window, dock = ui.text(""),
+				view = Sidebar.view(Sidebar.selected[tab], ui.text("Loading…")) })
+			await_handoff(tab, foreign.pane)
+		end
+		return
+	end
 	local agent = Agents.source(cx, tab, if Agents.preferred[tab] then nil else focused)
 	if agent then Agents.preferred[tab] = agent.pane else Agents.preferred[tab] = nil end
 	local target = Sidebar.workspace_pane(cx, tab, focused, agent)
@@ -194,16 +266,15 @@ local function render(cx: Cx)
 		History.state = History.new(0)
 	end
 	local rows = if mode == "history" then History.read(cx, agent) else nil
-	local info = if target then cx.session:pane(target) else nil
-	local next_scope = `{tab}:{sidebar}:{mode}:{target}:{if agent then agent.pane else 0}:{if info then info.cwd else ""}`
+	local next_scope = view_scope(cx, tab, sidebar, mode, target, agent)
 	if scope ~= next_scope then
 		scope = next_scope
 		Sidebar.revision += 1
 		Sidebar.offset = 0
-		view_key = ""
+		todo_key = ""
 		Changes.state, Servers.state = nil, nil
 	end
-	poll_view(mode)
+	poll_view(mode, tab)
 	if sidebar then
 		local width = layout_share(cx, tab, sidebar)
 		if not width and agent and sidebar ~= agent.pane then
@@ -231,7 +302,7 @@ local function render(cx: Cx)
 	if not layout then return end
 	-- shortcut: Tern splits a leaf, not the entire tab; use a window rail if Tern exposes one.
 	local pane, err = cx.canvas:open({
-		title = TITLE, about = canvas_owner(cx),
+		title = TITLE, about = window,
 		target = upper_right(layout.root), dir = "right", ratio = saved_width(), focus = false,
 		view = Sidebar.view(mode, if mode == "history" then History.view(rows, if agent then agent.cwd else nil)
 			elseif mode == "todo" then ui.text("Reading OMP checklist…")
@@ -260,7 +331,7 @@ local function toggle(cx: Cx)
 		remember_width(cx)
 		History.state = History.new(0)
 		poll_view(nil)
-		local window = canvas_owner(cx)
+		local window = Sidebar.canvas_owner(cx)
 		for _, canvas in cx.canvas:list() do
 			local legacy = (not canvas.about or canvas.about == "") and Sidebar.shown and Sidebar.shown.pane == canvas.pane
 			if canvas.owner == OWNER and (canvas.about == window or legacy) then
@@ -276,7 +347,7 @@ local function toggle(cx: Cx)
 		table.clear(mounted)
 		table.clear(Scratch.by_tab)
 	else
-		Sidebar.refresh(cx)
+		Sidebar.refresh(cx, true)
 	end
 	tern.chrome.refresh()
 end
@@ -296,7 +367,7 @@ local function show_view(cx: Cx, mode: string)
 		Sidebar.refocus(cx, tab)
 	end
 	mounted[tab] = nil
-	if not is_enabled(cx) then toggle(cx) else Sidebar.refresh(cx) end
+	if not is_enabled(cx) then toggle(cx) else Sidebar.refresh(cx, true) end
 end
 
 register_actions(show_view)
@@ -447,6 +518,7 @@ tern.on("pane_closed", function(event: { pane: number }, cx: Cx)
 	Agents.reset_alert(cx, event.pane)
 	Agents.update_attention(cx)
 	Servers.pane_closed(event.pane)
+	Scratch.pane_closed(event.pane)
 	Changes.forget(event.pane)
 	Sidebar.schedule()
 end)
@@ -463,6 +535,16 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 	if event.owner ~= OWNER then return false end
 	local tab = cx.session:tab_of(event.pane)
 	if not tab then return false end
+	if not Sidebar.owns_canvas(cx, event.pane) or (event.about and event.about ~= Sidebar.canvas_owner(cx)) then
+		local mode = event.act:match("^select%-(%a+)$")
+		local focused = cx.session:focused()
+		if mode and focused and cx.session:tab_of(focused) == tab then
+			show_view(cx, mode)
+		else
+			cx:toast("info", "Select a sidebar view in this window first.")
+		end
+		return true
+	end
 	if event.act == "toggle-project" then
 		local header = Sidebar.project
 		if not header or header.sidebar ~= event.pane then return true end
@@ -475,7 +557,7 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 	elseif event.act == "page-prev" or event.act == "page-next" then
 		Sidebar.offset = math.max(0, Sidebar.offset + (if event.act == "page-next" then Sidebar.PAGE else -Sidebar.PAGE))
 		if Sidebar.selected[tab] == "servers" and Servers.state then
-			cx.canvas:set(event.pane, { view = Sidebar.view("servers", Servers.view(Servers.state.data)) })
+			Sidebar.paint(cx, event.pane, "servers", Servers.view(Servers.state.data))
 		else
 			Sidebar.refresh(cx)
 		end
@@ -513,7 +595,7 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 			cx:toast("info", "OMP selection or status changed. Try again.")
 		end
 		Sidebar.refocus(cx, tab)
-	elseif (event.act == "todo-done" and event.value) or event.act == "todo-add" then
+	elseif Sidebar.selected[tab] == "todo" and event.act:match("^todo%-") then
 		return Todo.action(cx, tab, event)
 	elseif event.act == "project-servers" or event.act:match("^select%-") then
 		if event.act == "project-servers" then
@@ -528,7 +610,7 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		Sidebar.save_view(tab)
 		Servers.state = nil
 		Sidebar.refocus(cx, tab)
-		Sidebar.refresh(cx)
+		Sidebar.refresh(cx, true)
 	elseif Sidebar.selected[tab] == "servers" then
 		if event.act == "servers-refresh" then
 			Servers.invalidate_scripts()

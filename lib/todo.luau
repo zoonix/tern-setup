@@ -28,7 +28,7 @@ end
 
 function M.view(agent: AgentBlock?, phases: { any }?): Node
 	if not agent then return Sidebar.no_session() end
-	local add = Sidebar.button("Add", "todo-add", { icon = "plus" })
+	local add = Sidebar.button("Add", `todo-add-{agent.pane}`, { icon = "plus" })
 	if not phases or #phases == 0 then
 		return ui.node("empty", { icon = "list-checks", title = if phases then "No OMP todos yet" else "No visible OMP checklist",
 			text = "Add a task or show the plan in OMP." }, { add })
@@ -52,7 +52,7 @@ function M.view(agent: AgentBlock?, phases: { any }?): Node
 			local label = Sidebar.clip(text, 160)
 			table.insert(rows, ui.row({
 				if settled then Sidebar.button("", "todo-noop", { icon = if item.status == "done" then "check" else "minus", disabled = true })
-					else Sidebar.button("", "todo-done=" .. tern.sha256(text), {
+					else Sidebar.button("", `todo-done-{agent.pane}=` .. tern.sha256(text), {
 						icon = "square", disabled = not safe_label(text), title = "Mark done", aria = "Mark done: " .. label,
 					}),
 				ui.text({ ui.span(label, if settled then "muted" elseif item.status == "active" then "strong" else nil) }),
@@ -104,9 +104,10 @@ function M.confirm_tasks(cx: Cx, agent: AgentBlock, expected: { [string]: boolea
 end
 
 function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
-	if event.act == "todo-done" and event.value then
-		local agent = Agents.source(cx, tab, nil)
-		if not agent or Agents.preferred[tab] ~= agent.pane then return true end
+	local action, pane = event.act:match("^todo%-(%a+)%-(%d+)$")
+	local agent = Agents.source(cx, tab, nil)
+	if not agent or agent.pane ~= tonumber(pane) or Agents.preferred[tab] ~= agent.pane then return true end
+	if action == "done" and event.value then
 		-- OMP fuzzy-matches the raw remainder for done; only append tokenizes quotes.
 		local phases = Agents.omp_phases(cx, agent.pane)
 		if not phases then cx:toast("info", "No visible OMP checklist"); return true end
@@ -131,13 +132,14 @@ function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 			M.confirm_tasks(cx, agent, { [selected] = true })
 			Sidebar.refocus(cx, tab)
 		end
-	elseif event.act == "todo-add" then
-		local agent = Agents.source(cx, tab, nil)
-		if not agent then return true end
+	elseif action == "add" then
 		cx:prompt({ placeholder = "New todo", icon = "plus", action = "add" }):next(function(text, _err, current)
 			local task = if text then text:match("^%s*(.-)%s*$") else nil
-			if not current or not task or task == "" or current.session:tab_of(agent.pane) ~= tab then return end
-			if Agents.paste_prompts(current, agent, { "/todo append " .. M.quoted(task) }) then
+			if not current or not task or task == "" or current.session:tab_of(agent.pane) ~= tab
+				or Sidebar.selected[tab] ~= "todo" or current.session:tab_of(event.pane) ~= tab then return end
+			local live = Agents.source(current, tab, nil)
+			if not live or live.pane ~= agent.pane then return end
+			if Agents.paste_prompts(current, live, { "/todo append " .. M.quoted(task) }) then
 				M.confirm_tasks(current, agent, { [M.task_key(task)] = false })
 			end
 			Sidebar.refocus(current, tab)
