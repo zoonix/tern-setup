@@ -129,7 +129,7 @@ end
 -- Stay under the canvas byte limit even when JSON escapes every character.
 M.READER_BYTES = 24000
 
-local function history_message(message: HistoryMessage, time: any): Node
+local function history_message(message: HistoryMessage, cwd: string?, time: any): Node
 	local text, prompt = message.text, message.prompt
 	local id = `{M.state.generation}-{if prompt then "p" else "r"}-{tern.sha256(text)}`
 	M.state.visible[id] = message
@@ -159,13 +159,15 @@ local function history_message(message: HistoryMessage, time: any): Node
 		side = if prompt then "end" else nil, author = if prompt then nil else "omp",
 		time = if type(time) == "string" then time else nil, actions = actions,
 		reveal = if prompt then nil else "always",
-	}, { if prompt or message.match or #text > M.READER_BYTES then ui.text(part) else ui.md(part) })
+	}, { if prompt or message.match or #text > M.READER_BYTES then ui.text(part)
+		else ui.md(part, { cwd = cwd, run = false }) })
 end
 
-function M.view(rows: { Row }?, times: { any }?): Node
+function M.view(rows: { Row }?, cwd: string?, times: { any }?): Node
 	table.clear(M.state.visible)
 	local sessions = Sidebar.button("Project sessions", "history-sessions", { title = "Find or resume a local OMP conversation" })
 	if not rows then return ui.col({ ui.row({ sessions }), Sidebar.no_session() }) end
+	if cwd == "" then cwd = nil end
 	local expanded = M.state.expanded
 	if expanded then
 		local controls = { Sidebar.button("Back", "history-back") }
@@ -175,7 +177,7 @@ function M.view(rows: { Row }?, times: { any }?): Node
 			table.insert(controls, ui.text(`{M.state.page + 1}/{pages}`))
 			table.insert(controls, Sidebar.button("Next", "history-next", { disabled = M.state.page + 1 >= pages }))
 		end
-		return ui.col({ ui.row(controls), history_message(expanded, nil) })
+		return ui.col({ ui.row(controls), history_message(expanded, cwd, nil) })
 	end
 	local results = M.state.results
 	local tools = { Sidebar.button("Search", "history-search", { icon = "search", title = "Search the latest 1,000 messages" }) }
@@ -188,13 +190,13 @@ function M.view(rows: { Row }?, times: { any }?): Node
 		Sidebar.clamp_page(#results)
 		Sidebar.pagination(children, #results)
 		for i = Sidebar.offset + 1, math.min(#results, Sidebar.offset + Sidebar.PAGE) do
-			table.insert(children, history_message(results[i], nil))
+			table.insert(children, history_message(results[i], cwd, nil))
 		end
 	else
 		if #rows == 0 then table.insert(children, ui.node("empty", { icon = "message", title = "No prompts yet" })) end
 		for i, row in rows do
-			table.insert(children, history_message({ text = row.prompt, prompt = true }, times and times[i]))
-			if row.reply then table.insert(children, history_message({ text = row.reply, prompt = false }, nil)) end
+			table.insert(children, history_message({ text = row.prompt, prompt = true }, cwd, times and times[i]))
+			if row.reply then table.insert(children, history_message({ text = row.reply, prompt = false }, cwd, nil)) end
 		end
 	end
 	return ui.col(children)
@@ -204,8 +206,9 @@ local history_cache: { key: string, times: { any }?, expires: number }? = nil
 local history_pending: string? = nil
 
 function M.times(cx: Cx, agent: AgentBlock?, rows: { Row }?, update: Sidebar.Update, just_opened: boolean)
+	local cwd = if agent then agent.cwd else nil
 	if not agent or not rows or #rows == 0 or not Sidebar.is_local(cx, agent.pane) then
-		if not just_opened then update(cx, M.view(rows)) end
+		if not just_opened then update(cx, M.view(rows, cwd)) end
 		return
 	end
 	local hashes = {}
@@ -218,10 +221,10 @@ function M.times(cx: Cx, agent: AgentBlock?, rows: { Row }?, update: Sidebar.Upd
 	local key = tostring(request) .. ":" .. table.concat(hashes)
 	local cache = history_cache
 	if cache and cache.key == key and cache.expires > tern.now() then
-		update(cx, M.view(rows, cache.times))
+		update(cx, M.view(rows, cwd, cache.times))
 		return
 	end
-	if not just_opened then update(cx, M.view(rows)) end
+	if not just_opened then update(cx, M.view(rows, cwd)) end
 	if history_pending == key then return end
 	history_pending = key
 	local started = pcall(function()

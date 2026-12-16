@@ -448,7 +448,15 @@ do
     phases[1].items = original
 end
 Sidebar.selected[1] = 'history'
-ui.md = ui.text
+ui.md = function(text, opts) return node('md', {text=text, cwd=opts.cwd, run=opts.run}) end
+do
+    local rows = {{prompt='Show the file', reply='[Open](src/main.luau)\n```sh\npwd\n```'}}
+    for _, agent in {a, b, {pane=a.pane, cwd=''}} do
+        local reply
+        History.times(cx, agent, rows, function(_, view) reply = view.c[3].c[1] end, false)
+        assert(reply.k == 'md' and reply.p.cwd == (if agent.cwd == '' then nil else agent.cwd) and reply.p.run == false)
+    end
+end
 tern.process = {run=function(_, _, callback)
     callback({status=0,stdout='/plugin-data/scratch\n'},cx)
 end}
@@ -460,7 +468,7 @@ local function action(message, name)
     end
     error('Missing action: ' .. name)
 end
-local prompt = History.view(History.read(cx, a)).c[2]
+local prompt = History.view(History.read(cx, a), a.cwd).c[2]
 click(action(prompt, 'note'))
 read('notes', nil, cx)
 assert(appended[1] == Scratch.path('/one') and appended[2] == '\n> **You**\n> plan\n> this\n')
@@ -481,7 +489,7 @@ cx.agents.transcript = function(_, pane, opts)
 end
 local old_refresh = Sidebar.refresh
 local rendered
-Sidebar.refresh = function(current) rendered = History.view(History.read(current,a)).c end
+Sidebar.refresh = function(current) rendered = History.view(History.read(current,a), a.cwd).c end
 do
     local helper, shown, pick, launch = Sidebar.local_helper, Sidebar.shown, cx.pick, cx.layout.new_tab
     local list, work = cx.agents.list, Sidebar.work[1]
@@ -550,7 +558,7 @@ click('history-clear')
 assert(#History.search(many, 'not present') == 0)
 History.state = History.new(0)
 cx.agents.transcript = function() return {} end
-History.view(History.read(cx, a))
+History.view(History.read(cx, a), a.cwd)
 local resumed = string.rep('hello ', 200)
 timers[#timers](cx)
 assert(rendered[2].k == 'empty')
@@ -578,7 +586,7 @@ click('history-search')
 assert(rendered[3].c[1] == 'old reply')
 messages[2] = {role='assistant',text='new reply'}
 timers[#timers](cx)
-assert(not History.state.query and not History.state.results and rendered[3].c[1] == 'new reply')
+assert(not History.state.query and not History.state.results and rendered[3].c[1].p.text == 'new reply')
 click(reuse)
 assert(not sent)
 do

@@ -237,7 +237,7 @@ local function render(cx: Cx)
 	local pane, err = cx.canvas:open({
 		title = TITLE, about = canvas_owner(cx),
 		target = upper_right(layout.root), dir = "right", ratio = saved_width(), focus = false,
-		view = Sidebar.view(mode, if mode == "history" then History.view(rows)
+		view = Sidebar.view(mode, if mode == "history" then History.view(rows, if agent then agent.cwd else nil)
 			elseif mode == "todo" then ui.text("Reading OMP checklist…")
 			elseif mode == "servers" then Servers.view() else ui.col({})),
 		dock = Agents.status_bar(agent),
