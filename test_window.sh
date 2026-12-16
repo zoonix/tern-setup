@@ -7,6 +7,7 @@ cat > "$file" <<'LUA'
 local events, store, timers, widgets, commands = {}, {}, {}, {}, {}
 
 local function ignore() end
+local function foreignCanvas() return {{owner='omp-sidebar',pane=9,about='OMP Sidebar for window 2'}} end
 
 -- The standalone interpreter has no JSON module. Compare nested inputs by value.
 local function encodeInputs(value)
@@ -418,6 +419,16 @@ surface.main = {k='editor',p={text='draft',sendable=true}}
 askReview()
 assert(not sent and errorText == "OMP's prompt has a draft")
 surface.main.p.text = ''
+do
+    local list = cx.canvas.list
+    Sidebar.roots['/one'] = nil
+    askReview()
+    cx.canvas.list = foreignCanvas
+    resolve({root='/one'},nil,cx)
+    assert(not sent)
+    cx.canvas.list = list
+    Sidebar.roots['/one'] = {path='/one', expires=100}
+end
 askReview()
 assert(sent[1] == 1 and sent[2]:find('index to working tree',1,true) and sent[2]:find('"same.lua"',1,true))
 assert(sent[2]:sub(-1) == '\r' and not sent[2]:find('newnew',1,true) and focused == 1)
@@ -518,6 +529,15 @@ do
     local answer
     cx.prompt = function() return {next=function(_, cb) answer=cb end} end
     local add = Todo.view(a, phases).c[1].c[2].p.actions.click
+    do
+        local list = cx.canvas.list
+        click(add)
+        cx.canvas.list = foreignCanvas
+        sent = nil
+        answer('Owned elsewhere', nil, cx)
+        assert(not sent)
+        cx.canvas.list = list
+    end
     click(add)
     Agents.preferred[1] = 2
     sent = nil
@@ -718,6 +738,15 @@ do
     local before = probes
     table.remove(timers)(cx)
     assert(probes == before and not History.state.watching)
+    History.state = History.new(0)
+    messages = {}
+    History.read(cx, {pane=1,state='working'})
+    assert(History.state.watching)
+    table.remove(timers)
+    History.state = History.new(0)
+    messages = {{role='user',text='streaming'}}
+    History.read(cx, {pane=1,state='working'})
+    assert(not History.state.watching)
 end
 Sidebar.shown, Sidebar.refresh = oldShown, old_refresh
 local function canvasBody(change)
@@ -953,6 +982,25 @@ do
     assert(#writes == 2 and writes[2].set.body.p.text == 'One file' and canvasBody(writes[2]).p.key == 'body')
     Sidebar.paint(cx,9,'servers',node('text',{text='One file'}))
     assert(#writes == 3 and writes[3].view and canvasBody(writes[3]).p.text == 'One file')
+    local pane, refresh, refreshed, queued = cx.session.pane, Sidebar.refresh, 0, #timers
+    cx.session.pane = function() return {kind='canvas'} end
+    Sidebar.refresh = function() refreshed += 1 end
+    local revision = Sidebar.revision
+    cx.canvas.list = foreignCanvas
+    Sidebar.paint(cx,9,'todo',node('text',{text='Late'}))
+    assert(#writes == 3 and #timers == queued and Sidebar.revision == revision)
+    cx.canvas.list = function() return {} end
+    Sidebar.paint(cx,9,'todo',node('text',{text='Loaded'}))
+    Sidebar.paint(cx,9,'todo',node('text',{text='Loaded'}))
+    assert(#writes == 3 and #timers == queued + 1 and Sidebar.revision == revision + 1)
+    table.remove(timers)(cx)
+    assert(refreshed == 0 and #timers == queued + 1)
+    cx.canvas.list = localCanvas
+    table.remove(timers)(cx)
+    assert(refreshed == 1 and #timers == queued)
+    Sidebar.paint(cx,9,'todo',node('text',{text='Loaded'}))
+    assert(#writes == 4 and canvasBody(writes[4]).p.text == 'Loaded')
+    cx.session.pane, Sidebar.refresh = pane, refresh
     tern.json.encode = encode
     cx.canvas = canvas
 end
@@ -1403,6 +1451,10 @@ do
     layoutReads = 0
     tick(cx)
     assert(layoutReads == 0 and #writes == before)
+    -- A dropped paint bumps the revision; the next poll must repaint even with unchanged Todo phases.
+    Sidebar.revision += 1
+    tick(cx)
+    assert(layoutReads == 0 and #writes == before + 1)
     focused = 2
     tick(cx)
     assert(layoutReads > 0 and Sidebar.project.target == 2)
@@ -1695,6 +1747,13 @@ do
 end
 Servers.start_workspace(cx, 10)
 assert(#runs == 0)
+do
+    local list = cx.canvas.list
+    cx.canvas.list = foreignCanvas
+    serverAction(originalWorkspace)
+    assert(#runs == 0)
+    cx.canvas.list = list
+end
 commands['start-workspace'](cx)
 assert(#runs == 1 and runs[1] == "cd '/repo' && npm run web\r")
 serverAction(originalWorkspace)

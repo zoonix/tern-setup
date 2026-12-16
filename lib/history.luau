@@ -83,8 +83,9 @@ function M.read(cx: Cx, agent: AgentBlock?): { Row }?
 		M.state = state
 		Sidebar.offset = 0
 	end
-	-- Working agents emit state changes; avoid polling a streaming reply.
-	if agent.state == "idle" then watch(state, if opening and #messages == 0 then 500 else nil) end
+	-- Working agents emit state changes; avoid polling a streaming reply unless nothing has arrived yet.
+	local empty = opening and #messages == 0
+	if agent.state == "idle" or empty then watch(state, if empty then 500 else nil) end
 	local rows: { Row } = {}
 	local reply: string?, shown_reply = nil, false
 	local pending = agent.state ~= "idle"

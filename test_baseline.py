@@ -17,6 +17,17 @@ class BaselineTests(unittest.TestCase):
     def git(self, *args, data=None):
         return subprocess.check_output(['/usr/bin/git', '-C', self.root, *args], input=data).strip().decode()
 
+    def test_submodule_without_commits_does_not_break_snapshot(self):
+        self.git('init', '-q', 'sub')
+        tree = self.git('-C', 'sub', 'mktree', data=b'')
+        commit = self.git('-C', 'sub', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                          'commit-tree', tree, '-m', 'one')
+        self.git('update-index', '--add', '--cacheinfo', '160000', commit, 'sub')
+        (self.root / 'sub' / 'draft').write_text('x')  # Untracked content marks the gitlink dirty.
+        before = snapshot(self.root)['files']
+        self.git('-C', 'sub', 'update-ref', 'HEAD', commit)
+        self.assertNotEqual(before['sub'], snapshot(self.root, before)['files']['sub'])
+
     def test_submodule_moves_between_two_non_index_commits(self):
         self.git('init', '-q', 'sub')
         tree = self.git('-C', 'sub', 'mktree', data=b'')

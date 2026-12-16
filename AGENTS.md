@@ -33,7 +33,7 @@ Keep Luau modules in strict mode. Use Tern’s native canvas, editor, Board and 
 
 Run checks from the repository root. See [development setup](README.md#develop) for dependencies.
 
-- Luau: `luau-lsp analyze --platform=standard --definitions=@tern=tern.d.luau window.luau lib/*.luau`.
+- Luau: `luau-lsp analyze --platform=standard --definitions=@tern=/tmp/tern.d.luau window.luau lib/*.luau`. Tern 0.9.58’s `tern.d.luau` declares `PaneEvent` twice, which floods the check with false errors. Write the renamed copy first with `awk '/^export type PaneEvent = /&&seen++{sub(/PaneEvent/,"HostPaneEvent")}1' tern.d.luau > /tmp/tern.d.luau`. Drop the step once regenerated types declare it once.
 - Window behavior: `./test_window.sh` uses the standalone `luau` interpreter. If you add a module, include it in the fixture’s module list before its dependents. Cover stale callbacks and target changes for actions that send, save, launch or stop anything.
 - Python helpers: run `/usr/bin/python3 -m unittest` with the matching module: `test_baseline`, `test_prompt_times`, `test_repo_context`, `test_servers` or `test_sessions`. Use temporary repositories and synthetic session data.
 - UI: exercise the changed flow in an isolated Tern window. Check narrow and wide layouts, switching tabs and returning focus to the intended pane. The Luau fixture can’t verify native rendering or shell timing.

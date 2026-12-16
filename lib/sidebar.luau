@@ -42,12 +42,17 @@ function M.canvas_owner(cx: Cx): string
 	return "OMP Sidebar for window " .. (if key == "" then "1" else key)
 end
 
+local function listed(cx: Cx, pane: number): CanvasInfo?
+	for _, canvas in cx.canvas:list() do
+		if canvas.pane == pane then return canvas end
+	end
+	return nil
+end
+
 -- A queued reply can arrive after another window has taken over this canvas.
 function M.owns_canvas(cx: Cx, pane: number): boolean
-	for _, canvas in cx.canvas:list() do
-		if canvas.pane == pane then return canvas.owner == tern.plugin.id and canvas.about == M.canvas_owner(cx) end
-	end
-	return false
+	local canvas = listed(cx, pane)
+	return canvas ~= nil and canvas.owner == tern.plugin.id and canvas.about == M.canvas_owner(cx)
 end
 
 M.work = {} :: { [number]: number } -- the terminal or agent pane last focused in each tab
@@ -227,6 +232,27 @@ function M.view(mode: string, body: Node): Node
 end
 
 local painted: { pane: number, revision: number, mode: string, digest: string? }? = nil
+local retrying = false
+
+-- A canvas just opened can take paints before Tern lists it. Views cache their inputs, so repaint once it appears.
+local function retry_paint(pane: number)
+	if retrying then return end
+	retrying = true
+	M.revision += 1
+	local deadline = tern.now() + 5000
+	local function check(cx: Cx?)
+		if not cx or not cx.session:pane(pane) then retrying = false; return end
+		if listed(cx, pane) then
+			retrying = false
+			M.refresh(cx)
+		elseif tern.now() < deadline then
+			tern.timer(120, check)
+		else
+			retrying = false
+		end
+	end
+	tern.timer(120, check)
+end
 
 function M.paint(cx: Cx, pane: number, mode: string, body: Node)
 	key_body(body)
@@ -235,7 +261,10 @@ function M.paint(cx: Cx, pane: number, mode: string, body: Node)
 	local last = painted
 	local same = last and last.pane == pane and last.revision == M.revision and last.mode == mode
 	if same and digest and last and last.digest == digest then return end
-	if not M.owns_canvas(cx, pane) then return end
+	if not M.owns_canvas(cx, pane) then
+		if not listed(cx, pane) then retry_paint(pane) end
+		return
+	end
 	if same then
 		local nodes: { [string]: Node | false } = { body = body }
 		cx.canvas:set(pane, { set = nodes })

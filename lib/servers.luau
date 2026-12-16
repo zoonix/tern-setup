@@ -158,7 +158,8 @@ local function review(children: { Node }, root: string, selection: { Script }): 
 end
 
 local function scan_key(state: ServerData, prefs: { [string]: Flags }): string
-	return tern.sha256(tern.json.encode({ listeners = state.listeners, managed = state.managed, prefs = prefs, offset = Sidebar.offset }))
+	return tern.sha256(tern.json.encode({ listeners = state.listeners, managed = state.managed, prefs = prefs,
+		offset = Sidebar.offset, revision = Sidebar.revision }))
 end
 
 function M.view(state: ServerData?): Node
@@ -539,6 +540,7 @@ local function start(cx: Cx, pane: number, script: Script?)
 		local focused = current.session:focused()
 		if not root or root ~= state.data.root or M.state ~= state or revision ~= Sidebar.revision
 			or Sidebar.shown ~= shown or Sidebar.selected[tab] ~= "servers" or current.session:tab_of(pane) ~= tab
+			or not Sidebar.owns_canvas(current, pane)
 			or current.session:tab_of(target) ~= tab or not focused or current.session:tab_of(focused) ~= tab
 			or Sidebar.workspace_pane(current, tab, focused, nil) ~= target or state.data.selection ~= selection then
 			current:toast("info", "Servers changed. Try again.", err)

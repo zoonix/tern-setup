@@ -45,6 +45,8 @@ The bottom bar shows the selected OMP session’s state and model. **Focus** jum
 
 Each tab remembers its view. Each window remembers whether the sidebar is enabled. When you move a tab to another window or share a session, select a sidebar view in the new window to take over the existing sidebar. Only the controlling window refreshes it. Tern also saves the sidebar width, header collapse state and widget selection locally.
 
+Tern persists the sidebar canvas and shares it with clients viewing the same session. They can see whatever the sidebar shows, including History prompts and replies, completion previews, Git patches, server logs and the Scratch preview.
+
 ### Agents
 
 Agents groups live sessions in this window by **Needs attention**, **Working** and **Idle**. Each entry identifies the project, session, pane and model or command. It shows the current task or latest message and checklist progress when available. **Focus** jumps to the pane. **New agent** opens Tern’s configured agent in the current tab.
@@ -125,8 +127,6 @@ Scratch previews your project notepad as Markdown without splitting the workspac
 
 Click a Markdown checkbox (`- [ ]` or `- [x]`) to check or uncheck it. Scratch saves the change without sending anything to OMP or updating a board. Scratch ignores checkboxes in fenced code examples, including fences that start on a list item. For more than 160 tasks in the preview, use **Edit** for the rest.
 
-Tern persists the sidebar canvas and shares it with clients viewing the same session. They can see the displayed preview.
-
 **Run next Scratch task** sends the first unchecked item in the private pad to the selected OMP session in the same project, without checking it off. If Tern reports a disk conflict, use **Compare** in the editor before choosing which version to keep.
 
 **Edit** keeps the visible Files pane on your project while you type in the floating editor. If Files follows the workspace, Scratch temporarily pins that folder and restores following when you return to the workspace. Existing pins stay in place. If Tern’s local control connection is unavailable, Files may follow the editor instead. Select **Scratch** to return to the project.
@@ -180,7 +180,9 @@ Check the Luau code against the API your Tern ships and run the regression tests
 
 ```sh
 tern plugin types .
-luau-lsp analyze --platform=standard --definitions=@tern=tern.d.luau window.luau lib/*.luau
+# Tern 0.9.58 declares PaneEvent twice; rename the second copy or analysis reports hundreds of false errors.
+awk '/^export type PaneEvent = /&&seen++{sub(/PaneEvent/,"HostPaneEvent")}1' tern.d.luau > /tmp/tern.d.luau
+luau-lsp analyze --platform=standard --definitions=@tern=/tmp/tern.d.luau window.luau lib/*.luau
 /usr/bin/python3 -m unittest test_servers test_prompt_times test_sessions \
   test_baseline test_repo_context
 ./test_window.sh  # requires the standalone luau interpreter

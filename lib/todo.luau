@@ -136,7 +136,8 @@ function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 		cx:prompt({ placeholder = "New todo", icon = "plus", action = "add" }):next(function(text, _err, current)
 			local task = if text then text:match("^%s*(.-)%s*$") else nil
 			if not current or not task or task == "" or current.session:tab_of(agent.pane) ~= tab
-				or Sidebar.selected[tab] ~= "todo" or current.session:tab_of(event.pane) ~= tab then return end
+				or Sidebar.selected[tab] ~= "todo" or current.session:tab_of(event.pane) ~= tab
+				or not Sidebar.owns_canvas(current, event.pane) then return end
 			local live = Agents.source(current, tab, nil)
 			if not live or live.pane ~= agent.pane then return end
 			if Agents.paste_prompts(current, live, { "/todo append " .. M.quoted(task) }) then

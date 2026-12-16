@@ -454,7 +454,7 @@ local function deliver(cx: Cx, tab: number, state: Changes, batch: boolean, draf
 		local latest = M.state
 		local target = Agents.source(current, tab, nil)
 		if not latest or latest.pane ~= state.pane or latest.root ~= state.root or revision ~= Sidebar.revision
-			or current.session:tab_of(state.pane) ~= tab or not current.session:pane(state.pane)
+			or current.session:tab_of(state.pane) ~= tab or not Sidebar.owns_canvas(current, state.pane)
 			or (batch and serial ~= review.version)
 			or (not batch and (not preview or latest.preview ~= preview or preview.version ~= version))
 			or not target or target.pane ~= agent.pane or Agents.preferred[tab] ~= agent.pane then

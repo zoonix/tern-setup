@@ -37,7 +37,10 @@ def snapshot(cwd, paths=None):
                 digest.update(os.fsencode(os.readlink(path)))
             elif stat.S_ISDIR(mode) and record[:1] != b'?' and fields[2].startswith(b'S') and (path / '.git').exists():
                 # Porcelain flags a changed gitlink but omits the checked-out commit.
-                digest.update(git('-C', str(path), 'rev-parse', '--verify', 'HEAD'))
+                try:
+                    digest.update(git('-C', str(path), 'rev-parse', '--verify', 'HEAD'))
+                except subprocess.CalledProcessError:
+                    digest.update(b'unborn')  # A submodule on a branch with no commits has no HEAD.
             elif stat.S_ISREG(mode):
                 with open(path, 'rb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
                     for chunk in iter(lambda: stream.read(131072), b''):

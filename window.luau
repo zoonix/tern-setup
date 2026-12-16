@@ -140,7 +140,7 @@ local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, 
 		History.times(cx, agent, rows, update, just_opened)
 	elseif mode == "todo" then
 		local phases = if agent then Agents.omp_phases(cx, agent.pane) else nil
-		local key = `{Sidebar.offset}:` .. (if phases then tern.json.encode(phases) else "missing")
+		local key = `{Sidebar.revision}:{Sidebar.offset}:` .. (if phases then tern.json.encode(phases) else "missing")
 		if key ~= todo_key then
 			update(cx, Todo.view(agent, phases))
 			todo_key = key
