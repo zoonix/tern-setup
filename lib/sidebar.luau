@@ -184,12 +184,14 @@ function M.view(mode: string, body: Node): Node
 		end
 		return ui.node("row", { basis = "content", grow = 1, gap = "xs" }, tabs)
 	end
-	return ui.col({
+	local rows = {
 		M.project_header(M.project),
 		ui.node("row", { wrap = true, gap = "xs" }, { group(1), group(4) }),
 		ui.rule(""),
 		body,
-	})
+	}
+	if mode == "scratch" then return ui.node("col", { gap = "sm", role = "omp-sidebar-scratch" }, rows) end
+	return ui.col(rows)
 end
 
 function M.no_session(): Node

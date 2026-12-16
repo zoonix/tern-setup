@@ -638,8 +638,15 @@ function M.action(cx: Cx, event: CanvasAction): boolean
 		local record = managed_panes(cx)[tostring(pane)]
 		if not record or record.root ~= root then return false end
 		if hide then
-			if cx.session:tab_of(pane) == cx.session:tab_of(event.pane) and not cx.layout:park(pane) then
-				cx:toast("error", "Could not hide the server terminal")
+			local tab = cx.session:tab_of(event.pane)
+			if tab and cx.session:tab_of(pane) == tab then
+				local moved, err = cx.layout:move_to_new_tab(pane, nil, { focus = false })
+				if not moved then
+					cx:toast("error", "Could not hide the server terminal", err)
+				elseif Sidebar.work[tab] == pane then
+					local workspace = Sidebar.workspace_pane(cx, tab, nil, nil)
+					if workspace then Sidebar.work[tab] = workspace else Sidebar.work[tab] = nil end
+				end
 			end
 			Sidebar.refresh(cx)
 		elseif show then

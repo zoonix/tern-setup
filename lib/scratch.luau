@@ -49,40 +49,40 @@ local function file_pane(cx: Cx, path: string): PaneInfo?
 	return nil
 end
 
-local function under_sidebar(cx: Cx, tab: number, sidebar: number): (TabTree?, number?)
-	local layout = cx.session:layout(tab)
-	if not layout then return nil, nil end
-	local function find(tree: TabTree): TabTree?
-		if tree.pane then return nil end
-		if tree.split == "down" and tree[1].pane == sidebar and tree[2].pane then return tree end
-		return find(tree[1]) or find(tree[2])
-	end
-	local split = find(layout.root)
-	return split, if split then split[2].pane else nil
-end
+type Scratch = {
+	root: string, sidebar: number, target: number, text: string?, rendered: number?, editor: number?,
+	reading: boolean?, importing: boolean?, saving: boolean?, save_error: boolean?, read_error: boolean?,
+	additions: number?, tasks: { [string]: number }?, toggling: boolean?,
+}
+M.by_tab = {} :: { [number]: Scratch }
 
--- Only manage our own editor, never a project's existing scratch.md.
-
-function M.docked(cx: Cx, tab: number, sidebar: number): number?
-	local _, id = under_sidebar(cx, tab, sidebar)
-	local info = if id then cx.session:pane(id) else nil
-	local path = if info and info.kind == "file" then info.path else nil
-	return if path and path:sub(1, #scratch_dir) == scratch_dir and path:sub(-11) == "/scratch.md" then id else nil
+-- Only manage the float we created, not a note the user opened or docked elsewhere.
+function M.editor(cx: Cx, tab: number): number?
+	local state = M.by_tab[tab]
+	local id = state and state.editor
+	if not state or not id then return nil end
+	local info = cx.session:pane(id)
+	if info and info.floating and info.path == M.path(state.root) and cx.session:tab_of(id) == tab then return id end
+	state.editor = nil
+	return nil
 end
 
 -- Saves first so the last keystrokes never wait on auto-save; a failed save keeps the editor open.
-local closing_scratch: { [number]: boolean } = {}
+local closing_scratch: { [number]: {} } = {}
 
 function M.close(cx: Cx, pane: number)
 	local info = cx.session:pane(pane)
 	local path = if info then info.path else nil
 	if not path or closing_scratch[pane] then return end
-	closing_scratch[pane] = true
+	local request = {}
+	closing_scratch[pane] = request
+	local tab = cx.session:tab_of(pane)
 	cx.docs:save(path):next(function(saved, err, current)
+		if closing_scratch[pane] ~= request then return end
 		closing_scratch[pane] = nil
-		if not current then return end
+		if not current or current.session:tab_of(pane) ~= tab then return end
 		local editor = current.session:pane(pane)
-		local same = editor and editor.kind == "file" and editor.path == path
+		local same = editor and editor.kind == "file" and editor.path == path and editor.floating
 		local file = if saved and same then current.session:read(pane, { lines = 1 }) else nil
 		local clean = type(file) == "table" and file.kind == "file" and not file.dirty
 		if clean then
@@ -95,57 +95,160 @@ function M.close(cx: Cx, pane: number)
 	end)
 end
 
--- The scratch pad is Tern's own file editor (auto-save, undo, paste) docked under the tab strip.
-
-local function dock_scratch(cx: Cx, sidebar: number, tab: number, root: string): number?
-	local path = M.path(root)
-	local docked = M.docked(cx, tab, sidebar)
-	local info = if docked then cx.session:pane(docked) else nil
-	if not info or info.path ~= path then
-		-- Wait for a confirmed save before replacing the editor.
-		if docked then M.close(cx, docked); return nil end
-		local pane = file_pane(cx, path)
-		local id
-		if pane then
-			id = pane.pane
-		else
-			id = cx.docs:open(path, { how = "below" })
-		end
-		if not cx.layout:move(id, sidebar, "down", { focus = true }) then
-			cx:toast("error", "Could not open the scratch pad in the sidebar")
-			return nil
-		end
-		-- The split's cell size is available after its first layout.
-		tern.timer(150, function(current: Cx?)
-			if not current or M.docked(current, tab, sidebar) ~= id then return end
-			current.layout:resize(id, "up", 200)
-			-- Leave room for the project header, Scratch toolbar and session dock.
-			current.layout:resize(id, "up", if Sidebar.collapsed then -7 else -9)
-		end)
-		return id
-	end
-	return docked
+function M.leave(cx: Cx, tab: number)
+	local id = M.editor(cx, tab)
+	if id then M.close(cx, id) end
+	M.by_tab[tab] = nil
 end
 
-type Scratch = {
-	root: string, sidebar: number, text: string?, rendered: number?,
-	reading: boolean?, importing: boolean?, saving: boolean?, save_error: boolean?,
-}
-M.by_tab = {} :: { [number]: Scratch }
+type FilesPin = { editor: number, root: string }
+local pins: { [number]: FilesPin } = {}
+
+local function files_status(cx: Cx, pane: number, done: (Cx, any) -> ())
+	if not Sidebar.local_helper({ "/usr/bin/python3", "scratch_files.py", tostring(pane) }, "", done) then
+		done(cx, nil)
+	end
+end
+
+function M.restore_files(cx: Cx, tab: number)
+	local pin = pins[tab]
+	if not pin then return end
+	local pane = cx.session:focused()
+	if not pane or pane == pin.editor or cx.session:tab_of(pane) ~= tab or not Sidebar.is_local(cx, pane) then return end
+	files_status(cx, pane, function(current, files)
+		if pins[tab] ~= pin or current.session:focused() ~= pane or current.session:tab_of(pane) ~= tab then return end
+		if not files or files.pane ~= pane then return end
+		pins[tab] = nil
+		-- A folder chosen manually during editing belongs to the user.
+		if files.pinned and files.root == pin.root then
+			current:action("files_pin")
+			if not files.shown then current:action("files") end
+		end
+	end)
+end
+
+local function edit(cx: Cx, state: Scratch, tab: number, files: any)
+	local path = M.path(state.root)
+	local existing = file_pane(cx, path)
+	local pin = files and files.shown and files.pinned == false and files.pane == state.target
+		and files.root == Sidebar.local_cwd(cx, state.target)
+		and (not existing or cx.session:tab_of(existing.pane) == tab)
+	if pin then cx:action("files_pin") end
+	if existing then
+		if closing_scratch[existing.pane] then
+			closing_scratch[existing.pane] = nil
+			state.editor = existing.pane
+		end
+		if pin then pins[tab] = { editor = existing.pane, root = files.root } end
+		cx.layout:focus(existing.pane)
+		return
+	end
+	local id = cx.docs:open(path, { how = "beside" })
+	if pin then pins[tab] = { editor = id, root = files.root } end
+	local ok, err = cx.layout:float(id, state.target, "tr", { size = { 72, 24 } })
+	if ok then
+		state.editor = id
+		-- A newly floated file can land in glance mode even with focus = true.
+		cx.layout:focus(id)
+	else
+		cx:toast("error", "Scratch opened in a pane instead of a float", err)
+	end
+end
 
 local function active(cx: Cx, tab: number, state: Scratch): boolean
 	return M.by_tab[tab] == state and Sidebar.selected[tab] == "scratch" and cx.session:tab_of(state.sidebar) == tab
 end
 
+-- Share Markdown task recognition with Run next. Positions are bytes in the original note.
+local function scan_tasks(text: string, visit: ((number, number, number, string) -> ())?): string?
+	local fence = ""
+	for offset, raw in text:gmatch("()([^\n]+)") do
+		local line = raw :: string
+		local ticks, rest = line:match("^ ? ? ?(```+)(.*)$")
+		if not ticks then ticks, rest = line:match("^ ? ? ?(~~~+)(.*)$") end
+		if fence ~= "" then
+			if ticks and rest and #ticks >= #fence and ticks:sub(1, 1) == fence:sub(1, 1) and rest:match("^%s*$") then
+				fence = ""
+			end
+		elseif ticks and rest and (ticks:sub(1, 1) == "~" or not rest:find("`", 1, true)) then
+			fence = ticks
+		else
+			local pos, mark, label = line:match("^ ? ? ?[-+*][ \t]+%[()([ xX])%][ \t]+(.-)\r?$")
+			if pos and label and label:find("%S") then
+				if visit then
+					local start = tonumber(offset) :: number
+					visit(start, start + #line, start + (tonumber(pos) :: number) - 1, label)
+				elseif mark == " " then return label end
+			end
+		end
+	end
+	return nil
+end
+
+local function preview_nodes(state: Scratch, text: string): { Node }
+	local nodes: { Node } = {}
+	local opts = { cwd = state.root, run = false }
+	local cursor = if #text > 24000 then utf8.offset(text, 0, #text - 23999) or 1 else 1
+	local function markdown(last: number)
+		if cursor > last then return end
+		local part = text:sub(cursor, last)
+		if part:find("%S") then table.insert(nodes, ui.md(part, opts)) end
+	end
+	local tasks: { [string]: number } = {}
+	state.tasks = tasks
+	local version: string? = nil
+	local count = 0
+	scan_tasks(text, function(start, last, pos, label)
+		if start < cursor then return end
+		count += 1
+		if count > 160 then return end
+		version = version or tern.sha256(state.root .. "\0" .. tern.sha256(text))
+		markdown(start - 1)
+		local checked = text:sub(pos, pos) ~= " "
+		local action = `scratch-check-{version}-{pos}`
+		tasks[action] = pos
+		table.insert(nodes, ui.node("row", { align = "start", gap = "xs" }, {
+			Sidebar.button("", action, {
+				icon = if checked then "check" else "square", on = checked,
+				aria = (if checked then "Uncheck" else "Check") .. ` task {count}: ` .. Sidebar.clip(label, 64),
+			}),
+			ui.node("col", { grow = 1, basis = 0 }, { ui.md(label, opts) }),
+		}))
+		cursor = last + 1
+	end)
+	if count > 160 then table.insert(nodes, ui.text("Open Edit to change the remaining tasks.")) end
+	markdown(#text)
+	return nodes
+end
+
 local function view(state: Scratch): Node
-	local controls = { Sidebar.button("Boards", "scratch-boards", { title = "Open a project board" }) }
+	local controls = {
+		Sidebar.button("Add note", "scratch-add"),
+		Sidebar.button("Edit", "scratch-edit", { title = "Edit the full note in a floating window" }),
+		Sidebar.button("Boards", "scratch-boards", { title = "Open a project board" }),
+	}
 	if tern.fs.exists(M.path(state.root, true)) then
 		table.insert(controls, Sidebar.button("Archived", "scratch-show-archive", { title = "Open the existing Scratch archive" }))
 	end
 	if state.text == "" and tern.fs.exists(state.root .. "/scratch.md") then
 		table.insert(controls, Sidebar.button("Import scratch.md", "scratch-import", { title = "Copy this project's scratch.md into the empty pad" }))
 	end
-	return ui.row(controls)
+	local rows = { ui.node("row", { wrap = true, gap = "xs" }, controls) }
+	local text = state.text
+	state.tasks = nil
+	if not text then
+		table.insert(rows, ui.text(if state.read_error then "Could not read Scratch." else "Reading Scratch…"))
+	elseif text == "" then
+		table.insert(rows, ui.text("Add a note or open Edit to write Markdown."))
+	else
+		if #text > 24000 then
+			table.insert(rows, ui.text("Showing the end of Scratch. Edit opens the full note."))
+		end
+		table.insert(rows, ui.node("scroll", {
+			key = `notes-{state.additions or 0}`, stick = "end", grow = 1, basis = 0,
+		}, preview_nodes(state, text)))
+	end
+	return ui.node("col", { grow = 1, basis = 0, gap = "sm" }, rows)
 end
 
 local function save_scratch(cx: Cx, state: Scratch)
@@ -163,15 +266,14 @@ end
 local function read(cx: Cx, tab: number, state: Scratch)
 	if state.reading or state.importing then return end
 	state.reading = true
+	local revision, additions = Sidebar.revision, state.additions
 	cx.docs:read(M.path(state.root)):next(function(text, _, current)
+		if additions ~= state.additions then return end
 		state.reading = nil
-		if not current or not active(current, tab, state) or state.importing or text == state.text then return end
-		local was_empty = state.text == ""
-		state.text = text
-		if was_empty ~= (text == "") then
-			state.rendered = Sidebar.revision
-			current.canvas:set(state.sidebar, { view = Sidebar.view("scratch", view(state)) })
-		end
+		if not current or revision ~= Sidebar.revision or not active(current, tab, state) or state.importing then return end
+		if text == state.text and state.read_error == (text == nil) then return end
+		state.text, state.read_error = text, text == nil
+		current.canvas:set(state.sidebar, { view = Sidebar.view("scratch", view(state)) })
 	end)
 end
 
@@ -210,14 +312,22 @@ function M.append(cx: Cx, root: string, content: string)
 		after.docs:read(path):next(function(live, err, ready)
 			if not ready then return end
 			if not live then ready:toast("error", "Could not read Scratch", err); return end
-			local prefix = if live == "" or live:sub(-1) == "\n" then "" else "\n"
+			-- A single newline continues the previous Markdown paragraph or list item.
+			local prefix = if live == "" or live:sub(-2) == "\n\n" then "" elseif live:sub(-1) == "\n" then "\n" else "\n\n"
 			ready.docs:append(path, prefix .. content .. "\n"):next(function(result, failure, updated)
 				if not updated then return end
 				if not result then updated:toast("error", "Could not add note", failure); return end
 				updated.docs:save(path):next(function(saved, problem, final)
 					if not final then return end
-					if saved then final:toast("success", "Saved note to Scratch", root)
-					else final:toast("error", "Could not save Scratch", problem) end
+					if not saved then final:toast("error", "Could not save Scratch", problem); return end
+					for tab, state in M.by_tab do
+						if state.root == root and active(final, tab, state) then
+							state.additions = (state.additions or 0) + 1
+							state.reading = nil
+							read(final, tab, state)
+						end
+					end
+					final:toast("success", "Saved note to Scratch", root)
 				end)
 			end)
 		end)
@@ -233,29 +343,9 @@ function M.prompt_note(cx: Cx, root: string)
 	end)
 end
 
-local function first_task(text: string): string?
-	local fence = ""
-	for line in text:gmatch("[^\n]+") do
-		line = line:gsub("\r$", "")
-		local ticks, rest = line:match("^ ? ? ?(```+)(.*)$")
-		if not ticks then ticks, rest = line:match("^ ? ? ?(~~~+)(.*)$") end
-		if fence ~= "" then
-			if ticks and rest and #ticks >= #fence and ticks:sub(1, 1) == fence:sub(1, 1) and rest:match("^%s*$") then
-				fence = ""
-			end
-		elseif ticks and rest and (ticks:sub(1, 1) == "~" or not rest:find("`", 1, true)) then
-			fence = ticks
-		else
-			local label = line:match("^ ? ? ?[-+*][ \t]+%[ %][ \t]+(.*)$")
-			if label and label:find("%S") then return label end
-		end
-	end
-	return nil
-end
-
 function M.run_next(cx: Cx, tab: number, state: Scratch)
 	local snapshot = state.text
-	local task = if snapshot then first_task(snapshot) else nil
+	local task = if snapshot then scan_tasks(snapshot, nil) else nil
 	if not task then cx:toast("info", "No open checkbox in this private note."); return end
 	if task:match("^%s*/") then cx:toast("error", "A task starting with / could run an OMP command."); return end
 	local agent = Agents.source(cx, tab, nil)
@@ -307,56 +397,84 @@ end
 function M.show(cx: Cx, sidebar: number, tab: number, target: number?, update: Sidebar.Update)
 	local request = Sidebar.revision
 	if not target then
-		M.by_tab[tab] = nil
-		local old = M.docked(cx, tab, sidebar)
-		if old then M.close(cx, old) end
+		M.leave(cx, tab)
 		update(cx, ui.text("Focus a local terminal in a project."))
 		return
 	end
 	Sidebar.project_root(cx, target, function(current, root, err)
 		if request ~= Sidebar.revision or Sidebar.selected[tab] ~= "scratch" or current.session:tab_of(sidebar) ~= tab then return end
 		if not root then
-			M.by_tab[tab] = nil
-			local old = M.docked(current, tab, sidebar)
-			if old then M.close(current, old) end
+			M.leave(current, tab)
 			update(current, ui.text(err or "Could not resolve project."))
 			return
 		end
 		local state = M.by_tab[tab]
-		local previous = M.docked(current, tab, sidebar)
-		local editor = if previous then current.session:pane(previous) else nil
-		if previous and editor and editor.path ~= M.path(root) then
-			M.by_tab[tab] = nil
-			update(current, ui.text("Waiting for the previous scratch pad to save…"))
-			if not closing_scratch[previous] then M.close(current, previous) end
-			return
-		end
 		if not state or state.root ~= root or state.sidebar ~= sidebar then
+			M.leave(current, tab)
 			if not canonical or not tern.fs.exists(M.path(root)) then
-				M.by_tab[tab] = nil
 				update(current, ui.text("Opening scratch pad…"))
 				if not preparing[root] then prepare_scratch(current, root, Sidebar.refresh) end
 				return
 			end
-			local fresh: Scratch = { root = root, sidebar = sidebar }
+			local fresh: Scratch = { root = root, sidebar = sidebar, target = target }
 			M.by_tab[tab] = fresh
 			state = fresh
 		end
+		state.target = target
 		if state.rendered ~= Sidebar.revision then
 			update(current, view(state))
 			state.rendered = Sidebar.revision
 		end
-		local pane = dock_scratch(current, sidebar, tab, root)
+		local pane = M.editor(current, tab)
 		local file = if pane then current.session:read(pane, { lines = 1 }) else nil
 		if type(file) == "table" and file.kind == "file" and file.dirty then save_scratch(current, state) end
 		read(current, tab, state)
 	end)
 end
 
+local function toggle_task(cx: Cx, tab: number, state: Scratch, action: string)
+	local pos = state.tasks and state.tasks[action]
+	local text = state.text
+	if not pos or not text or state.toggling then return end
+	local mark = if text:sub(pos, pos) == " " then "x" else " "
+	-- Match the displayed snapshot, not the first occurrence of a possibly repeated label.
+	state.toggling = true
+	cx.docs:edit(M.path(state.root), {
+		find = text, replace = text:sub(1, pos - 1) .. mark .. text:sub(pos + 1),
+	}):next(function(result, err, current)
+		state.toggling = nil
+		if not current then return end
+		if result then save_scratch(current, state)
+		else current:toast("error", "Could not update Scratch. Refresh and try again.", err) end
+		if active(current, tab, state) then read(current, tab, state) end
+	end)
+end
+
 function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 	local state = M.by_tab[tab]
 	if not state or state.sidebar ~= event.pane then return false end
-	if event.act == "scratch-show-archive" then
+	if event.act == "scratch-edit" or event.act == "scratch-add" or (state.tasks and state.tasks[event.act]) then
+		local revision, target = Sidebar.revision, state.target
+		local function perform(ready: Cx, files: any)
+			Sidebar.project_root(ready, target, function(current, root)
+				local focused = current.session:focused()
+				if not focused or current.session:tab_of(focused) ~= tab or revision ~= Sidebar.revision
+					or not active(current, tab, state) or root ~= state.root or current.session:tab_of(target) ~= tab
+					or Sidebar.workspace_pane(current, tab, focused, nil) ~= target then return end
+				if event.act == "scratch-edit" then
+					if focused == target then edit(current, state, tab, files) end
+				elseif event.act == "scratch-add" then M.prompt_note(current, state.root)
+				else toggle_task(current, tab, state, event.act) end
+			end)
+		end
+		if event.act == "scratch-edit" then
+			if cx.session:tab_of(target) ~= tab or not Sidebar.local_cwd(cx, target) then return true end
+			if cx.session:focused() == event.pane then cx.layout:focus(target) end
+			files_status(cx, target, perform)
+		else
+			perform(cx, nil)
+		end
+	elseif event.act == "scratch-show-archive" then
 		cx.docs:open(M.path(state.root, true), { how = "tab" })
 	elseif event.act == "scratch-boards" then
 		project_boards(cx, tab, state)

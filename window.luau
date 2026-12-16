@@ -40,7 +40,7 @@ local function upper_right(tree: TabTree): number
 	return tree.pane or upper_right(tree[if tree.split == "right" then 2 else 1])
 end
 
--- The sidebar column is the sidebar leaf, or a down split holding it and the scratch pad.
+-- A vertical split can share the sidebar's column.
 
 local function in_column(tree: TabTree, pane: number): boolean
 	if tree.pane then return tree.pane == pane end
@@ -130,11 +130,7 @@ local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, 
 			current.canvas:set(sidebar, { view = Sidebar.view(mode, body) })
 		end
 	end
-	-- Covers view switches and plugin reloads.
-	if mode ~= "scratch" then
-		local docked = Scratch.docked(cx, tab, sidebar)
-		if docked then Scratch.close(cx, docked) end
-	end
+	if mode ~= "scratch" and Scratch.by_tab[tab] then Scratch.leave(cx, tab) end
 	if mode == "agents" then
 		local body = Agents.view(cx)
 		local key = tern.json.encode(body)
@@ -269,8 +265,7 @@ local function toggle(cx: Cx)
 			local legacy = (not canvas.about or canvas.about == "") and Sidebar.shown and Sidebar.shown.pane == canvas.pane
 			if canvas.owner == OWNER and (canvas.about == window or legacy) then
 				local tab = cx.session:tab_of(canvas.pane)
-				local docked = if tab then Scratch.docked(cx, tab, canvas.pane) else nil
-				if docked then Scratch.close(cx, docked) end
+				if tab then Scratch.leave(cx, tab) end
 				cx.layout:close(canvas.pane)
 			end
 		end
@@ -296,8 +291,8 @@ local function show_view(cx: Cx, mode: string)
 	Sidebar.selected[tab] = mode
 	Sidebar.save_view(tab)
 	local sidebar = Sidebar.shown
-	if mode ~= "scratch" and sidebar and sidebar.tab == tab
-		and (focused == sidebar.pane or focused == Scratch.docked(cx, tab, sidebar.pane)) then
+	if sidebar and sidebar.tab == tab
+		and (mode == "scratch" or focused == sidebar.pane or focused == Scratch.editor(cx, tab)) then
 		Sidebar.refocus(cx, tab)
 	end
 	mounted[tab] = nil
@@ -322,6 +317,9 @@ local function show_inbox(cx: Cx)
 end
 tern.command({
 	id = "inbox", title = "Show agent completion inbox", icon = "app-omp", run = show_inbox,
+})
+tern.command({
+	id = "notifications", title = "Configure OMP agent notifications", icon = "app-omp", run = Agents.notifications,
 })
 tern.command({
 	id = "next-waiting", title = "Next waiting agent", icon = "app-omp", keys = { "ctrl+cmd+j" }, run = Agents.next_waiting,
@@ -409,7 +407,15 @@ end)
 -- A window reload skips window_start for plugins that already ran it, so redraw from here too.
 Sidebar.schedule()
 tern.on("focus", function(event: { pane: number, tab: number }, cx: Cx)
+	Agents.acknowledge(cx, event.pane)
 	Servers.focused(event.pane)
+	Scratch.restore_files(cx, event.tab)
+	-- Files follows focus, and the canvas keeps the cwd it had when it opened.
+	local shown = Sidebar.shown
+	if shown and shown.tab == event.tab and shown.pane == event.pane and Sidebar.selected[event.tab] == "scratch"
+		and cx.session:focused() == event.pane then
+		Sidebar.refocus(cx, event.tab)
+	end
 	local info = cx.session:pane(event.pane)
 	if info and (info.kind == "terminal" or info.kind == "agent") then
 		Sidebar.work[event.tab] = event.pane
@@ -420,7 +426,10 @@ tern.on("focus", function(event: { pane: number, tab: number }, cx: Cx)
 end)
 for _, name in { "agent_state", "agent_finished", "cwd", "command_finished" } do
 	tern.on(name, function(event: AgentStateEvent | AgentFinishedEvent | { pane: number }, cx: Cx)
-		if name == "agent_state" then Changes.agent_state(cx, event :: AgentStateEvent) end
+		if name == "agent_state" then
+			Agents.agent_state(cx, event :: AgentStateEvent)
+			Changes.agent_state(cx, event :: AgentStateEvent)
+		end
 		if name == "agent_state" or name == "agent_finished" then
 			Agents.update_attention(cx, if name == "agent_finished" then event :: AgentFinishedEvent else nil)
 		end
@@ -435,6 +444,7 @@ for _, name in { "agent_state", "agent_finished", "cwd", "command_finished" } do
 	end)
 end
 tern.on("pane_closed", function(event: { pane: number }, cx: Cx)
+	Agents.reset_alert(cx, event.pane)
 	Agents.update_attention(cx)
 	Servers.pane_closed(event.pane)
 	Changes.forget(event.pane)
@@ -517,8 +527,7 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		end
 		Sidebar.save_view(tab)
 		Servers.state = nil
-		-- Scratch moves focus into its editor itself.
-		if Sidebar.selected[tab] ~= "scratch" then Sidebar.refocus(cx, tab) end
+		Sidebar.refocus(cx, tab)
 		Sidebar.refresh(cx)
 	elseif Sidebar.selected[tab] == "servers" then
 		if event.act == "servers-refresh" then

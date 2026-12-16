@@ -107,6 +107,63 @@ type Completion = {
 local completions: { Completion } = {}
 local serial = 0
 
+-- Native alerts belong to panes, but Inbox actions belong to individual turns.
+local latest: { [number]: Completion } = {}
+local posted: { [number]: string } = {}
+
+local function withdraw(cx: Cx, pane: number)
+	local id = posted[pane]
+	if id then
+		cx:remove_notification(id)
+		posted[pane] = nil
+	end
+end
+
+function M.reset_alert(cx: Cx, pane: number)
+	withdraw(cx, pane)
+	latest[pane] = nil
+end
+
+local function notification_key(cx: Cx): string
+	return "notifications:" .. cx:window_key()
+end
+
+function M.notifications(cx: Cx)
+	if not cx.notify then cx:toast("info", "Agent notifications require Tern 0.9.58 or later."); return end
+	local mode = tern.kv.get(notification_key(cx)) or "attention"
+	cx:pick({ placeholder = "Sidebar notifications · Tern’s own alerts are separate", items = {
+		{ label = "Needs input and failures", mode = "attention", current = mode == "attention" },
+		{ label = "Also notify on success", mode = "all", current = mode == "all" },
+		{ label = "Off", mode = "off", current = mode == "off" },
+	} }):next(function(choice, _, current)
+		if not current or not choice or choice.mode == mode then return end
+		tern.kv.set(notification_key(current), choice.mode)
+		for pane in posted do
+			local item = latest[pane]
+			if choice.mode == "off" or (item and not item.failed) then withdraw(current, pane) end
+		end
+	end)
+end
+
+local function notify(cx: Cx, pane: number, item: Completion?)
+	if not cx.notify then return end
+	local mode = tern.kv.get(notification_key(cx)) or "attention"
+	if mode == "off" or (item and not item.failed and mode ~= "all") then return end
+	if cx.settings:get(if item then "agents.notify_turn_finished" else "agents.notify_needs_attention") then return end
+	local title = if not item then "Agent needs input" elseif item.failed then "Agent failed" else "Agent finished"
+	local id = `{cx:window_key()}:{pane}:{serial}:{tern.now()}`
+	if cx:notify({ id = id, pane = pane, title = title, body = `Pane {pane}` }) then
+		posted[pane] = id
+		if item then item.unread = true end
+	end
+end
+
+function M.agent_state(cx: Cx, event: AgentStateEvent)
+	if event.new == "idle" and latest[event.pane] then return end
+	M.reset_alert(cx, event.pane)
+	if event.new == "waiting_input" then notify(cx, event.pane, nil) end
+end
+
 local function refresh_count()
 	local count = 0
 	for _, item in completions do
@@ -115,6 +172,20 @@ local function refresh_count()
 	M.unread = count
 	tern.chrome.refresh()
 end
+
+function M.acknowledge(cx: Cx, pane: number)
+	local item = latest[pane]
+	M.reset_alert(cx, pane)
+	if item and item.unread then
+		item.unread = false
+		refresh_count()
+		Sidebar.schedule()
+	end
+end
+
+tern.on("notification_action", function(event: NotificationActionEvent, cx: Cx)
+	if event.pane and posted[event.pane] == event.id then M.acknowledge(cx, event.pane) end
+end)
 
 function M.update_attention(cx: Cx, finished: AgentFinishedEvent?)
 	local count = 0
@@ -133,6 +204,7 @@ function M.update_attention(cx: Cx, finished: AgentFinishedEvent?)
 			if item.live ~= active then item.live = active; changed = true end
 		end
 	end
+	if finished then M.reset_alert(cx, finished.pane) end
 	if finished and (finished.result == "done" or finished.result == "failed") then
 		local cwd = if completed then completed.cwd else ""
 		local message = if completed then completed.last_message else nil
@@ -143,7 +215,15 @@ function M.update_attention(cx: Cx, finished: AgentFinishedEvent?)
 			preview = if type(message) == "string" then (Sidebar.clip(message, 240):gsub("%s+", " ")) else nil,
 			unread = cx.session:focused() ~= finished.pane, live = completed ~= nil and completed.state ~= "exited",
 		})
-		if #completions > 20 then table.remove(completions) end
+		if completed and completed.state == "idle" then
+			latest[finished.pane] = completions[1]
+			notify(cx, finished.pane, completions[1])
+		end
+		if #completions > 20 then
+			local oldest = completions[21]
+			if latest[oldest.pane] == oldest then M.reset_alert(cx, oldest.pane) end
+			table.remove(completions)
+		end
 		refresh_count()
 	elseif changed then
 		tern.chrome.refresh()
@@ -204,12 +284,26 @@ function M.inbox_action(cx: Cx, act: string)
 		local action, id = act:match("^inbox%-(%a+)%-(%d+)$")
 		for index, item in completions do
 			if item.id ~= tonumber(id) then continue end
+			if (action == "dismiss" or action == "read") and latest[item.pane] == item then
+				M.reset_alert(cx, item.pane)
+				if cx.session.clear_alert then
+					for _, agent in cx.agents:list() do
+						if agent.pane == item.pane and agent.state == "idle" then
+							cx.session:clear_alert(item.pane)
+							break
+						end
+					end
+				end
+			end
 			if action == "dismiss" then
 				table.remove(completions, index)
 			elseif action == "read" then
 				item.unread = false
 			elseif action == "focus" then
-				if M.focus_live(cx, item.pane) then item.unread = false end
+				if M.focus_live(cx, item.pane) then
+					item.unread = false
+					if latest[item.pane] == item then M.reset_alert(cx, item.pane) end
+				end
 			end
 			refresh_count()
 			break

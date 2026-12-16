@@ -53,6 +53,10 @@ Below each session, Agents shows up to four running or queued subagents and back
 
 **Inbox** keeps the latest 20 completed or failed turns, newest first. Each entry shows the project, pane, elapsed time and a short reply preview when available. Turns that finish outside the focused pane are unread. **Focus** opens a live agent and marks the turn read. **Mark read** keeps the preview; **Dismiss** removes it. Closing an agent leaves its previews available until you reload the plugin or close the window.
 
+On Tern 0.9.58 or later, **Configure OMP agent notifications** sets background notifications for this window. Choose **Needs input and failures** (default), **Also notify on success**, or **Off**. The sidebar skips categories already enabled in **Settings → Agents → Notifications**. Those Tern alerts work independently, even with the sidebar setting off.
+
+Sidebar notifications show the event and pane number, never the prompt or reply. Click to return to the agent. A turn that triggers a sidebar notification is unread even if its pane was selected while Tern was in the background. Focusing the pane marks its current completion read. **Mark read** and **Dismiss** clear the native tab mark and Tern inbox alert without moving focus, only for the current completion of an idle agent.
+
 ### History
 
 History shows recent prompts, the last completed reply and available timestamps in UTC. On Tern 0.9.57 and later, relative links and images in Markdown replies resolve from the selected agent’s current working directory. Reply previews don’t offer to run shell code blocks. **Search** matches literal text in the latest 1,000 prompts and replies, newest first. Search again to update results or use **Clear** to return to recent activity.
@@ -105,7 +109,7 @@ To run a single script, use **Search**, expand its package and click **Start**. 
 
 Pins and workspace selections are saved separately per project. Nothing starts automatically. Only run scripts from projects you trust.
 
-**Server terminals** shows startup errors and exit codes. **Logs** previews recent output. **Show** opens a bottom split; **Hide** collapses it without stopping the server. **Restart** reruns the command. After you focus a managed terminal or reload the plugin, starting again uses a fresh tab and leaves the old shell alone.
+**Server terminals** shows startup errors and exit codes. **Logs** previews recent output. **Show** moves the terminal into a bottom split. **Hide** returns it to a background tab without parking it or stopping the server. **Restart** reruns the command. After you focus a managed terminal or reload the plugin, starting again uses a fresh tab and leaves the old shell alone.
 
 Scripts come from `composer.json`, `package.json` and packages declared in `workspaces` (an array or a `packages` object) or `pnpm-workspace.yaml`. Directory globs include `apps/*`, `packages/**` and `!**/test/**`. Discovery skips symlinked directories and `node_modules`. An explicit `packageManager` takes precedence over lockfiles. Packages inherit the project’s npm, pnpm, Yarn or Bun selection unless they specify their own.
 
@@ -117,11 +121,17 @@ To open a different Markdown file as a board, use **Open board…** or choose a 
 
 ### Scratch
 
-Scratch is a private project notepad. Existing notes and checkboxes stay in the pad; **Archived** opens an existing archive. To move a task to a board, copy it manually. Nothing copies private notes into the checkout.
+Scratch previews your project notepad as Markdown without splitting the workspace. The preview fills the space below the toolbar, which stays visible as you scroll. **Add note** appends a separate paragraph and scrolls to it. For long pads the preview shows the end of the document. **Edit** opens the full note in a floating editor or focuses an existing editor. The preview follows edits and never offers to run code blocks. **Archived** opens an existing archive. To move a task to a board, copy it manually. Nothing copies private notes into the checkout.
+
+Click a Markdown checkbox (`- [ ]` or `- [x]`) to check or uncheck it. Scratch saves the change without sending anything to OMP or updating a board. Code fences stay read-only. For more than 160 tasks in the preview, use **Edit** for the rest.
+
+Tern persists the sidebar canvas and shares it with clients viewing the same session. They can see the displayed preview.
 
 **Run next Scratch task** sends the first unchecked item in the private pad to the selected OMP session in the same project, without checking it off. If Tern reports a disk conflict, use **Compare** in the editor before choosing which version to keep.
 
-Switching away or hiding the sidebar saves and closes the editor. If the save fails or more edits arrive during the save, the editor stays open. Files may follow the editor into Tern’s data folder. Focus your terminal to return to the project.
+**Edit** keeps the visible Files pane on your project while you type in the floating editor. If Files follows the workspace, Scratch temporarily pins that folder and restores following when you return to the workspace. Existing pins stay in place. If Tern’s local control connection is unavailable, Files may follow the editor instead. Select **Scratch** to return to the project.
+
+Switching sidebar views or hiding the sidebar saves and closes the floating editor Scratch opened. If the save fails or more edits arrive during the save, the editor stays open.
 
 ## Keyboard shortcuts
 
@@ -136,6 +146,7 @@ Switching away or hiding the sidebar saves and closes the editor. If the save fa
 | ⌃⌘A | Quick-add Scratch note | `plugin.omp-sidebar.quick-add` |
 | — | Show agent control center | `plugin.omp-sidebar.agents` |
 | — | Show agent completion inbox | `plugin.omp-sidebar.inbox` |
+| — | Configure OMP agent notifications | `plugin.omp-sidebar.notifications` |
 | — | Search OMP history | `plugin.omp-sidebar.search-history` |
 | — | Copy last OMP reply | `plugin.omp-sidebar.copy-last-reply` |
 | — | Reuse last OMP prompt | `plugin.omp-sidebar.reuse-last-prompt` |

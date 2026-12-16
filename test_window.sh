@@ -162,7 +162,7 @@ saved(false, 'disk full', cx)
 assert(errorText == 'Could not save the scratch pad')
 do
     local pane, inspect, close = cx.session.pane, cx.session.read, cx.layout.close
-    local editor, dirty, closed = {kind='file',path=Scratch.path('/one')}, true, false
+    local editor, dirty, closed = {kind='file',path=Scratch.path('/one'),floating=true}, true, false
     cx.session.pane = function() return editor end
     cx.session.read = function() return {kind='file',dirty=dirty} end
     cx.layout.close = function() closed=true end
@@ -471,7 +471,7 @@ end
 local prompt = History.view(History.read(cx, a), a.cwd).c[2]
 click(action(prompt, 'note'))
 read('notes', nil, cx)
-assert(appended[1] == Scratch.path('/one') and appended[2] == '\n> **You**\n> plan\n> this\n')
+assert(appended[1] == Scratch.path('/one') and appended[2] == '\n\n> **You**\n> plan\n> this\n')
 saved(true,nil,cx)
 assert(toast == 'success')
 sent = nil
@@ -598,6 +598,128 @@ do
     assert(not History.state.results and rendered[2].c[1] == 'another session')
 end
 Sidebar.refresh = old_refresh
+do
+    local session, layout, canvas, open, root = cx.session, cx.layout, cx.canvas, cx.docs.open, Sidebar.project_root
+    local pane, preview, pending, closed, editing, parts
+    cx.session = {
+        tab_of=function() return 1 end, focused=function() return 1 end,
+        pane=function(_, id) return if id == 1 then {kind='terminal',cwd='/one'} else pane end,
+        panes=function() return {pane} end, read=function() return {kind='file',dirty=false} end,
+    }
+    cx.canvas = {set=function(_, _, change)
+        local rows = change.view.c[4].c
+        parts = rows[#rows].c
+        preview = parts[1]
+    end}
+    cx.docs.open = function(_, path)
+        assert(not pane and path == Scratch.path('/one'))
+        pane = {pane=7,kind='file',path=path}
+        return 7
+    end
+    cx.layout = {
+        focus=function(_, id) editing=id end,
+        float=function(_, id, target)
+            assert(id == 7 and target == 1)
+            pane.floating=true
+            return true
+        end,
+        close=function(_, id) closed=id end,
+    }
+    Sidebar.project_root = function(_, _, cb) pending=cb end
+    Sidebar.selected[1] = 'scratch'
+    Scratch.show(cx,9,1,1,ignore)
+    pending(cx,'/one')
+    read('# Notes',nil,cx)
+    assert(not pane and preview.k == 'md' and preview.p.text == '# Notes' and preview.p.run == false)
+    local original = '```md\r\n- [ ] example\r\n```\r\n- [ ] café\r\n- [ ] café\r\n'
+    local checked = '```md\r\n- [ ] example\r\n```\r\n- [ ] café\r\n- [x] café\r\n'
+    local function previewText(text)
+        Scratch.show(cx,9,1,1,ignore)
+        pending(cx,'/one')
+        read(text,nil,cx)
+    end
+    previewText(original)
+    assert(parts[1].k == 'md' and parts[1].p.text:find('example') and #parts == 3)
+    local toggled, finish
+    cx.docs.edit = function(_, path, change)
+        assert(path == Scratch.path('/one'))
+        toggled = change
+        return {next=function(_, callback) finish=callback end}
+    end
+    local action = parts[3].c[1].p.actions.click
+    click(action)
+    pending(cx,'/other')
+    assert(not toggled)
+    click(action)
+    pending(cx,'/one')
+    assert(toggled.find == original and toggled.replace == checked)
+    finish({},nil,cx)
+    saved(true,nil,cx)
+    read(checked,nil,cx)
+    assert(not parts[2].c[1].p.on and parts[3].c[1].p.on)
+    local undo = parts[3].c[1].p.actions.click
+    click(undo)
+    pending(cx,'/one')
+    assert(toggled.find == checked and toggled.replace == original)
+    finish({},nil,cx)
+    saved(true,nil,cx)
+    read(original,nil,cx)
+    toggled = nil
+    click(action)
+    local late = pending
+    previewText('changed')
+    late(cx,'/one')
+    assert(not toggled)
+    cx.docs.edit = nil
+    local helper, oldAction, status = Sidebar.local_helper, cx.action
+    local pins = 0
+    cx.action = function(_, name) assert(name == 'files_pin'); pins += 1 end
+    Sidebar.local_helper = function(_, _, done) status=done; return true end
+    local following = {shown=true,pinned=false,pane=1,root='/one'}
+    click('scratch-edit')
+    status(cx,following)
+    pending(cx,'/other')
+    assert(not pane and pins == 0)
+    click('scratch-edit')
+    status(cx,following)
+    pending(cx,'/one')
+    assert(pane.floating and editing == 7 and pins == 1)
+    Scratch.restore_files(cx,1)
+    status(cx,{shown=true,pinned=true,pane=1,root='/one'})
+    assert(pins == 2)
+    click('scratch-edit')
+    status(cx,{shown=true,pinned=true,pane=1,root='/custom'})
+    pending(cx,'/one')
+    assert(pins == 2)
+    click('scratch-edit')
+    status(cx,following)
+    pending(cx,'/one')
+    Scratch.restore_files(cx,1)
+    status(cx,{shown=true,pinned=true,pane=1,root='/custom'})
+    assert(pins == 3)
+    Sidebar.local_helper, cx.action = helper, oldAction
+    Scratch.show(cx,9,1,1,ignore)
+    pending(cx,'/one')
+    local full = string.rep('€',9000) .. '\n- old item\n'
+    local stale = read
+    Scratch.append(cx, '/one', 'new note')
+    read(full,nil,cx)
+    assert(appended[2] == '\nnew note\n')
+    saved(true,nil,cx)
+    full ..= appended[2]
+    read(full,nil,cx)
+    stale('older text',nil,cx)
+    assert(utf8.len(preview.p.text) and #preview.p.text < #full and Scratch.by_tab[1].text == full)
+    assert(preview.p.text:find('old item\n\nnew note\n',1,true))
+    Scratch.show(cx,9,1,1,ignore)
+    pending(cx,'/one')
+    Scratch.leave(cx,1)
+    read('late edit',nil,cx)
+    assert(not closed and preview.p.text ~= 'late edit')
+    saved(true,nil,cx)
+    assert(closed == 7)
+    cx.session, cx.layout, cx.canvas, cx.docs.open, Sidebar.project_root = session, layout, canvas, open, root
+end
 do
     local board, pick, open = cx.board, cx.pick, cx.docs.open
     local state = {root='/one', sidebar=9, text=''}
@@ -793,7 +915,7 @@ assert(not read)
 commands['quick-add'](cx)
 answer('  check keyboard shortcuts  ',nil,cx)
 read('existing note',nil,cx)
-assert(appended[1] == Scratch.path('/one') and appended[2] == '\ncheck keyboard shortcuts\n')
+assert(appended[1] == Scratch.path('/one') and appended[2] == '\n\ncheck keyboard shortcuts\n')
 saved(true,nil,cx)
 assert(not store['enabled:'])
 focused, answer = 2, nil
@@ -859,7 +981,77 @@ do
     assert(not Agents.inbox)
     inbox_widget_click(card[7].id, 'open')
     assert(Agents.inbox and openedMode == 'agents')
-    cx.agents.list = list
+    local oldPick, oldSettings = cx.pick, cx.settings
+    local notice, options, choose
+    local native, cleared = {}, 0
+    cx.settings = {get=function(_, key) return native[key] end}
+    cx.notify = function(_, opts)
+        assert(not notice and opts.pane == 2 and opts.body == 'Pane 2')
+        notice = opts
+        return true
+    end
+    cx.remove_notification = function(_, id) assert(notice.id == id); notice = nil end
+    cx.session.clear_alert = function(_, pane)
+        assert(pane == 2 and focused == 1)
+        cleared += 1
+        return true
+    end
+    cx.pick = function(_, opts)
+        options = opts.items
+        return {next=function(_, fn) choose = fn end}
+    end
+    local function finish(result)
+        events.agent_finished({pane=2,result=result}, cx)
+        return widgets.inbox.render().card[1].id
+    end
+    local function state(new)
+        local old = worker.state
+        worker.state = new
+        events.agent_state({pane=2,old=old,new=new}, cx)
+    end
+    local old = finish('done')
+    assert(not notice)
+    local failed = finish('failed')
+    assert(notice.title == 'Agent failed')
+    local stale = notice.id
+    inbox_widget_click(old, 'dismiss')
+    assert(cleared == 0 and notice.id == stale)
+    click('inbox-read-' .. failed)
+    assert(cleared == 1 and not notice)
+    state('waiting_input')
+    assert(notice.title == 'Agent needs input')
+    state('idle')
+    assert(not notice)
+    native['agents.notify_needs_attention'] = true
+    state('waiting_input')
+    assert(not notice)
+    state('idle')
+    commands.notifications(cx)
+    assert(options[1].current)
+    choose(options[2], nil, cx)
+    local done = finish('done')
+    assert(notice.title == 'Agent finished')
+    local beforeClick = Agents.unread
+    events.notification_action({id=stale,pane=2}, cx)
+    assert(notice and Agents.unread == beforeClick)
+    events.notification_action({id=notice.id,pane=2}, cx)
+    assert(not notice and Agents.unread == beforeClick - 1)
+    done = finish('done')
+    state('waiting_input')
+    state('idle')
+    inbox_widget_click(done, 'read')
+    assert(not notice and cleared == 1)
+    native['agents.notify_turn_finished'] = true
+    inbox_widget_click(finish('failed'), 'dismiss')
+    assert(not notice and cleared == 2)
+    native['agents.notify_turn_finished'] = false
+    finish('failed')
+    commands.notifications(cx)
+    choose(options[3], nil, cx)
+    finish('failed')
+    assert(not notice)
+    cx.notify, cx.remove_notification, cx.session.clear_alert = nil, nil, nil
+    cx.pick, cx.settings, cx.agents.list = oldPick, oldSettings, list
 end
 do
     windowKey = '2'
@@ -879,6 +1071,28 @@ do
     assert(widgets.toggle.render().title == 'Hide OMP sidebar' and not store['enabled:2'])
 end
 Sidebar.shown, Sidebar.work[1], focused = {tab=1,pane=9}, 1, 9
+click('select-scratch')
+assert(focused == 1)
+do
+    local pane = cx.session.pane
+    Scratch.by_tab[1] = {sidebar=9,root='/one',editor=8}
+    cx.session.pane = function(_, id)
+        if id == 9 then return {kind='plugin',cwd='/old'} end
+        if id == 8 then return {kind='file',floating=true,path=Scratch.path('/one')} end
+        return pane(cx.session,id)
+    end
+    focused = 9
+    events.focus({pane=9,tab=1}, cx)
+    assert(focused == 1)
+    focused = 8
+    events.focus({pane=9,tab=1}, cx)
+    assert(focused == 8)
+    Scratch.by_tab[1].editor = nil -- Reload lost ownership of the still-open float.
+    commands.scratch(cx)
+    assert(focused == 1)
+    cx.session.pane, Scratch.by_tab[1] = pane, nil
+end
+focused = 9
 commands.history(cx)
 assert(focused == 1)
 do
@@ -1095,6 +1309,33 @@ do
     serverAction('logs-50')
     view = Servers.view(data)
     assert(not table.find(view.c, 'recent output') and serverButton(view, 'hide-output-50').aria:find('web'))
+    local session, layout, work = cx.session, cx.layout, Sidebar.work[1]
+    local serverTab = 1
+    Sidebar.work[1] = 50
+    cx.session = {
+        pane = session.pane,
+        tab_of = function(_, id) return if id == 50 then serverTab else 1 end,
+        panes = function() return {{pane=1, tab=1, kind='terminal', cwd='/repo'}} end,
+    }
+    cx.layout = {
+        move_to_new_tab = function(_, id, _, reveal)
+            assert(id == 50 and serverTab == 1 and not reveal.focus)
+            serverTab = 3
+            return serverTab
+        end,
+        move = function(_, id, target, dir, reveal)
+            assert(id == 50 and serverTab == 3 and target == 1 and dir == 'down' and reveal.focus)
+            serverTab = 1
+            return true
+        end,
+        resize = ignore,
+    }
+    serverAction('hide-output-50')
+    assert(serverTab == 3 and Sidebar.work[1] == 1)
+    serverAction('hide-output-50') -- stale click after the split disappeared
+    serverAction('show-output-50')
+    assert(serverTab == 1 and panes[50].running and #runs == 1)
+    cx.session, cx.layout, Sidebar.work[1] = session, layout, work
     cx.session.read, data.managed = readPane, {}
 end
 serverAction('servers-edit')

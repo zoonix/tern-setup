@@ -5,3 +5,12 @@
 .sf-row[data-role="omp-sidebar-line"] {
 	justify-content: space-between;
 }
+/* Bound the column to the canvas so only the note scrolls. */
+.sf-main > .sf-col[data-role="omp-sidebar-scratch"] {
+	position: absolute;
+	inset: 6px 0;
+}
+.sf-col[data-role="omp-sidebar-scratch"] > .sf-col,
+.sf-col[data-role="omp-sidebar-scratch"] .sf-scroll {
+	min-height: 0;
+}
