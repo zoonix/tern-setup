@@ -159,6 +159,7 @@ local function notify(cx: Cx, pane: number, item: Completion?)
 	end
 end
 
+local working_since: { [number]: number } = {}
 local signal = ""
 local levels = { idle = "▁", working = "▆", waiting_input = "█", exited = "▂" }
 
@@ -202,11 +203,14 @@ function M.update_attention(cx: Cx, finished: AgentFinishedEvent?)
 	local count = 0
 	local completed: AgentBlock? = nil
 	local live: { [number]: boolean }? = if #completions > 0 then {} else nil
+	local working: { [number]: number } = {}
 	for _, agent in cx.agents:list() do
+		if agent.state == "working" then working[agent.pane] = working_since[agent.pane] or tern.now() end
 		if agent.state == "waiting_input" then count += 1 end
 		if finished and finished.pane == agent.pane then completed = agent end
 		if live and agent.state ~= "exited" then live[agent.pane] = true end
 	end
+	working_since = working
 	local changed = count ~= M.waiting_count
 	M.waiting_count = count
 	if live then
@@ -395,7 +399,7 @@ local function inbox_view(agents: { AgentBlock }, only_changed: boolean?): Node?
 end
 
 local function by_role(node: TspNode?, role: string): TspNode?
-	if not node then return nil end
+	if not node or (node.p and (node.p.hidden or node.p.quiet)) then return nil end
 	if node.p and node.p.role == role then return node end
 	if node.c then
 		for _, child in node.c do
@@ -406,14 +410,14 @@ local function by_role(node: TspNode?, role: string): TspNode?
 	return nil
 end
 
--- Only take display text from named tray fields, never job output, peek content or actions.
-local function tray_text(node: TspNode?, limit: number): string
+-- Only read named display fields, never editor contents, folded answers or job output.
+local function display_text(node: TspNode?, limit: number): string
 	local props = node and node.p
 	if not props then return "" end
 	local text = props.text or props.spans
 	if type(text) == "table" then
 		local parts = {}
-		if type(text.t) == "string" then return Sidebar.clip(text.t, limit) end
+		if type(text.t) == "string" then return (Sidebar.clip(text.t, limit):gsub("%s+", " ")) end
 		for _, span in text do
 			local part = if type(span) == "table" then span.t else span
 			if type(part) == "string" then table.insert(parts, part) end
@@ -421,6 +425,54 @@ local function tray_text(node: TspNode?, limit: number): string
 		text = table.concat(parts)
 	end
 	return if type(text) == "string" then (Sidebar.clip(text, limit):gsub("%s+", " ")) else ""
+end
+
+local function ask_text(card: TspNode): string
+	local swipe = by_role(card, "omp.swipe.card")
+	if swipe then return display_text(by_role(swipe, "omp.swipe.title"), 180) end
+	local open = by_role(card, "omp.ask.open")
+	if not open then return "" end
+	local prompt = by_role(open, "omp.ask.question")
+	if prompt then return display_text(prompt, 180) end
+	-- HTML forms can put the question in a legend or paragraph before the active field.
+	local caption: TspNode? = nil
+	if not open.c then return "" end
+	for _, part in open.c do
+		local props = part.p
+		if not props or props.hidden or props.quiet then continue end
+		if props.role == "omp.ask.field" then
+			return display_text(by_role(part, "omp.ask.label") or caption, 180)
+		end
+		if props.role == "omp.ask.text" or props.role == "omp.ask.heading" or props.role == "omp.ask.legend" then
+			caption = part
+		elseif props.role == "omp.ask.fold" then
+			caption = nil
+		end
+	end
+	return ""
+end
+
+local function pending_question(cx: Cx, pane: number, root: TspNode?): string
+	local dialog = by_role(root, "omp.dock.dialog")
+	if dialog then
+		local approval = by_role(dialog, "omp.approval.title")
+		if approval then return "Approval: " .. display_text(approval, 160) end
+		for _, role in { "omp.ask.question", "omp.hook-select.title", "omp.hook-input.title", "omp.hook-editor.title" } do
+			local prompt = by_role(dialog, role)
+			if prompt then return display_text(prompt, 180) end
+		end
+	end
+
+	-- Native OMP appends live questions after the transcript. Read only the tail card's subtree.
+	local surface = cx.session:surface(pane, { root = "main", depth = 1, nodes = 5000 })
+	if type(surface) ~= "table" or not surface.main or not surface.main.c or surface.main.more
+		or surface.surface.role ~= "omp.session" then return "" end
+	local tail = surface.main.c[#surface.main.c]
+	if not tail or not tail.p or tail.p.role ~= "omp.ask.card" or tail.p.hidden or tail.p.quiet then return "" end
+	local detail = cx.session:surface(pane, { root = tail.id, nodes = 400 })
+	if type(detail) ~= "table" or detail.surface.id ~= surface.surface.id or not detail.main
+		or detail.main.id ~= tail.id or not detail.main.p or detail.main.p.role ~= "omp.ask.card" then return "" end
+	return ask_text(detail.main)
 end
 
 type Card = { name: string, label: string, queued: boolean, detail: string, duration: string, age: number? }
@@ -436,15 +488,15 @@ local function activity(root: TspNode?): ({ Card }?, boolean)
 		count += 1
 		if count > 4 then break end
 		local job = props.item == "job"
-		local name = tray_text(by_role(card, "omp.tray.name"), 56)
+		local name = display_text(by_role(card, "omp.tray.name"), 56)
 		if name == "" and type(props.ref) == "string" then name = Sidebar.clip(props.ref, 56) end
 		local kind = if job then "Job" else "Subagent"
 		local label = if props.status == "queued" then kind .. " · queued" else kind .. " · running"
 		local time = by_role(card, "omp.tray.time")
 		local age = if time and time.k == "elapsed" and time.p and type(time.p.age) == "number" then time.p.age else nil
 		table.insert(cards, { name = name, label = label, queued = props.status == "queued", age = age,
-			duration = if age then "" else tray_text(time, 20),
-			detail = tray_text(by_role(card, if job then "omp.tray.stage" else "omp.tray.doing"), 100) })
+			duration = if age then "" else display_text(time, 20),
+			detail = display_text(by_role(card, if job then "omp.tray.stage" else "omp.tray.doing"), 100) })
 	end
 	return cards, count > 4 or tray.more ~= nil
 end
@@ -500,7 +552,21 @@ end
 type AgentRow = {
 	pane: number, cwd: string, state: string, session: string, pose: string, label: string, name: string,
 	total: number, closed: number, cards: { Card }?, more: boolean, message: string,
+	task: string?, elapsed: string?,
 }
+
+-- A reload can join a running turn. Report only time observed in this window.
+local function working_time(pane: number): string?
+	local start = working_since[pane]
+	if not start then return nil end
+	local seconds = math.floor((tern.now() - start) / 1000)
+	if seconds < 10 then return "<10s" end
+	if seconds < 60 then return `{math.floor(seconds / 10) * 10}s` end
+	return `{math.floor(seconds / 60)}m`
+end
+
+-- Keep the same silhouette across status changes, tab renames and plugin reloads.
+local chassis = { "scout", "relay", "pilot", "rover", "spark" }
 
 local function monitor(rows: { AgentRow }): Node
 	local bots: {Node} = {}
@@ -512,13 +578,25 @@ local function monitor(rows: { AgentRow }): Node
 		elseif row.state == "waiting_input" and status ~= "FAULT" then status = "INPUT" end
 		if M.monitor_collapsed then continue end
 		local state = if row.pose == "done" then "Completed" elseif row.pose == "failed" then "Failed" else STATES[row.state][1]
+		if row.elapsed then state ..= ` ({row.elapsed} observed)` end
 		local title = `Focus {row.name} · {state} · {row.label} · pane {row.pane}\n{row.cwd}`
-		table.insert(bots, ui.node("col", { align = "center" }, {
+		if row.total > 0 then title ..= `\nChecklist: {row.closed}/{row.total}` end
+		if row.task then title ..= `\nTask: {row.task}` end
+		if row.state == "waiting_input" then title ..= "\n" .. row.message end
+		local unit = {
 			Sidebar.button(" ", "agent-focus-" .. row.pane, {
 				role = "omp-bot-" .. row.pose, title = title, aria = title, variant = "quiet",
 			}),
 			ui.node("text", { role = "omp-monitor-id", text = row.name, title = title }),
-		}))
+		}
+		if row.total > 0 then
+			table.insert(unit, ui.node("col", { role = "omp-monitor-plan", title = title }, {
+				ui.progress(row.closed / row.total, ""),
+			}))
+			table.insert(unit, ui.node("text", { role = "omp-monitor-id", text = `{row.closed}/{row.total}` }))
+		end
+		local style = chassis[row.pane % #chassis + 1]
+		table.insert(bots, ui.node("col", { role = "omp-unit-" .. style, align = "center" }, unit))
 	end
 	local title = if M.monitor_collapsed then "Expand agent monitor" else "Collapse agent monitor"
 	local toggle = Sidebar.button((if M.monitor_collapsed then "▸ " else "▾ ") .. status, "toggle-monitor", {
@@ -572,13 +650,19 @@ function M.view(cx: Cx, only_changed: boolean?): Node?
 				end
 			end
 		end
-		local message = if agent.state == "working" and active then active else agent.last_message
+		local task = if active then (Sidebar.clip(active, 180):gsub("%s+", " ")) else nil
+		local message = if agent.state == "working" and task then task else agent.last_message
+		if agent.state == "waiting_input" then
+			local question = pending_question(cx, agent.pane, root)
+			message = if question ~= "" then question else "Focus this agent to respond."
+		end
 		local cards, more = activity(root)
 		local item = latest[agent.pane]
 		local pose = if agent.state == "idle" and item then (if item.failed then "failed" else "done") else agent.state
 		local row: AgentRow = { pane = agent.pane, cwd = agent.cwd, state = agent.state, session = session,
 			pose = pose, label = label, name = if names then names[agent.pane] else "",
 			total = total, closed = closed, cards = cards, more = more,
+			task = task, elapsed = if names and agent.state == "working" then working_time(agent.pane) else nil,
 			message = if type(message) == "string" then (Sidebar.clip(message, 180):gsub("%s+", " ")) else "" }
 		table.insert(rows, row)
 	end
@@ -605,7 +689,11 @@ function M.view(cx: Cx, only_changed: boolean?): Node?
 		table.insert(children, ui.node("text", {
 			text = `{Sidebar.clip(row.session, 24)} · #{row.pane} · {Sidebar.clip(row.label, 36)}`, tone = "muted",
 		}))
-		if row.message ~= "" then table.insert(children, ui.text(row.message)) end
+		if row.state == "waiting_input" then
+			table.insert(children, ui.node("text", { text = row.message, tone = "warning" }))
+		elseif row.message ~= "" then
+			table.insert(children, ui.text(row.message))
+		end
 		if row.total > 0 then table.insert(children, ui.progress(row.closed / row.total, `{row.closed}/{row.total}`)) end
 		if row.cards then draw_activity(children, row.cards) end
 		if row.more then table.insert(children, ui.text("More work in OMP · Focus to view")) end

@@ -36,6 +36,11 @@
 [data-role="omp-monitor-wait"] { color: #ffca66 !important; }
 [data-role="omp-monitor"] [data-role="omp-monitor-FAULT"] { color: #ff657d !important; }
 [data-role="omp-monitor-id"] { color: #aad2ff; }
+[data-role="omp-monitor-plan"] {
+	width: 62px;
+	margin-top: 3px;
+	mask-image: repeating-linear-gradient(to right, black 0 6px, transparent 6px 8px);
+}
 
 /* One pixel is 3px. Stack the face and hands over the shared chassis. */
 .sf-button[data-role^="omp-bot-"] {
@@ -45,6 +50,8 @@
 	border: none;
 	--lit: linear-gradient(var(--ink), var(--ink));
 	--dark: linear-gradient(#071722, #071722);
+	--antenna: var(--lit) 28px 3px / 6px 12px;
+	--helmet: var(--lit) 13px 15px / 36px 21px, var(--lit) 16px 12px / 30px 27px;
 	--eyes: var(--lit) 19px 21px / 6px 9px, var(--lit) 34px 21px / 6px 9px;
 	--arms: var(--lit) 4px 42px / 6px 9px, var(--lit) 52px 42px / 6px 9px;
 	background:
@@ -52,12 +59,32 @@
 		var(--lit) 10px 39px / 6px 6px, var(--lit) 46px 39px / 6px 6px,
 		var(--lit) 16px 51px / 12px 3px, var(--lit) 34px 51px / 12px 3px,
 		var(--dark) 25px 42px / 12px 3px, var(--lit) 19px 39px / 24px 9px,
-		var(--dark) 16px 18px / 30px 15px, var(--lit) 13px 15px / 36px 21px,
-		var(--lit) 16px 12px / 30px 27px, var(--lit) 28px 3px / 6px 12px !important;
+		var(--dark) 16px 18px / 30px 15px, var(--helmet), var(--antenna) !important;
 	background-repeat: no-repeat !important;
 	filter: retro() crt();
 }
 .sf-button[data-role^="omp-bot-"]:hover { background-color: #234255 !important; }
+[data-role="omp-unit-relay"] .sf-button {
+	--antenna: var(--lit) 16px 3px / 3px 12px, var(--lit) 43px 3px / 3px 12px;
+	--helmet: var(--lit) 13px 12px / 36px 27px;
+	--eyes: var(--lit) 19px 24px / 24px 3px;
+}
+[data-role="omp-unit-pilot"] .sf-button {
+	--antenna: var(--lit) 22px 6px / 18px 3px, var(--lit) 28px 9px / 6px 6px;
+	--helmet: var(--lit) 13px 12px / 36px 27px, var(--lit) 7px 21px / 48px 9px;
+	--eyes: var(--lit) 19px 21px / 9px 6px, var(--lit) 34px 21px / 9px 6px;
+}
+[data-role="omp-unit-rover"] .sf-button {
+	--antenna: var(--lit) 13px 3px / 9px 6px, var(--lit) 16px 9px / 3px 6px;
+	--helmet: var(--lit) 10px 15px / 42px 21px, var(--lit) 19px 12px / 24px 27px;
+	--eyes: var(--lit) 25px 21px / 12px 9px, var(--lit) 22px 24px / 18px 3px;
+}
+[data-role="omp-unit-spark"] .sf-button {
+	--antenna: var(--lit) 13px 6px / 6px 12px, var(--lit) 43px 6px / 6px 12px,
+		var(--lit) 19px 9px / 3px 6px, var(--lit) 40px 9px / 3px 6px;
+	--helmet: var(--lit) 13px 12px / 36px 24px, var(--lit) 19px 36px / 24px 3px;
+	--eyes: var(--lit) 19px 21px / 6px 6px, var(--lit) 34px 21px / 6px 6px;
+}
 .sf-button[data-role="omp-bot-idle"] {
 	--ink: #90baff;
 	--eyes: var(--lit) 19px 27px / 9px 3px, var(--lit) 34px 27px / 9px 3px,

@@ -317,6 +317,28 @@ do
     end
     local live = visible()
     assert(reads==1 and live['Current task'] and live['Scout A'] and live.age==3200 and live['Reading files'])
+    local function unit(pane)
+        for _, row in Agents.view(cx).c do
+            if type(row) ~= 'table' or not row.p or row.p.role ~= 'omp-monitor' then continue end
+            for _, bot in row.c[2].c do
+                if bot.c[1].p.actions.click == 'agent-focus-' .. pane then return bot end
+            end
+        end
+    end
+    local now = tern.now
+    Agents.update_attention(cx)
+    tern.now = function() return 125000 end
+    local bot = unit(12)
+    local title = bot.c[1].p.title
+    assert(title:find('2m observed') and title:find('Current task') and title:find('1/2'))
+    assert(bot.c[3].c[1].p.value == 0.5 and bot.c[4].p.text == '1/2' and not unit(4).c[3])
+    assert(bot.p.role ~= unit(4).p.role)
+    roster[2].state = 'idle'
+    Agents.update_attention(cx)
+    assert(unit(12).p.role == bot.p.role and not unit(12).c[1].p.title:find('observed'))
+    roster[2].state = 'working'
+    tern.now = now
+    Agents.update_attention(cx)
     assert(live['Job · queued'] and live.build and live['Waiting for runner'] and not live['private output'])
     worker.p.status,job.p.status='done','running'
     assert(not visible()['Scout A'] and visible()['Job · running'])
@@ -343,6 +365,48 @@ do
     surface.main.p.phases[1].items[2].status = 'active'
     tern.json.encode = encode
     cx.session.surface = original
+end
+do
+    local original, list = cx.session.surface, cx.agents.list
+    local agent = {pane=6, state='waiting_input', cwd='/one', last_message='old reply'}
+    cx.agents.list = function() return {agent} end
+    local meta = {id='session',role='omp.session'}
+    local prompt = node('md',{role='omp.ask.question',text='Which branch?'})
+    local open = node('col',{role='omp.ask.open'},{prompt})
+    local card = node('col',{role='omp.ask.card'},{open})
+    card.id = 'form'
+    local main = node('col',{}, {card})
+    local dialog = node('col',{role='omp.dock.dialog'}, {})
+    cx.session.surface = function(_, pane, opts)
+        assert(pane == 6)
+        return {surface=meta,main=({dock=dialog, main=main, form=card})[opts.root]}
+    end
+    local function preview(expected)
+        local rendered = encodeInputs(Agents.view(cx))
+        assert(rendered:find(expected,1,true) and not rendered:find('private') and not rendered:find('old reply'))
+    end
+    preview('Which branch?')
+    local field = node('col',{role='omp.ask.field'},{
+        node('text',{role='omp.ask.label',spans={{t='Pick '},{t='a time'}}}),
+        node('editor',{text='private draft'}),
+    })
+    open.c = {node('text',{role='omp.ask.fold',text='private answer'}),field}
+    preview('Pick a time')
+    table.remove(field.c,1)
+    table.insert(open.c,2,node('text',{role='omp.ask.legend',text='Which location?'}))
+    preview('Which location?')
+    open.p.hidden = true
+    preview('Focus this agent')
+    dialog.c = {node('text',{role='omp.approval.title',text='Edit files'}),node('code',{text='private code'})}
+    preview('Approval: Edit files')
+    dialog.c = {}
+    card.c = {node('col',{role='omp.swipe.card'},{node('text',{role='omp.swipe.title',text='Keep this?'})})}
+    preview('Keep this?')
+    table.insert(main.c,node('text',{text='private'}))
+    preview('Focus this agent')
+    agent.state = 'idle'
+    assert(not encodeInputs(Agents.view(cx)):find('Keep this?',1,true))
+    cx.session.surface, cx.agents.list = original, list
 end
 events.agent_state({pane=6,new='waiting_input'}, cx)
 assert(widgets.agents.render().text == '2 waiting')
@@ -640,33 +704,68 @@ Sidebar.refresh = function(current) rendered = History.view(History.read(current
 do
     local helper, shown, pick, launch = Sidebar.local_helper, Sidebar.shown, cx.pick, cx.layout.new_tab
     local list, work = cx.agents.list, Sidebar.work[1]
-    local reply, choose, opened
+    local reply, choose, opened, items, requested
     Sidebar.shown, Sidebar.work[1] = {tab=1,pane=9}, 1
     Sidebar.local_helper = function(argv, _, callback)
         assert(argv[4] == '/one')
-        reply = callback
+        reply, requested = callback, argv[5]
         return true
     end
     cx.pick = function(_, opts)
-        return {next=function(_, cb) choose=function() cb(opts.items[1],nil,cx) end end}
+        items = opts.items
+        return {next=function(_, cb) choose=function(i) cb(opts.items[i],nil,cx) end end}
     end
     cx.layout.new_tab = function(_, spec) opened=spec; return 17 end
-    local function select_session()
-        click('history-sessions')
-        reply(cx,{root='/one',items={{label='Saved',key='identity'}}})
-        choose()
+    local function listing(key)
+        return {root='/one',items={{label='New',key='new'}, {label='Private',key='middle'},
+            {label='Private',key=key or 'old'}}}
     end
+    local function sessions()
+        click('history-sessions')
+        assert(not requested)
+        reply(cx,listing())
+    end
+    local storage = 'history-pins:' .. tern.sha256('/one')
+    local function pin_old()
+        sessions()
+        choose(4)
+        assert(items[3].label == 'Pin · Private')
+        choose(3)
+        assert(not requested)
+    end
+    pin_old()
+    Sidebar.revision += 1
+    reply(cx,listing())
+    assert(not store[storage])
+    pin_old()
+    reply(cx,listing('replacement'))
+    assert(not store[storage] and not opened)
+    pin_old()
+    reply(cx,listing())
+    assert(encodeInputs(store[storage]) == encodeInputs({old=true}) and not opened)
+    assert(items[1].key == 'old' and items[1].group == 'Pinned')
+    assert(items[2].key == 'new' and items[3].key == 'middle')
     local result = {cwd='/one',command='omp --resume /local/one.jsonl'}
-    select_session()
+    sessions()
+    choose(1)
+    assert(requested == 'old')
     Sidebar.revision += 1
     reply(cx,result)
     assert(not opened)
-    select_session()
+    sessions()
+    choose(1)
     focused = 9
     reply(cx,{pane=1})
     assert(not opened and focused == 1)
     cx.agents.list = function() return {} end
-    select_session()
+    sessions()
+    choose(4)
+    assert(items[1].label == 'Unpin · Private')
+    choose(1)
+    reply(cx,listing())
+    assert(not store[storage] and items[1].key == 'new' and items[3].key == 'old')
+    choose(3)
+    assert(requested == 'old')
     reply(cx,result)
     assert(opened.cwd == '/one' and opened.command == result.command)
     opened, reply, Sidebar.work[1], focused = nil,nil,2,2

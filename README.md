@@ -53,7 +53,11 @@ Open **Agents** or run **Show agent control center** to see live sessions in thi
 
 #### Agent monitor
 
-Click a robot to focus its pane. Hover over it or its label for the model or command, folder path, status and pane ID. To name a robot, rename its tab in Tern. Otherwise it uses the agent’s folder name, or **Agent** if the folder is unknown. Long names are shortened. Matching labels get numbers in pane ID order across all pages, so **API 1** and **API 2** keep their numbers when they switch between working and idle.
+Each robot keeps its shape for the life of its pane. Color shows status. When an agent has a checklist, the bar and count show how many items are done or dropped. Hover over the robot or its label for the current task, observed working time, model or command, folder path, status and pane ID. Timing starts when the sidebar sees the agent working and resets when work stops or the plugin reloads.
+
+For waiting agents, the sidebar previews the current question or approval when OMP exposes it. Click the robot to focus the pane and respond there.
+
+To name a robot, rename its tab in Tern. Otherwise it uses the agent’s folder name, or **Agent** if the folder is unknown. Long names are shortened. Matching labels get numbers in pane ID order across all pages, so **API 1** and **API 2** keep their numbers when they switch between working and idle.
 
 | Robot | Meaning |
 | --- | --- |
@@ -81,7 +85,9 @@ Sidebar notifications show the event and pane number, never the prompt or reply.
 
 History shows recent prompts, the last completed reply and available timestamps in UTC. On Tern 0.9.57 and later, relative links and images in Markdown replies resolve from the selected agent’s current working directory. Reply previews don’t offer to run shell code blocks. **Search** matches literal text in the latest 1,000 prompts and replies, newest first. Search again to update results or use **Clear** to return to recent activity.
 
-**Project sessions** lists saved local conversations newest first, even when OMP isn’t running. Type to filter titles, opening prompt excerpts and project subfolders. Excerpts come from the first 64 KiB after each journal header. The picker follows the selected OMP session, or the workspace terminal if none is selected. It includes subfolders of the same Git root, not nested repositories or other worktrees. Outside Git, it matches the exact folder.
+**Project sessions** lists saved local conversations even when OMP isn’t running. Pinned conversations appear first, then recent ones, newest first in each group. Choose **Manage pins…** at the bottom or search for “manage pins” to pin or unpin a conversation. The plugin saves only opaque pin IDs per project. Moving or replacing a journal can break its pin.
+
+Type to filter titles, opening prompt excerpts and project subfolders. Excerpts come from the first 64 KiB after each journal header. The picker follows the selected OMP session, or the workspace terminal if none is selected. It includes subfolders of the same Git root, not nested repositories or other worktrees. Outside Git, it matches the exact folder.
 
 Choose a conversation to focus its live pane or resume it in a new tab in its original folder. The sidebar won’t launch a second copy if OMP reports the session is in use or ownership can’t be verified. It reads local journals under `OMP_AGENT_DIR/sessions` when configured, otherwise `~/.omp/agent/sessions` and `~/.pi/agent/sessions`. The list isn’t saved.
 

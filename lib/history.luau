@@ -157,7 +157,7 @@ end
 
 function M.view(rows: { Row }?, cwd: string?, times: { any }?): Node
 	table.clear(M.state.visible)
-	local sessions = Sidebar.button("Project sessions", "history-sessions", { title = "Find or resume a local OMP conversation" })
+	local sessions = Sidebar.button("Project sessions", "history-sessions", { title = "Find, pin or resume a local OMP conversation" })
 	if not rows then return ui.col({ ui.row({ sessions }), Sidebar.no_session() }) end
 	if cwd == "" then cwd = nil end
 	local expanded = M.state.expanded
@@ -296,26 +296,59 @@ local function project_sessions(cx: Cx, tab: number, agent: AgentBlock?)
 		end)
 		if not started then current:toast("error", "Could not start project session lookup.") end
 	end
-	request(cx, nil, function(current, result)
+	local function open_session(latest: Cx, session: any)
+		if session.pane then
+			local destination = latest.session:tab_of(session.pane)
+			if not destination or not Sidebar.is_local(latest, session.pane) then
+				latest:toast("info", "Conversation is open in another window.")
+			elseif Agents.focus_live(latest, session.pane) then
+				Agents.preferred[destination] = session.pane
+				Sidebar.refresh(latest)
+			end
+		elseif not latest.layout:new_tab({ cwd = session.cwd, command = session.command }) then
+			latest:toast("error", "Could not open the conversation.")
+		end
+	end
+	local function show(current: Cx, result: any, managing: boolean?)
 		if #result.items == 0 then current:toast("info", "No saved OMP conversations in this project."); return end
-		current:pick({ placeholder = "Project sessions · " .. Sidebar.clip(result.root, 100),
-			items = result.items, action = "open" }):next(function(choice, _, after)
+		local storage = "history-pins:" .. tern.sha256(result.root)
+		local pins = tern.kv.get(storage) or {}
+		local items: { PickItem } = {}
+		-- Preserve newest-first order in each group, and keep Enter on a conversation for opening.
+		for _, group in { "Pinned", "Recent" } do
+			for _, item in result.items do
+				local pinned = pins[item.key] == true
+				if pinned ~= (group == "Pinned") then continue end
+				item.group = group
+				if managing then item.label = (if pinned then "Unpin · " else "Pin · ") .. item.label end
+				table.insert(items, item)
+			end
+		end
+		if not managing then table.insert(items, { label = "Manage pins…", group = "Actions", manage = true }) end
+		local hint = if managing then "Pin or unpin" else "Project sessions · Type “manage pins”"
+		current:pick({ placeholder = hint .. " · " .. Sidebar.clip(result.root, 100),
+			items = items, action = if managing then "update" else "open" }):next(function(choice, _, after)
 			if not after or not choice or not active(after) then return end
-			request(after, choice.key, function(latest, session)
-				if session.pane then
-					local destination = latest.session:tab_of(session.pane)
-					if not destination or not Sidebar.is_local(latest, session.pane) then
-						latest:toast("info", "Conversation is open in another window.")
-					elseif Agents.focus_live(latest, session.pane) then
-						Agents.preferred[destination] = session.pane
-						Sidebar.refresh(latest)
-					end
-				elseif not latest.layout:new_tab({ cwd = session.cwd, command = session.command }) then
-					latest:toast("error", "Could not open the conversation.")
+			if choice.manage then show(after, result, true); return end
+			if not managing then request(after, choice.key, open_session); return end
+
+			-- Recheck the journal identity without requiring an OMP lease to pin it.
+			local pin = not pins[choice.key]
+			request(after, nil, function(latest, updated)
+				if updated.root ~= result.root then return end
+				for _, item in updated.items do
+					if item.key ~= choice.key then continue end
+					local saved = tern.kv.get(storage) or {}
+					saved[item.key] = pin or nil
+					tern.kv.set(storage, if next(saved) then saved else nil)
+					show(latest, updated)
+					return
 				end
+				latest:toast("info", "Conversation changed or disappeared. Open Project sessions again.")
 			end)
 		end)
-	end)
+	end
+	request(cx, nil, show)
 end
 
 function M.action(cx: Cx, tab: number, act: string)
