@@ -22,7 +22,7 @@ def locate(root, pane, role, digest):
     if not row:
         return {'error': 'The conversation is no longer in this project.'}
     found = None
-    for token, text in messages(path, role):
+    for token, _, text in messages(path, (role,)):
         if hashlib.sha256(text.rstrip().encode()).hexdigest() == digest:
             if found:
                 return {'error': 'This message occurs more than once. Bookmark a unique message nearby.'}
@@ -32,7 +32,7 @@ def locate(root, pane, role, digest):
     return {'session': row['key'], 'token': found, 'role': role}
 
 
-def messages(path, role, output=None):
+def messages(path, roles, output=None):
     # Hash the immutable prefix, not OMP's editable first-line title slot.
     prefix = hashlib.sha256()
     with open(path, 'rb') as stream:
@@ -44,14 +44,14 @@ def messages(path, role, output=None):
             if index == 0 and json.loads(line).get('type') == 'title':
                 continue
             prefix.update(line)
-            text = sessions.message_text(line, (role,))
-            if text:
-                yield prefix.hexdigest(), text
+            message = sessions.visible_message(line, roles)
+            if message:
+                yield prefix.hexdigest(), message[0], message[1]
 
 
 def resolve(row, key, role, token, output=None):
     if row and row['key'] == key:
-        for actual, text in messages(row['path'], role, output):
+        for actual, _, text in messages(row['path'], (role,), output):
             if actual == token:
                 return text
     raise ValueError('Checkpoint changed or disappeared')

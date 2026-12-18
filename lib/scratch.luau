@@ -92,6 +92,8 @@ function M.close(cx: Cx, pane: number)
 		local same = editor and editor.kind == "file" and editor.path == path and editor.floating
 		local file = if saved and same then current.session:read(pane, { lines = 1 }) else nil
 		local clean = type(file) == "table" and file.kind == "file" and not file.dirty
+		local state = M.by_tab[tab]
+		if state and state.editor == pane and same then state.save_error = not saved end
 		if clean then
 			current.layout:close(pane)
 			return
@@ -101,11 +103,7 @@ function M.close(cx: Cx, pane: number)
 			request.saving = false
 			closing_scratch[pane] = request
 		end
-		local state = M.by_tab[tab]
-		if state and state.editor == pane and same then
-			state.save_error = not saved
-			repaint(current, state)
-		end
+		if state and state.editor == pane and same then repaint(current, state) end
 		if not saved then
 			current:toast("error", "Could not save the scratch pad", err)
 		elseif same then

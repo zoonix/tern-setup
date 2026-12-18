@@ -260,8 +260,8 @@ local function confirm(agent: AgentBlock, text: string, status: string, before: 
 		if not current or not current.session:pane(pane) then pending[pane] = nil; return end
 		local phases = Agents.omp_phases(current, pane)
 		local confirmed = false
-		if phases and status == "append" then
-			confirmed = before ~= nil and count_matches(phases, text) > before
+		if phases and before ~= nil then
+			confirmed = count_matches(phases, text) > before
 		elseif phases then
 			for _, phase in phases do
 				for _, item in phase.items or {} do
@@ -313,7 +313,15 @@ function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 			local phases = Agents.omp_phases(current, pane)
 			local before = if phases then count_matches(phases, task) else nil
 			if Agents.paste_prompts(current, target, { "/todo append " .. M.quoted(task) }) then
-				confirm(target, task, "append", before)
+				if before then
+					confirm(target, task, "append", before)
+				else
+					-- A hidden plan may already contain this task.
+					local message = "Task sent to OMP. Check the plan before adding it again."
+					notice[pane] = { message = message, untilTime = tern.now() + 4000 }
+					current:toast("info", message)
+					refresh()
+				end
 			end
 			Sidebar.refocus(current, tab)
 		end)

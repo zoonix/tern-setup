@@ -65,7 +65,7 @@ The selected card is highlighted. Each card shows the robot’s name, model or c
 
 #### Agent monitor
 
-Each robot keeps its shape for the life of its pane. Color shows status. When an agent has a checklist, the bar and count show how many items are done or dropped. Hover over the robot or its label for the current task, observed working time, model or command, folder path, status and pane ID. Timing starts when the sidebar sees the agent working and resets when work stops or the plugin reloads.
+Each robot keeps its shape for the life of its pane. Color shows status. The bar and count show completed tasks out of all tasks still in the plan, just like Todo. Dropped tasks are listed separately. Hover over the robot or its label for the current task, observed working time, model or command, folder path, status and pane ID. Timing starts when the sidebar sees the agent working and resets when work stops or the plugin reloads.
 
 A highlight marks the selected agent in the current tab. For waiting agents, the sidebar previews the current question or approval when OMP exposes it. Click the robot to focus the pane and respond there.
 
@@ -100,7 +100,7 @@ Sidebar notifications show the event and pane number, never the prompt or reply.
 
 ### History
 
-History shows ten turns at a time, newest first. The latest completed reply starts open. Use **Show reply** or **Hide reply** on individual turns, and **Older turns** or **Newer turns** to browse up to 1,000 messages. When local journal timestamps are available, History groups prompts by local date and shows local time. Markdown links and images in replies resolve from the conversation’s working directory. Code blocks don’t offer to run shell commands.
+History shows up to ten turns at a time, newest first. New prompts don’t move the page while you browse older turns. The latest completed reply starts open. Use **Show reply** or **Hide reply** on individual turns, and **Older turns** or **Newer turns** to browse up to 1,000 messages. When local journal timestamps are available, History groups prompts by local date and shows local time. Markdown links and images in replies resolve from the conversation’s working directory. Code blocks don’t offer to run shell commands.
 
 **Search** → **Current** matches literal text in the latest 1,000 messages. **Prompts only** skips replies. Open a highlighted result to read the full message and switch between prompt and reply. **Back** returns to the same results page. Search again to refresh the results or use **Clear** to return to the timeline.
 
@@ -110,7 +110,7 @@ Type to filter names, tags, titles, opening prompt excerpts and project subfolde
 
 **Search** → **Project** scans saved local prompts and replies for literal text, ignoring case. Without a live session, **Search** opens project search directly. The picker shows the first match in each of the 100 most recently updated matching conversations. Choose a result to read the exchange, then **Back** for the results or **Open session** to focus or resume it. Search skips tool output and hidden reasoning and keeps no search index.
 
-**Checkpoints** opens the project’s bookmarks directly. **Bookmarked** identifies matching messages in the current saved journal. **More** offers **Hand off** and **Fork** when the selected OMP session is idle.
+**Checkpoints** opens the project’s bookmarks directly. **Bookmarked** identifies unique matches in the current saved journal. If a prompt or reply repeats, the badge disappears but the original message stays available in **Checkpoints**. **More** offers **Hand off** and **Fork** when the selected OMP session is idle.
 
 **Fork** sends `/fork pane` to the selected idle OMP session with an empty draft. To branch from a journal instead, choose **Fork saved conversation…** in the picker. This opens `omp --fork` in a right split, even if the original session is open. Both require an OMP version with native forks.
 
@@ -132,7 +132,7 @@ Todo follows the selected OMP session. Click the agent name to switch sessions. 
 
 Use **All**, **Open** or **Done** and **Search** to filter by task or phase. Finished phases start collapsed in All. Toggle a phase with its arrow, or expand or collapse all phases. **Copy plan** copies the full checklist as Markdown, regardless of filters. Open **…** beside a task to read or copy its full text.
 
-**Add task** appends an item. Check an open task to mark it done. Under **…**, **Start** changes the active task and **Drop** asks for confirmation before abandoning it. These actions run OMP’s `/todo` commands, so send or clear any draft first. Update ambiguous or whitespace-padded labels directly in OMP. If a change can’t be confirmed, check the live plan before retrying.
+**Add task** appends an item. If the plan is empty or hidden, the sidebar reports that it sent the command. Check the live plan before retrying. Check an open task to mark it done. Under **…**, **Start** changes the active task and **Drop** asks for confirmation before abandoning it. These actions run OMP’s `/todo` commands, so send or clear any draft first. Update ambiguous or whitespace-padded labels directly in OMP.
 
 ### Changes
 
@@ -178,7 +178,7 @@ To run a single script, use **Search**, expand its package and click **Start**. 
 
 1. Expand **Workspace**, choose **Edit selection** and check the scripts you want.
 2. Click **Done** and review the selection.
-3. Click **Start workspace**. Busy managed terminals are skipped.
+3. Click **Start workspace**. Busy managed terminals are skipped. An unrelated command in a managed terminal doesn’t count as a running script.
 
 Pins and workspace selections are saved separately per project. If the project, selected scripts or their order changes before a click reaches the sidebar, review the selection and click **Start workspace** again. Nothing starts automatically. Only run scripts from projects you trust.
 

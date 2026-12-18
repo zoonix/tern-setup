@@ -121,7 +121,7 @@ surface.main.p.text = ''
 assert(Agents.paste_prompts(cx, b, {'hello'}) and sent[1] == 2)
 sent = nil
 do
-    local data = {root='/one', scripts={}, managed={{pane=8,name='web',command='dev',status='running'}},
+    local data = {root='/one', scripts={}, managed={{pane=8,name='web',command='dev',status='running',started=true}},
         listeners={{pid=5,port=3000,address='0.0.0.0',birth='a',command='node',omp=true},
                    {pid=6,port=4000,address='[::]',birth='b',command='node',pane=8}}}
     Servers.state = {pane=9,target=1,data=data}
@@ -134,6 +134,7 @@ do
     local panes = {[1]={kind='terminal',cwd='/one'},[9]={kind='plugin'}}
     local tab, op, reply, resolve = 2
     local preview = {
+        canvas=cx.canvas, window_key=cx.window_key, hosts=cx.hosts,
         layout = {close=function(_, id) closed=id; panes[id]=nil end},
         session = {focused=function() return 1 end, pane=function(_, id) return panes[id] end,
             tab_of=function(_, id) return panes[id] and (panes[id].tab or tab) end},
@@ -154,8 +155,18 @@ do
         panes[id] = {kind='browser',url=op.url..'/',tab=tab}
         reply({ok={block=id}},nil,preview)
     end
+    local function rescan()
+        local helper = Sidebar.local_helper
+        Sidebar.local_helper = function(argv, _, done)
+            done(preview, if argv[4] == 'scan' then {root='/one',listeners=data.listeners} else {scripts={}})
+            return true
+        end
+        Servers.scan(preview,9,1,function(_, body) painted=body end)
+        Sidebar.local_helper = helper
+    end
     click(1)
     assert(op.url == 'http://127.0.0.1:3000')
+    rescan()
     opened(10)
     local function closePreview()
         local act, value = painted.c[3].c[1].c[2].p.actions.click:match('^(close%-preview%-%d+)=(.+)$')
@@ -172,6 +183,12 @@ do
     opened(10)
     click(2)
     assert(op.op == 'goto' and op.block == 10 and op.url == 'http://[::1]:4000')
+    panes[10].url = op.url..'/'
+    rescan()
+    reply({ok={}},nil,preview)
+    assert(painted.c[4].c[1].c[2].p.actions.click:match('^close%-preview%-10='))
+    click(1)
+    assert(op.op == 'goto' and op.block == 10)
     panes[10].url = op.url..'/my-page'
     reply({ok={}},nil,preview)
     click(1)
@@ -192,6 +209,16 @@ do
     click(2)
     opened(15)
     Servers.pane_closed(15)
+    local before = painted
+    click(1)
+    Servers.state.target = 2
+    opened(17)
+    Servers.state.target = 1
+    click(1)
+    Servers.state.data.root = '/other'
+    opened(18)
+    assert(painted == before)
+    Servers.state.data.root = '/one'
     click(1, true)
     resolve(preview, '/other')
     assert(not op)
@@ -368,6 +395,15 @@ do
     local title = bot.c[1].p.title
     assert(title:find('2m observed') and title:find('Current task') and title:find('1/2'))
     assert(bot.c[3].c[1].p.value == 0.5 and bot.c[4].p.text == '1/2' and not unit(4).c[3])
+    local phase = surface.main.p.phases[1]
+    local items = phase.items
+    phase.items = {{text='a',status='done'},{text='b',status='done'},{text='c',status='active'},{text='d',status='dropped'}}
+    local mixed = unit(12)
+    assert(mixed.c[3].c[1].p.value == 2/3 and mixed.c[4].p.text == '2/3')
+    assert(encodeInputs(Agents.view(cx)):find('1 dropped',1,true))
+    phase.items = {phase.items[4]}
+    assert(not unit(12).c[3])
+    phase.items = items
     assert(bot.p.role ~= unit(4).p.role)
     local selection = Agents.preferred[1]
     Agents.preferred[1] = 12
@@ -584,6 +620,13 @@ end
 local function diff(i)
     click(assert(buttonAction(changeView,'diff-change-' .. i)))
 end
+local function otherTab()
+    local current = table.clone(cx)
+    current.session = table.clone(cx.session)
+    current.session.focused = function() return 99 end
+    current.session.tab_of = function(_, pane) return if pane == 99 then 2 else 1 end
+    return current
+end
 local function askReview(draft, replacement)
     local pick, previous = cx.pick, #requests
     local current = Changes.state.preview
@@ -681,6 +724,11 @@ askReview()
 assert(not sent and errorText == "OMP's prompt has a draft")
 surface.main.p.text = ''
 do
+    Sidebar.roots['/one'] = nil
+    askReview(true)
+    resolve({root='/one'},nil,cx)
+    table.remove(requests).callback(patch,nil,otherTab())
+    assert(not sent)
     local list = cx.canvas.list
     Sidebar.roots['/one'] = nil
     askReview()
@@ -744,11 +792,13 @@ do
     click('changes-unreviewed')
     add(5,'Check replacement')
     assert(review.comments[1].line == 'old 6' and review.comments[2].line == 'new 42')
-    local function batch(mode)
+    local function batch(mode, current)
         local n = #requests
         click(mode .. '-feedback-' .. review.version)
-        for i = #requests,n+1,-1 do requests[i].callback(diff,nil,cx) end
+        for i = #requests,n+1,-1 do requests[i].callback(diff,nil,current or cx) end
     end
+    batch('send',otherTab())
+    assert(not sent and #review.comments == 2)
     surface.main.p.text = 'private draft'
     batch('send')
     assert(not sent and #review.comments == 2)
@@ -758,6 +808,11 @@ do
     assert(sent[2]:find('Staged · new 42: Check replacement',1,true) and sent[2]:sub(-1) ~= '\r')
     sent = nil
     add(3,'Staged only')
+    click('draft-feedback-' .. review.version)
+    Sidebar.selected[1] = 'history'
+    requests[#requests].callback(diff,nil,cx)
+    assert(not sent and #review.comments == 1)
+    Sidebar.selected[1] = 'changes'
     click('send-feedback-' .. review.version)
     Agents.preferred[1] = 2
     requests[#requests].callback(diff,nil,cx)
@@ -880,6 +935,17 @@ do
     phases[1].items = original
     local pick = cx.pick
     cx.prompt = function() return {next=function(_, cb) answer=cb end} end
+    do
+        local checklist = table.remove(surface.main.c)
+        click(add)
+        sent, toast = nil, nil
+        answer('Existing',nil,cx)
+        assert(sent and sent[2]:find('/todo append "Existing"',1,true))
+        table.insert(surface.main.c, checklist)
+        local rows = Todo.view(a, phases).c
+        assert(toast == 'info' and errorText:find('sent to OMP') and errorText:find('Check the plan'))
+        assert(table.find(rows,errorText) and not table.find(rows,'Updating OMP…'))
+    end
     click(add)
     toast = nil
     answer('Existing',nil,cx)
@@ -1320,6 +1386,25 @@ do
     click('history-back')
     assert(History.state.query=='same' and #History.state.results==12)
     click('history-clear')
+    messages = {}
+    for i=1,22 do table.insert(messages,{role='user',text='turn '..i}) end
+    Sidebar.refresh(cx)
+    click('history-older')
+    table.insert(messages,{role='user',text='new'})
+    Sidebar.refresh(cx)
+    local function page(first,last)
+        local rows = History.read(cx,a)
+        assert(rows[1].prompt==first and rows[#rows].prompt==last)
+    end
+    page('turn 12','turn 3')
+    click('history-newer')
+    page('turn 22','turn 13')
+    click('history-newer')
+    page('new','new')
+    click('history-older')
+    page('turn 22','turn 13')
+    click('history-older')
+    page('turn 12','turn 3')
     History.state.localProject=false
     local remote = History.view(History.read(cx,nil,nil),nil)
     assert(not buttonAction(remote,'history-checkpoints') and not buttonAction(remote,'history-sessions'))
@@ -1487,6 +1572,18 @@ do
         status(cx,nil)
         assert(Scratch.editor(cx,1) == 7)
     end
+    click('scratch-done=7')
+    saved(false,'disk full',cx)
+    assert(not closed and scratchRows[1].c[2]:find('Save failed'))
+    click('scratch-done=7')
+    saved(true,nil,cx)
+    assert(closed == 7)
+    pane, closed = nil, nil
+    previewText('saved note')
+    assert(scratchRows[1].c[2] == 'Private · Saved')
+    click('scratch-edit')
+    pending(cx,'/one')
+    status(cx,nil)
     Sidebar.local_helper, cx.action = helper, oldAction
     Scratch.show(cx,9,1,1,ignore)
     pending(cx,'/one')
@@ -1718,6 +1815,14 @@ do
             local single = assert(worktree())
             click(single)
             pending({root='/elsewhere'},nil,cx)
+            assert(not selected)
+            click(single)
+            pending(descriptor,nil,otherTab())
+            assert(not selected)
+            click(single)
+            toggle()
+            toggle()
+            pending(descriptor,nil,cx)
             assert(not selected)
             click(single)
             pending(descriptor,nil,cx)
@@ -2427,6 +2532,19 @@ do
     pendingScripts(cx, {scripts=scripts, warning='Could not read: apps/broken/package.json'})
     pendingScripts = nil
     assert(not serverButton(view, 'start-a') and table.find(view.c, 'Could not read: apps/broken/package.json'))
+    listeners = {}
+    local command = "cd '/repo' && npm run web"
+    store['server-panes'] = {['48']={root='/repo',name='web',command=command}}
+    panes[48] = {at_prompt=false,running={line='unrelated'}}
+    poll()
+    assert(serverButton(view, 'start-a') and view.c[3].p.meta == 'terminal busy')
+    panes[48].running.line = command
+    poll()
+    assert(not serverButton(view, 'start-b'))
+    Servers.pane_closed(48)
+    panes[48] = nil
+    listeners = {one,two}
+    poll()
     serverAction('servers-scripts')
     assert(serverButton(Servers.view(Servers.state.data), 'start-a'))
     listeners = {two}
@@ -2567,8 +2685,14 @@ do
     data.root, panes[1].cwd = '/repo', '/repo'
     serverAction(button)
     assert(#runs == 1 and runs[1] == "cd '/repo' && npm run web\r")
+    panes[50].running.line = 'unrelated'
+    Servers.start_workspace(cx, 9)
+    assert(#runs == 1)
+    serverAction(button)
+    assert(#runs == 2 and panes[51].running.line == runs[1]:sub(1,-2) and panes[50].running.line == 'unrelated')
     Servers.pane_closed(50)
-    runs, panes[50] = {}, nil
+    Servers.pane_closed(51)
+    runs, panes[50], panes[51] = {}, nil, nil
 end
 local function workspaceAction()
     return assert(buttonAction(Servers.view(data), 'start-workspace'))
@@ -2610,7 +2734,7 @@ do
     serverAction(originalWorkspace)
     assert(#runs == 1 and table.find(Servers.view(data).c, 'web, api'))
     prefs.include.b = nil
-    local pane = {pane=50, name='web', command=runs[1]:sub(1,-2), status='running', busy=true, output_shown=false}
+    local pane = {pane=50, name='web', command=runs[1]:sub(1,-2), status='running', started=true, output_shown=false}
     data.managed = {pane}
     local view = Servers.view(data)
     assert(not serverButton(view, 'start-a') and serverButton(view, 'logs-50').aria:find('web'))

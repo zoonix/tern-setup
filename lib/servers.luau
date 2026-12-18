@@ -7,7 +7,7 @@ local ui = tern.ui
 local M = {}
 
 type Record = { root: string, name: string, command: string }
-type Managed = { pane: number, name: string, command: string, status: string, busy: boolean, output_shown: boolean, logs: string? }
+type Managed = { pane: number, name: string, command: string, status: string, started: boolean, output_shown: boolean, logs: string? }
 type Listener = { pid: number, port: number, address: string, command: string, birth: string, pane: number?, omp: boolean? }
 type Script = { id: string, path: string, name: string, command: string }
 type Flags = { [string]: boolean }
@@ -72,14 +72,16 @@ local function managed_panes(cx: Cx): { [string]: Record }
 	return visible
 end
 
-local function status(info: PaneInfo, pane: number, command: string): string
-	if info.error then return info.error end
-	if info.exited then return "terminal exited " .. info.exited end
-	if timed_out[tostring(pane)] then return "shell prompt timed out" end
-	if pending[pane] then return "starting…" end
-	if info.running then return if info.running.line == command then "running" else "terminal busy" end
-	if info.last and info.last.line == command then return "exit " .. info.last.status end
-	return if info.at_prompt then "idle" else "waiting for shell"
+local function status(info: PaneInfo, pane: number, command: string): (string, boolean)
+	if info.error then return info.error, false end
+	if info.exited then return "terminal exited " .. info.exited, false end
+	if info.running and info.running.line ~= command then return "terminal busy", false end
+	if pending[pane] then return "starting…", true end
+	if info.running then return "running", true end
+	if timed_out[tostring(pane)] then return "shell prompt timed out", false end
+	if info.last and info.last.line == command then return "exit " .. info.last.status, false end
+	if untouched[pane] and not info.at_prompt and not info.last then return "starting…", true end
+	return if info.at_prompt then "idle" else "waiting for shell", false
 end
 
 local function listener_id(root: string, server: Listener): string
@@ -240,7 +242,7 @@ function M.view(state: ServerData?): Node
 	local running = #state.listeners > 0
 	for _, record in state.managed do
 		by_pane[record.pane] = record
-		if record.busy then
+		if record.started then
 			started[record.command] = true
 			running = true
 		end
@@ -425,10 +427,10 @@ function M.scan(cx: Cx, sidebar: number, target: number?, update: Sidebar.Update
 					local pane = tonumber(id) :: number -- managed_panes keeps only ids of live panes.
 					local info = current.session:pane(pane)
 					if not info then continue end
+					local text, started = status(info, pane, record.command)
 					table.insert(result.managed, {
 						pane = pane, name = record.name, command = record.command,
-						status = status(info, pane, record.command),
-						busy = not info.exited and (pending[pane] == true or not info.at_prompt) and not timed_out[id] and not info.error,
+						status = text, started = started,
 						logs = if preview == pane then recent(current, pane) else nil,
 						output_shown = tab ~= nil and current.session:tab_of(pane) == tab,
 					})
@@ -530,7 +532,7 @@ function M.run_when_ready(cx: Cx, pane: number, record: Record, interrupt: boole
 	if interrupt then
 		if not info then return end
 		if info.exited or info.error then launch(cx, record, pane); return end
-		if not info.at_prompt then
+		if info.running or not info.at_prompt then
 			local running = info.running
 			if not running or running.line ~= record.command then
 				cx:toast("error", "Server terminal is busy", "Restart only interrupts its own server command.")
@@ -546,7 +548,7 @@ function M.run_when_ready(cx: Cx, pane: number, record: Record, interrupt: boole
 		if not pending[pane] then return end
 		if not current then pending[pane] = nil; return end
 		local latest = current.session:pane(pane)
-		if latest and latest.at_prompt then
+		if latest and latest.at_prompt and not latest.running then
 			pending[pane] = nil
 			if untouched[pane] and not latest.focused and current.session:focused() ~= pane then
 				current:run(pane, record.command .. "\r")
@@ -569,7 +571,7 @@ function M.run_when_ready(cx: Cx, pane: number, record: Record, interrupt: boole
 	if info and info.at_prompt then run(cx) else tern.timer(120, run) end
 end
 
-local function start_script(cx: Cx, root: string, script: Script, records: { [string]: Record })
+local function start_script(cx: Cx, root: string, script: Script, records: { [string]: Record }, workspace: boolean)
 	local command = shell_command(root, script)
 	for id, record in records do
 		if record.root ~= root or record.command ~= command then continue end
@@ -577,13 +579,15 @@ local function start_script(cx: Cx, root: string, script: Script, records: { [st
 		local info = cx.session:pane(pane)
 		if not info or info.exited or info.error then continue end
 		if pending[pane] then return end
-		if timed_out[id] or info.at_prompt then
-			if untouched[pane] and info.at_prompt and not info.focused and cx.session:focused() ~= pane then
-				M.run_when_ready(cx, pane, record, false)
-			else
-				launch(cx, record, pane)
-			end
+		if info.running or not info.at_prompt then
+			if workspace then return end
+			local _, started = status(info, pane, command)
+			if started then return end
+		elseif untouched[pane] and not info.focused and cx.session:focused() ~= pane then
+			M.run_when_ready(cx, pane, record, false)
+			return
 		end
+		launch(cx, record, pane)
 		return
 	end
 	launch(cx, { root = root, name = script.name, command = command }, nil)
@@ -638,7 +642,7 @@ local function start(cx: Cx, pane: number, script: Script?)
 		end
 		if script then
 			if table.find(state.data.scripts, script) then
-				start_script(current, root, script, tern.kv.get("server-panes") or {})
+				start_script(current, root, script, tern.kv.get("server-panes") or {}, false)
 			end
 			return
 		end
@@ -669,7 +673,7 @@ local function start(cx: Cx, pane: number, script: Script?)
 			return
 		end
 		local records: { [string]: Record } = tern.kv.get("server-panes") or {}
-		for _, selected in selection do start_script(current, root, selected, records) end
+		for _, selected in selection do start_script(current, root, selected, records, true) end
 	end)
 end
 
@@ -678,16 +682,16 @@ function M.start_workspace(cx: Cx, pane: number)
 end
 
 local function preview_server(cx: Cx, sidebar: number, target: number, root: string, url: string)
-	local tab = cx.session:tab_of(sidebar)
-	if not tab then return end
+	local tab, cwd = cx.session:tab_of(sidebar), Sidebar.local_cwd(cx, target)
+	if not tab or not cwd then return end
 	preview_request += 1
-	local request, revision, state = preview_request, Sidebar.revision, M.state
-	local function active(current: Cx): boolean
-		local focused = current.session:focused()
-		return request == preview_request and revision == Sidebar.revision and M.state == state
-			and Sidebar.selected[tab] == "servers" and current.session:tab_of(sidebar) == tab
-			and current.session:tab_of(target) == tab and focused ~= nil and current.session:tab_of(focused) == tab
-			and Sidebar.workspace_pane(current, tab, focused, nil) == target
+	local request, revision = preview_request, Sidebar.revision
+	local function active(current: Cx): ServerData?
+		local state = M.state
+		if request ~= preview_request or revision ~= Sidebar.revision or not state or state.pane ~= sidebar
+			or state.target ~= target or state.data.root ~= root or Sidebar.local_cwd(current, target) ~= cwd
+			or not on_target(current, tab, sidebar, target) then return nil end
+		return state.data
 	end
 	Sidebar.project_root(cx, target, function(current, resolved)
 		if not active(current) or resolved ~= root then return end
@@ -697,17 +701,19 @@ local function preview_server(cx: Cx, sidebar: number, target: number, root: str
 		local op: { [string]: any } = if reuse then { op = "goto", block = reuse, url = url }
 			else { op = "open", owner = target, how = "beside", url = url }
 		current.browser:call(op):next(function(result, err, latest)
-			if not latest or not active(latest) then return end
+			if not latest then return end
+			local data = active(latest)
+			if not data then return end
 			local ok = result and result.ok
 			local pane = ok and (reuse or ok.block)
 			if not pane then
 				latest:toast("error", "Could not preview server", if result and result.error then result.error.message else err)
 				return
 			end
-			if state and latest.session:tab_of(pane) == tab then
+			if latest.session:tab_of(pane) == tab then
 				browsers[pane] = { pane = pane, tab = tab, root = root, url = url }
-				state.data.browser = browsers[pane]
-				redraw(latest, sidebar, state.data)
+				data.browser = browsers[pane]
+				redraw(latest, sidebar, data)
 			end
 		end)
 	end)

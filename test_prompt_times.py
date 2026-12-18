@@ -42,7 +42,7 @@ class PromptTimesTests(unittest.TestCase):
             snapshot = dict(panes=[dict(pane=1, omp_session_file=str(path))])
             wanted = [history['prompt'](entry)[0], 'unsaved']
             with patch('sys.argv', ['prompt-times.py', '1', folder]), \
-                    patch('sys.stdin', io.StringIO(json.dumps(dict(hashes=wanted, tokens=[])))), \
+                    patch('sys.stdin', io.StringIO(json.dumps(dict(hashes=wanted, tokens={'other': {'x': 'user'}})))), \
                     patch('checkpoints.messages', side_effect=AssertionError('unexpected scan')), \
                     patch('subprocess.check_output', return_value=json.dumps(snapshot)), \
                     patch('subprocess.run', side_effect=AssertionError('unexpected shell call')):
@@ -60,16 +60,23 @@ class PromptTimesTests(unittest.TestCase):
                        for i, (role, text) in enumerate([('user', 'first  '), ('assistant', 'reply\n'),
                                                          ('user', 'second'), ('user', 'third')])]
             path.write_text(''.join(json.dumps(row) + '\n' for row in [header, *entries]))
-            first, second, _ = (token for token, _ in checkpoints.messages(path, 'user'))
-            reply, _ = next(checkpoints.messages(path, 'assistant'))
+            with path.resolve().open('rb') as lines:
+                key = history['session_key'](lines)
+            first, reply, second, _ = (token for token, _, _ in checkpoints.messages(path, ('user', 'assistant')))
             tokens = {first: 'user', reply: 'assistant', second: 'assistant', 'absent': 'user'}
             snapshot = dict(panes=[dict(pane=1, omp_session_file=str(path))])
             with patch('sys.argv', ['prompt-times.py', '1', folder]), \
-                    patch('sys.stdin', io.StringIO(json.dumps(dict(hashes=[], tokens=tokens)))), \
+                    patch('sys.stdin', io.StringIO(json.dumps(dict(hashes=[], tokens={key: tokens})))), \
+                    patch('checkpoints.messages', wraps=checkpoints.messages) as scan, \
                     patch('subprocess.check_output', return_value=json.dumps(snapshot)):
                 result = history['main']()
+            scan.assert_called_once()
             self.assertEqual(result['marks'], {first: hashlib.sha256(b'first').hexdigest(),
                                                reply: hashlib.sha256(b'reply').hexdigest()})
+            with path.open('a') as journal:
+                for text in ('first', 'reply'):
+                    journal.write(json.dumps(dict(type='message', message=dict(role='user', content=text))) + '\n')
+            self.assertEqual(history['checkpoint_marks'](path, tokens), {reply: hashlib.sha256(b'reply').hexdigest()})
 
     def test_missing_pane_returns_empty_object(self):
         with patch('sys.stdin', io.StringIO('{"hashes":[],"tokens":{}}')), \

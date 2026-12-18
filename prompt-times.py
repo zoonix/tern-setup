@@ -188,16 +188,19 @@ def checkpoint_marks(path, tokens):
         return {}
     import checkpoints
 
+    roles = set(tokens.values())
+    if not roles <= {"user", "assistant"}:
+        raise ValueError("Invalid checkpoint role")
     marks = {}
-    for role in set(tokens.values()):
-        if role not in ("user", "assistant"):
-            raise ValueError("Invalid checkpoint role")
-        for token, text in checkpoints.messages(path, role):
+    for token, role, text in checkpoints.messages(path, roles):
+        # locate verified uniqueness through the saved prefix. A later copy makes the badge ambiguous.
+        if tokens.get(token) == role or marks:
+            digest = hashlib.sha256(text.rstrip().encode()).hexdigest()
             if tokens.get(token) == role:
-                marks[token] = hashlib.sha256(text.rstrip().encode()).hexdigest()
-                if len(marks) == len(tokens):
-                    return marks
-    return marks
+                marks[role, digest] = token
+            else:
+                marks.pop((role, digest), None)
+    return {digest_token: digest for (_, digest), digest_token in marks.items()}
 
 
 def main():
@@ -221,7 +224,7 @@ def main():
                 times = find_times(lines, wanted, Path(sys.argv[2]) / "prompt-times.json")
             today = datetime.date.today()
             return dict(times=[local_time(stamp, today) for stamp in times], session=session,
-                        marks=checkpoint_marks(path, tokens))
+                        marks=checkpoint_marks(path, tokens.get(session, {}) if tokens else {}))
     except (OSError, ValueError, StopIteration, subprocess.SubprocessError, KeyError, IndexError,
             TypeError, AttributeError, RuntimeError, OverflowError):
         pass

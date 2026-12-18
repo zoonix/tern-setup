@@ -688,7 +688,7 @@ end
 
 type AgentRow = {
 	pane: number, cwd: string, state: string, session: string, pose: string, label: string, name: string,
-	total: number, closed: number, cards: { Card }?, more: boolean, activity: number, message: string,
+	total: number, done: number, dropped: number, cards: { Card }?, more: boolean, activity: number, message: string,
 	task: string?, elapsed: string?, selected: boolean, project: string?, token: string?, minutes: number?,
 }
 
@@ -721,7 +721,8 @@ local function monitor(rows: { AgentRow }, counts: { [string]: number }): Node
 		if row.minutes then state ..= ` · {row.minutes}m left` end
 		if row.elapsed then state ..= ` ({row.elapsed} observed)` end
 		local title = `Focus {row.name} · {state} · {row.label} · pane {row.pane}\n{row.cwd}`
-		if row.total > 0 then title ..= `\nChecklist: {row.closed}/{row.total}` end
+		if row.total > 0 then title ..= `\nChecklist: {row.done}/{row.total}` end
+		if row.dropped > 0 then title ..= `\nDropped: {row.dropped}` end
 		if row.task then title ..= `\nTask: {row.task}` end
 		if row.token then title ..= "\n" .. row.message end
 		local unit = {
@@ -732,9 +733,9 @@ local function monitor(rows: { AgentRow }, counts: { [string]: number }): Node
 		}
 		if row.total > 0 then
 			table.insert(unit, ui.node("col", { role = "omp-monitor-plan", title = title }, {
-				ui.progress(row.closed / row.total, ""),
+				ui.progress(row.done / row.total, ""),
 			}))
-			table.insert(unit, ui.node("text", { role = "omp-monitor-id", text = `{row.closed}/{row.total}` }))
+			table.insert(unit, ui.node("text", { role = "omp-monitor-id", text = `{row.done}/{row.total}` }))
 		end
 		local style = chassis[row.pane % #chassis + 1]
 		if row.selected then style ..= "-selected" end
@@ -814,15 +815,16 @@ function M.view(cx: Cx, only_changed: boolean?): Node?
 		local program = if type(agent.command) == "string" then agent.command:match("^%s*(%S+)") else nil
 		local label = if type(agent.model) == "string" then agent.model
 			elseif program then program:match("[^/]+$") or program else "OMP"
-		local total, closed = 0, 0
+		local total, done, dropped = 0, 0, 0
 		local active: string? = nil
 		local root = dock(cx, agent.pane)
 		local phases = checklist(root)
 		if phases then
 			for _, phase in phases do
 				for _, item in phase.items or {} do
+					if item.status == "dropped" then dropped += 1; continue end
 					total += 1
-					if item.status == "done" or item.status == "dropped" then closed += 1 end
+					if item.status == "done" then done += 1 end
 					if item.status == "active" and type(item.text) == "string" then active = item.text end
 				end
 			end
@@ -847,7 +849,7 @@ function M.view(cx: Cx, only_changed: boolean?): Node?
 			selected = selected == agent.pane, project = if projects then projects[agent.pane] else nil,
 			token = token, minutes = if later then math.max(1, math.ceil((later.until_ms - tern.now()) / 60000)) else nil,
 			pose = pose, label = label, name = names[agent.pane],
-			total = total, closed = closed, cards = cards, more = more, activity = count,
+			total = total, done = done, dropped = dropped, cards = cards, more = more, activity = count,
 			task = task, elapsed = if agent.state == "working" then working_time(agent.pane) else nil,
 			message = if type(message) == "string" then (Sidebar.clip(message, 180):gsub("%s+", " ")) else "" }
 		table.insert(rows, row)
@@ -895,14 +897,15 @@ function M.view(cx: Cx, only_changed: boolean?): Node?
 		local card = { ui.node("row", { justify = "between", align = "center", wrap = true, gap = "xs" }, controls) }
 		local meta = Sidebar.clip(row.label, 36)
 		if row.elapsed then meta ..= ` · {row.elapsed} observed` end
-		if row.total > 0 then meta ..= ` · {row.closed}/{row.total} tasks` end
+		if row.total > 0 then meta ..= ` · {row.done}/{row.total} tasks` end
+		if row.dropped > 0 then meta ..= ` · {row.dropped} dropped` end
 		table.insert(card, ui.node("text", { text = meta, tone = "muted", title = info }))
 		if row.state == "waiting_input" or row.state == "failed" then
 			table.insert(card, ui.node("text", { text = if row.message == "" then "Turn failed. Focus to inspect." else row.message, tone = state[2] }))
 		elseif row.message ~= "" then
 			table.insert(card, ui.text(if row.state == "idle" then Sidebar.clip(row.message, 84) else row.message))
 		end
-		if M.monitor_collapsed and row.total > 0 then table.insert(card, ui.progress(row.closed / row.total, "")) end
+		if M.monitor_collapsed and row.total > 0 then table.insert(card, ui.progress(row.done / row.total, "")) end
 		if row.activity > 0 then
 			local summary = `{if row.cards then "▾" else "▸"} Activity ({row.activity})`
 			table.insert(card, Sidebar.button(summary, `roster-activity-{row.pane}`, {

@@ -20,7 +20,7 @@ def stores():
             for path in [agent / 'sessions'] if path.is_dir()}
 
 
-def message_text(line, roles):
+def visible_message(line, roles):
     try:
         entry = json.loads(line)
     except (ValueError, RecursionError):
@@ -32,9 +32,9 @@ def message_text(line, roles):
         return None
     text = message.get('content')
     if isinstance(text, list):
-        return ' '.join(part['text'] for part in text if isinstance(part, dict)
+        text = ' '.join(part['text'] for part in text if isinstance(part, dict)
                         and part.get('type') == 'text' and isinstance(part.get('text'), str))
-    return text if isinstance(text, str) else None
+    return (message['role'], text) if isinstance(text, str) and text else None
 
 
 def opening(stream):
@@ -44,9 +44,9 @@ def opening(stream):
         remaining -= len(line)
         if not line.endswith(b'\n'):
             break
-        text = message_text(line, ('user',))
-        if text:
-            return ' '.join(text.split())[:120]
+        message = visible_message(line, ('user',))
+        if message:
+            return ' '.join(message[1].split())[:120]
     return ''
 
 

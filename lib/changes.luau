@@ -696,6 +696,11 @@ function M.scan(cx: Cx, sidebar: number, target: number?, update: Sidebar.Update
 	end)
 end
 
+local function active_changes(cx: Cx, tab: number): boolean
+	local focused = cx.session:focused()
+	return focused ~= nil and cx.session:tab_of(focused) == tab and Sidebar.selected[tab] == "changes"
+end
+
 local function deliver(cx: Cx, tab: number, state: Changes, batch: boolean, draft: boolean)
 	local preview = state.preview
 	local version = preview and preview.version
@@ -710,6 +715,7 @@ local function deliver(cx: Cx, tab: number, state: Changes, batch: boolean, draf
 	end
 	local cwd = Sidebar.local_cwd(cx, agent.pane)
 	local function finish(current: Cx, root: string?, err: string?)
+		if not active_changes(current, tab) then return end
 		local latest = M.state
 		local target = Agents.source(current, tab, nil)
 		if not latest or latest.pane ~= state.pane or latest.root ~= state.root or revision ~= Sidebar.revision
@@ -790,11 +796,9 @@ local function ask_review(cx: Cx, tab: number, state: Changes, preview: Preview)
 	} }):next(function(choice, _, current)
 		if not current or not choice then return end
 		local latest = M.state
-		local focused = current.session:focused()
 		if not latest or latest.preview ~= preview or preview.version ~= version or preview.loading
 			or latest.root ~= state.root or latest.pane ~= state.pane or revision ~= Sidebar.revision
-			or not focused or current.session:tab_of(focused) ~= tab or Sidebar.selected[tab] ~= "changes"
-			or Agents.preferred[tab] ~= pane then
+			or not active_changes(current, tab) or Agents.preferred[tab] ~= pane then
 			current:toast("info", "Diff or OMP session changed. Try again.")
 			return
 		end
@@ -831,7 +835,7 @@ local navigation = 0
 local function open_worktree(cx: Cx, tab: number, state: Changes, index: number, version: string?)
 	local context = state.context
 	local link = context and context.links[index]
-	if not context or not link or link.count == 0 or tostring(link.id) ~= version then
+	if not context or context.folded or not link or link.count == 0 or tostring(link.id) ~= version then
 		cx:toast("info", "Worktree agents changed. Choose again.")
 		return
 	end
@@ -839,7 +843,7 @@ local function open_worktree(cx: Cx, tab: number, state: Changes, index: number,
 	local request = navigation
 	local function active(current: Cx): boolean
 		return request == navigation and M.state ~= nil and M.state.context == context and context.links[index] == link
-			and Sidebar.selected[tab] == "changes" and Sidebar.work[tab] == state.target
+			and active_changes(current, tab) and Sidebar.work[tab] == state.target
 			and current.session:tab_of(state.pane) == tab and current.session:tab_of(state.target) == tab
 			and Sidebar.owns_canvas(current, state.pane) and Sidebar.local_cwd(current, state.target) == state.cwd
 	end
@@ -941,7 +945,8 @@ function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 		local context = state.context
 		if context then
 			context.folded = not context.folded
-			if not context.folded and context.details then sync_worktrees(cx, context) end
+			if context.folded then navigation += 1
+			elseif context.details then sync_worktrees(cx, context) end
 			draw_changes(cx, state)
 			if not context.folded then refresh_context(cx, state) end
 		else

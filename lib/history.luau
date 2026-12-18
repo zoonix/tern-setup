@@ -17,7 +17,7 @@ type History = {
 	pane: number, query: string?, results: { HistoryMessage }?, visible: { [string]: HistoryMessage },
 	expanded: HistoryMessage?, page: number,
 	localProject: boolean?, idle: boolean?, promptsOnly: boolean?, older: boolean?,
-	start: number, toggles: { [string]: boolean }, probe: number, marks: { [string]: boolean }?,
+	start: number, head: number?, toggles: { [string]: boolean }, probe: number, marks: { [string]: boolean }?,
 	saved: { cwd: string, back: (Cx) -> (), open: (Cx) -> () }?,
 }
 
@@ -134,6 +134,9 @@ function M.read(cx: Cx, agent: AgentBlock?, workspace: number?): { Row }?
 			Sidebar.offset = 0
 		end
 		state.tail, state.probe = tail, math.min(PROBE, #messages)
+		-- Keep the older page anchored; a partial newest page must not repeat its neighbours.
+		local remainder = state.start % TURNS
+		state.head = if remainder > 0 then remainder else nil
 	end
 	state.localProject, state.idle = localProject, idle
 	if state.results or state.expanded then watch(state); return {} end
@@ -143,11 +146,12 @@ function M.read(cx: Cx, agent: AgentBlock?, workspace: number?): { Row }?
 	local reply: string?, shown_reply = nil, false
 	local pending, count = not idle, 0
 	state.older = false
+	local stop = if state.start == 0 and state.head then state.head else state.start + TURNS
 	for i = #messages, 1, -1 do
 		local message = messages[i]
 		if message.role == "user" then
 			count += 1
-			if count > state.start + TURNS then state.older = true; break end
+			if count > stop then state.older = true; break end
 			if count > state.start then
 				local completed = if not pending then reply else nil
 				local key = if completed then `{i}-{tern.sha256(message.text)}-{tern.sha256(completed)}` else nil
@@ -332,10 +336,13 @@ function M.times(cx: Cx, agent: AgentBlock?, rows: { Row }?, update: Sidebar.Upd
 	local hashes = {}
 	for i, row in rows do hashes[i] = digest(row.prompt, true) end
 	local bookmarks = if root then tern.kv.get("history-checkpoints:" .. tern.sha256(root.path)) else nil
-	local tokens, sessions, ids = {}, {}, {}
+	local tokens: { [string]: { [string]: string } } = {}
+	local ids = {}
 	for _, mark in bookmarks or {} do
-		tokens[mark.token], sessions[mark.token] = mark.role, mark.session
-		table.insert(ids, mark.token)
+		local session = mark.session
+		if not tokens[session] then tokens[session] = {} end
+		tokens[session][mark.token] = mark.role
+		table.insert(ids, session .. mark.token)
 	end
 	if #ids == 0 then M.state.marks = nil end
 	if #rows == 0 and (#ids == 0 or not (M.state.results or M.state.expanded)) then
@@ -366,8 +373,11 @@ function M.times(cx: Cx, agent: AgentBlock?, rows: { Row }?, update: Sidebar.Upd
 				local ok, decoded = pcall(tern.json.decode, result.stdout)
 				if ok and type(decoded) == "table" then
 					times = decoded.times
-					for token, hash in decoded.marks or {} do
-						if sessions[token] == decoded.session and tokens[token] then marks[tokens[token] .. hash] = true end
+					local active = tokens[decoded.session]
+					if active then
+						for token, hash in decoded.marks or {} do
+							if active[token] then marks[active[token] .. hash] = true end
+						end
 					end
 				end
 			end
@@ -642,8 +652,13 @@ function M.action(cx: Cx, tab: number, act: string)
 		if Agents.paste_prompts(cx, agent, { "/fork pane" }) then Agents.focus(cx, agent.pane) end
 		return
 	elseif act == "history-older" or act == "history-newer" then
-		if act == "history-older" and not M.state.older then return end
-		M.state.start = math.max(0, M.state.start + (if act == "history-older" then TURNS else -TURNS))
+		local state = M.state
+		if act == "history-older" then
+			if not state.older then return end
+			state.start += if state.start == 0 then state.head or TURNS else TURNS
+		else
+			state.start = math.max(0, state.start - TURNS)
+		end
 	elseif act == "history-search" or act == "history-prompts" then
 		local state = M.state
 		local hint = if act == "history-prompts" then "Search your prompts" else "Search prompts and replies"
