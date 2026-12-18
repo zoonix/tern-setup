@@ -2,6 +2,8 @@
 local Sidebar = require("./sidebar")
 local Agents = require("./agents")
 local History = require("./history")
+local review_selection = require("./review_selection")
+local Handoff = require("./handoff")
 local Scratch = require("./scratch")
 local Changes = require("./changes")
 local Servers = require("./servers")
@@ -73,11 +75,17 @@ return function(show_view: (Cx, string) -> ())
 			local tab = if focused then cx.session:tab_of(focused) else nil
 			if not focused or not tab then cx:toast("info", "Focus a tab first."); return end
 			if mode then project_action(cx, tab, focused, mode); return end
+			if id == "review-selection" then
+				review_selection(cx, focused, function(current, text) Handoff.choose(current, text, nil) end)
+				return
+			end
 			local preferred = Agents.preferred[tab]
 			local agent = Agents.source(cx, tab, if preferred then nil else focused)
 			if not agent or (preferred and preferred ~= agent.pane) then cx:toast("info", "Choose an OMP session in this tab first."); return end
 			Agents.preferred[tab] = agent.pane
-			if id == "search-history" then
+			if id == "handoff" then
+				Handoff.start(cx, agent)
+			elseif id == "search-history" then
 				show_view(cx, "history")
 				History.read(cx, agent)
 				History.action(cx, tab, "history-search")
@@ -86,6 +94,8 @@ return function(show_view: (Cx, string) -> ())
 			end
 		end })
 	end
+	register("review-selection", "Review selection with OMP", "search")
+	register("handoff", "Hand off OMP context", "app-omp")
 	register("search-history", "Search OMP history", "search")
 	register("copy-last-reply", "Copy last OMP reply", "copy")
 	register("reuse-last-prompt", "Reuse last OMP prompt", "arrow-left")

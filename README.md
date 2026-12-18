@@ -101,6 +101,12 @@ Type to filter names, tags, titles, opening prompt excerpts and project subfolde
 
 **Fork** sends `/fork pane` to the selected idle OMP session with an empty draft. To branch from a journal instead, choose **Fork saved conversation…** in the picker. This opens `omp --fork` in a right split, even if the original session is open. Both require an OMP version with native forks.
 
+**Hand off** takes the selected idle agent’s latest completed exchange and asks for an optional next instruction. Choose another idle OMP session on the same host, including one in a different tab. The prompt (up to 4,000 bytes) and reply (up to 8,000 bytes) land in an empty draft for you to review. Tool output isn’t included.
+
+Hover over a saved prompt or reply and choose **Save checkpoint**. Give it a name, then use **Checkpoints** to read the message, fork through it in a new pane or remove the bookmark. Re-bookmark the same message to rename it. If the text appears more than once in the journal, choose a unique nearby message instead.
+
+Checkpoints store names and fingerprints in local plugin data, not message text. They require the original local journal. Appending turns is fine; replacing the journal or changing earlier messages invalidates the bookmark. OMP reads the fork from an anonymous temporary file containing only the journal through that message. Forking doesn’t roll back files or copy separate artifact folders.
+
 Choose a conversation to focus its live pane or resume it in a new tab in its original folder. The sidebar won’t launch a second copy if OMP reports the session is in use or ownership can’t be verified. It reads local journals under `OMP_AGENT_DIR/sessions` when configured, otherwise `~/.omp/agent/sessions` and `~/.pi/agent/sessions`. The list isn’t saved.
 
 Hover over a message to read or copy the full text or save it as a quoted Scratch note. **Reuse** puts a prompt into an empty OMP draft without sending it.
@@ -203,6 +209,8 @@ Switching sidebar views or hiding the sidebar saves and closes the floating edit
 | — | OMP follow-ups | `plugin.omp-sidebar.follow-ups` |
 | — | Open workspace Test Explorer | `plugin.omp-sidebar.tests` |
 | — | Configure OMP agent notifications | `plugin.omp-sidebar.notifications` |
+| — | Review selection with OMP | `plugin.omp-sidebar.review-selection` |
+| — | Hand off OMP context | `plugin.omp-sidebar.handoff` |
 | — | Search OMP history | `plugin.omp-sidebar.search-history` |
 | — | Copy last OMP reply | `plugin.omp-sidebar.copy-last-reply` |
 | — | Reuse last OMP prompt | `plugin.omp-sidebar.reuse-last-prompt` |
@@ -214,6 +222,8 @@ Switching sidebar views or hiding the sidebar saves and closes the floating edit
 | — | Open project in GitHub Desktop | `plugin.omp-sidebar.open-github-desktop` |
 
 Hold Control and Command together. View shortcuts open the sidebar if hidden. Quick-add appends a note to the local workspace project’s Scratch pad without switching views or sending anything to OMP. The prompt names the project. Press Enter to save or Escape to cancel.
+
+Select text in a local file, terminal or chat and run **Review selection with OMP**. Choose an idle agent on the same host. The read-only review request opens as an unsent draft. File selections include unsaved edits and can span up to 64,000 bytes. Terminal and chat selections can span up to 64,000 characters. Check the destination and remove sensitive text before sending.
 
 From any view, search the selected session, copy its last completed reply, or reuse its latest prompt as an unsent draft. **Run next Scratch task**, **Review current diff with OMP** and **Start workspace** require Scratch, an expanded text diff in Changes, and Servers respectively. These actions send or launch immediately.
 
@@ -243,7 +253,7 @@ tern plugin types .
 awk '/^export type PaneEvent = /&&seen++{sub(/PaneEvent/,"HostPaneEvent")}1' tern.d.luau > /tmp/tern.d.luau
 luau-lsp analyze --platform=standard --definitions=@tern=/tmp/tern.d.luau window.luau lib/*.luau
 /usr/bin/python3 -m unittest test_servers test_prompt_times test_sessions \
-  test_baseline test_repo_context test_usage test_runs test_session_search
+  test_baseline test_repo_context test_usage test_runs test_session_search test_checkpoints
 ./test_window.sh  # requires the standalone luau interpreter
 ```
 

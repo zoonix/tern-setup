@@ -2,6 +2,8 @@
 local Sidebar = require("./sidebar")
 local Agents = require("./agents")
 local Scratch = require("./scratch")
+local Handoff = require("./handoff")
+local checkpoints = require("./checkpoints")
 
 type Cx = WindowCx
 local ui = tern.ui
@@ -9,7 +11,7 @@ local M = {}
 
 export type Row = { prompt: string, reply: string? }
 
-type HistoryMessage = { text: string, prompt: boolean, match: number? }
+type HistoryMessage = { text: string, prompt: boolean, match: number?, checkpoint: number? }
 type History = {
 	generation: number, tail: string?, watching: boolean?,
 	pane: number, query: string?, results: { HistoryMessage }?, visible: { [string]: HistoryMessage },
@@ -128,10 +130,13 @@ local function history_message(message: HistoryMessage, cwd: string?, time: any)
 	local target = (if prompt then " · Prompt: " else " · Reply: ") .. Sidebar.clip(text, 48):gsub("%s+", " ")
 	local actions = {
 		{ act = "history-copy-" .. id, icon = "copy", title = "Copy full text" .. target },
-		{ act = "history-note-" .. id, icon = "file", title = "Save as Scratch note" .. target },
 	}
-	if prompt then
-		table.insert(actions, { act = "history-reuse-" .. id, icon = "arrow-left", title = "Reuse in OMP without sending" .. target })
+	if not message.checkpoint then
+		table.insert(actions, { act = "history-mark-" .. id, icon = "pin", title = "Save checkpoint" .. target })
+		table.insert(actions, { act = "history-note-" .. id, icon = "file", title = "Save as Scratch note" .. target })
+		if prompt then
+			table.insert(actions, { act = "history-reuse-" .. id, icon = "arrow-left", title = "Reuse in OMP without sending" .. target })
+		end
 	end
 	local part = text
 	if M.state.expanded then
@@ -151,7 +156,7 @@ local function history_message(message: HistoryMessage, cwd: string?, time: any)
 		side = if prompt then "end" else nil, author = if prompt then nil else "omp",
 		time = if type(time) == "string" then time else nil, actions = actions,
 		reveal = if prompt then nil else "always",
-	}, { if prompt or message.match or #text > M.READER_BYTES then ui.text(part)
+	}, { if prompt or message.match or message.checkpoint or #text > M.READER_BYTES then ui.text(part)
 		else ui.md(part, { cwd = cwd, run = false }) })
 end
 
@@ -159,9 +164,12 @@ function M.view(rows: { Row }?, cwd: string?, times: { any }?): Node
 	table.clear(M.state.visible)
 	local sessions = Sidebar.button("Project sessions", "history-sessions", { title = "Open, organize or fork a saved conversation" })
 	local saved = Sidebar.button("Search saved", "history-saved", { title = "Search prompts and replies across local project sessions" })
-	if not rows then return ui.col({ ui.node("row", { wrap = true }, { sessions, saved }), Sidebar.no_session() }) end
+	local marks = Sidebar.button("Checkpoints", "history-checkpoints", { title = "Read or fork from a bookmarked message" })
 	if cwd == "" then cwd = nil end
 	local expanded = M.state.expanded
+	if expanded and expanded.checkpoint and expanded.checkpoint ~= Sidebar.revision then
+		M.state.expanded, expanded = nil, nil
+	end
 	if expanded then
 		local controls = { Sidebar.button("Back", "history-back") }
 		local pages = math.ceil(#expanded.text / M.READER_BYTES)
@@ -172,11 +180,14 @@ function M.view(rows: { Row }?, cwd: string?, times: { any }?): Node
 		end
 		return ui.col({ ui.row(controls), history_message(expanded, cwd, nil) })
 	end
+	if not rows then return ui.col({ ui.node("row", { wrap = true }, { sessions, saved, marks }), Sidebar.no_session() }) end
 	local results = M.state.results
 	local tools = { Sidebar.button("Search", "history-search", { icon = "search", title = "Search the latest 1,000 messages" }) }
 	if results then table.insert(tools, Sidebar.button("Clear", "history-clear")) end
 	table.insert(tools, sessions)
 	table.insert(tools, saved)
+	table.insert(tools, marks)
+	table.insert(tools, Sidebar.button("Hand off", `history-handoff-{M.state.generation}`, { title = "Draft the latest completed exchange in another OMP session" }))
 	table.insert(tools, Sidebar.button("Fork", `history-fork-{M.state.generation}`, { title = "Fork the selected OMP conversation into a neighbouring pane" }))
 	local children = { ui.node("row", { wrap = true, gap = "xs" }, tools) }
 	if results then
@@ -270,7 +281,9 @@ end
 
 local session_request = 0
 
-local function project_sessions(cx: Cx, tab: number, agent: AgentBlock?, search: boolean)
+local function project_sessions(cx: Cx, tab: number, agent: AgentBlock?, act: string, message: HistoryMessage?)
+	local search = act == "history-saved"
+	local state = M.state
 	local target = if agent then agent.pane else Sidebar.workspace_pane(cx, tab, cx.session:focused(), nil)
 	local cwd = Sidebar.local_cwd(cx, target)
 	if not target or not cwd then cx:toast("info", "Project sessions require a local project."); return end
@@ -283,6 +296,7 @@ local function project_sessions(cx: Cx, tab: number, agent: AgentBlock?, search:
 			or (Sidebar.selected[tab] or "history") ~= "history" or not focused or current.session:tab_of(focused) ~= tab
 			or current.session:tab_of(shown.pane) ~= tab or current.session:tab_of(target) ~= tab
 			or not Sidebar.owns_canvas(current, shown.pane) or Sidebar.local_cwd(current, target) ~= cwd then return false end
+		if message and (state ~= M.state or changed(current, state)) then return false end
 		local selected = Agents.source(current, tab, nil)
 		return (if selected then selected.pane else Sidebar.workspace_pane(current, tab, focused, nil)) == target
 	end
@@ -317,6 +331,14 @@ local function project_sessions(cx: Cx, tab: number, agent: AgentBlock?, search:
 		if not latest.layout:split(target, "right", { cwd = session.cwd, command = session.command }) then
 			latest:toast("error", "Could not split the pane for this fork.")
 		end
+	end
+	if act == "history-checkpoints" or message then
+		checkpoints(cx, target, cwd, active, function(latest, text, prompt)
+			M.state.expanded = { text = text, prompt = prompt, checkpoint = Sidebar.revision }
+			M.state.page = 0
+			Sidebar.refresh(latest)
+		end, fork_session, if message then message.text else nil, if message then message.prompt else nil)
+		return
 	end
 	local function show(current: Cx, result: any, mode: string?)
 		if #result.items == 0 then
@@ -412,14 +434,36 @@ end
 
 function M.action(cx: Cx, tab: number, act: string)
 	local agent = Agents.source(cx, tab, nil)
-	if act == "history-sessions" or act == "history-saved" then project_sessions(cx, tab, agent, act == "history-saved"); return end
+	if act == "history-sessions" or act == "history-saved" or act == "history-checkpoints" then
+		project_sessions(cx, tab, agent, act, nil)
+		return
+	end
+	local reading = M.state.expanded
+	if reading and reading.checkpoint then
+		if reading.checkpoint ~= Sidebar.revision then return end
+		local id = act:match("^history%-copy%-(.+)$")
+		if id and M.state.visible[id] == reading then
+			cx:copy(reading.text)
+			return
+		end
+	end
+	if act == "history-back" or act == "history-next" or act == "history-prev" then
+		if not reading then return end
+		if act == "history-back" then M.state.expanded = nil
+		else M.state.page = math.clamp(M.state.page + (if act == "history-next" then 1 else -1), 0, math.ceil(#reading.text / M.READER_BYTES) - 1) end
+		Sidebar.refresh(cx)
+		return
+	end
 	if not agent or Agents.preferred[tab] ~= agent.pane or M.state.pane ~= agent.pane then return end
 	if changed(cx, M.state) then
 		Sidebar.refresh(cx)
 		cx:toast("info", "History changed. Select the message again.")
 		return
 	end
-	if act == `history-fork-{M.state.generation}` then
+	if act == `history-handoff-{M.state.generation}` then
+		Handoff.start(cx, agent)
+		return
+	elseif act == `history-fork-{M.state.generation}` then
 		if agent.state ~= "idle" then cx:toast("info", "Wait for OMP to be idle before forking."); return end
 		if Agents.paste_prompts(cx, agent, { "/fork pane" }) then Agents.focus(cx, agent.pane) end
 		return
@@ -440,12 +484,6 @@ function M.action(cx: Cx, tab: number, act: string)
 		return
 	elseif act == "history-clear" then
 		M.state.query, M.state.results, Sidebar.offset = nil, nil, 0
-	elseif act == "history-back" then
-		M.state.expanded = nil
-	elseif act == "history-next" or act == "history-prev" then
-		local expanded = M.state.expanded
-		if not expanded then return end
-		M.state.page = math.clamp(M.state.page + (if act == "history-next" then 1 else -1), 0, math.ceil(#expanded.text / M.READER_BYTES) - 1)
 	else
 		local action, id = act:match("^history%-(%a+)%-(.+)$")
 		local message = if id then M.state.visible[id] else nil
@@ -458,6 +496,9 @@ function M.action(cx: Cx, tab: number, act: string)
 			return
 		elseif action == "reuse" and message.prompt then
 			reuse(cx, agent, message.text)
+			return
+		elseif action == "mark" then
+			project_sessions(cx, tab, agent, act, message)
 			return
 		elseif action == "note" then
 			save_message(cx, agent, message)

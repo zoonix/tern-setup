@@ -40,7 +40,7 @@ local modules = {}
 
 local function require(path) return assert(modules[path], path) end
 LUA
-for name in sidebar projects motion agents usage followups todo scratch history review changes runs servers commands; do
+for name in sidebar projects motion agents usage followups todo scratch review_selection handoff checkpoints history review changes runs servers commands; do
     printf 'modules["./%s"] = (function()\n' "$name" >> "$file"
     cat "lib/$name.luau" >> "$file"
     printf 'end)()\nmodules["./lib/%s"] = modules["./%s"]\n' "$name" "$name" >> "$file"
@@ -2351,6 +2351,7 @@ do
     assert(picked[1].detail=='62% left')
     Sidebar.local_helper=original
 end
-print('Window regression checks passed')
 LUA
+cat test_context.luau >> "$file"
 luau "$file"
+echo 'Window regression checks passed'

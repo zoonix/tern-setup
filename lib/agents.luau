@@ -60,9 +60,9 @@ function M.source(cx: Cx, tab: number, focused: number?, choices: { PickItem }?)
 		local command = if type(agent.command) == "string" then agent.command else nil
 		local program = if command then command:match("^%s*(%S+)") or "" else nil
 		program = if program then program:match("[^/]+$") or program else nil
-		-- An agent listed without a command is a shell running omp; restored after a restart, its pane reports the shell.
+		-- Launchers can hide the executable. Only OMP exposes a chat transcript to Tern.
 		if not pane or (program and pane.program ~= "omp" and pane.program ~= "oh-my-pi"
-			and program ~= "omp" and program ~= "oh-my-pi") then continue end
+			and program ~= "omp" and program ~= "oh-my-pi" and not cx.agents:transcript(agent.pane, { last = 1 })[1]) then continue end
 		if choices then
 			table.insert(choices, { label = agent.cwd, detail = `Pane {agent.pane} · {agent.state}`,
 				pane = agent.pane, current = M.preferred[tab] == agent.pane })
@@ -71,6 +71,11 @@ function M.source(cx: Cx, tab: number, focused: number?, choices: { PickItem }?)
 		if agent.pane == M.preferred[tab] then last = agent end
 	end
 	return last or first
+end
+
+-- Tern can append a usage footer to assistant text that isn't in the OMP journal.
+function M.reply_text(text: string): string
+	return (text:gsub("\n·\n[^\n]*tok this turn%s*$", ""))
 end
 
 local STATES = {
