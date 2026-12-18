@@ -53,8 +53,10 @@ type Scratch = {
 	root: string, sidebar: number, target: number, text: string?, rendered: number?, editor: number?,
 	reading: boolean?, importing: boolean?, saving: boolean?, save_error: boolean?, read_error: boolean?,
 	additions: number?, tasks: { [string]: number }?, toggling: boolean?,
+	query: string?, reviewing: { task: string, pane: number, token: string, page: number }?,
 }
 M.by_tab = {} :: { [number]: Scratch }
+local repaint: (Cx, Scratch) -> ()
 
 -- Only manage the float we created, not a note the user opened or docked elsewhere.
 function M.editor(cx: Cx, tab: number): number?
@@ -98,6 +100,11 @@ function M.close(cx: Cx, pane: number)
 		if same then
 			request.saving = false
 			closing_scratch[pane] = request
+		end
+		local state = M.by_tab[tab]
+		if state and state.editor == pane and same then
+			state.save_error = not saved
+			repaint(current, state)
 		end
 		if not saved then
 			current:toast("error", "Could not save the scratch pad", err)
@@ -210,7 +217,7 @@ local function scan_tasks(text: string, visit: ((number, number, number, string)
 	return nil
 end
 
-local function preview_nodes(state: Scratch, text: string): { Node }
+local function preview_nodes(state: Scratch, text: string, rows: { Node }): { Node }
 	local nodes: { Node } = {}
 	local opts = { cwd = state.root, run = false }
 	local cursor = if #text > 24000 then utf8.offset(text, 0, #text - 23999) or 1 else 1
@@ -222,14 +229,16 @@ local function preview_nodes(state: Scratch, text: string): { Node }
 	local tasks: { [string]: number } = {}
 	state.tasks = tasks
 	local version: string? = nil
-	local count = 0
+	local count, total, complete = 0, 0, 0
 	scan_tasks(text, function(start, last, pos, label)
+		total += 1
+		local checked = text:sub(pos, pos) ~= " "
+		if checked then complete += 1 end
 		if start < cursor then return end
 		count += 1
 		if count > 160 then return end
 		version = version or tern.sha256(state.root .. "\0" .. tern.sha256(text))
 		markdown(start - 1)
-		local checked = text:sub(pos, pos) ~= " "
 		local action = `scratch-check-{version}-{pos}`
 		tasks[action] = pos
 		table.insert(nodes, ui.node("row", { align = "start", gap = "xs" }, {
@@ -237,54 +246,109 @@ local function preview_nodes(state: Scratch, text: string): { Node }
 				icon = if checked then "check" else "square", on = checked,
 				aria = (if checked then "Uncheck" else "Check") .. ` task {count}: ` .. Sidebar.clip(label, 64),
 			}),
-			ui.node("col", { grow = 1, basis = 0 }, { ui.md(label, opts) }),
+			ui.node("col", { grow = 1, basis = 0, role = if checked then "omp-task-done" else nil }, { ui.md(label, opts) }),
 		}))
 		cursor = last + 1
 	end)
+	if total > 0 then
+		table.insert(rows, ui.progress(complete / total, `{complete} of {total} complete`))
+		if complete < total then
+			table.insert(rows, Sidebar.button("Run next task with OMP…", "scratch-run", { icon = "play", title = "Review the first unchecked task before sending" }))
+		end
+	end
 	if count > 160 then table.insert(nodes, ui.text("Open Edit to change the remaining tasks.")) end
 	markdown(#text)
 	return nodes
 end
 
+local function search_rows(text: string, query: string, rows: { Node })
+	local results: { Node } = {}
+	local count, line, needle = 0, 0, query:lower()
+	for raw in text:gmatch("([^\n]*)\n?") do
+		line += 1
+		local pos = raw:lower():find(needle, 1, true)
+		if not pos then continue end
+		count += 1
+		if count <= Sidebar.offset or count > Sidebar.offset + Sidebar.PAGE then continue end
+		local start = utf8.offset(raw, 0, math.max(1, pos - 80)) or 1
+		local snippet = Sidebar.clip(raw:sub(start, start + 364), 360)
+		table.insert(results, ui.text(`{line} · {if start > 1 then "…" else ""}{snippet}`))
+	end
+	table.insert(rows, ui.text(`{count} matching lines · {Sidebar.clip(query, 64)}`))
+	Sidebar.pagination(rows, count)
+	table.insert(rows, ui.node("scroll", { key = `matches-{Sidebar.offset}`, grow = 1, basis = 0 }, results))
+end
+
 local function view(state: Scratch): Node
+	local text, review = state.text, state.reviewing
+	state.tasks = nil
+	if review then
+		local first = utf8.offset(review.task, 0, review.page * 24000 + 1) or 1
+		local last = utf8.offset(review.task, 0, math.min(#review.task, (review.page + 1) * 24000) + 1) or #review.task + 1
+		local actions = { Sidebar.button("Cancel", "scratch-cancel") }
+		if review.page > 0 then table.insert(actions, Sidebar.button("Previous", "scratch-prev")) end
+		if last <= #review.task then table.insert(actions, Sidebar.button("Next", "scratch-next"))
+		else table.insert(actions, Sidebar.button("Send to OMP", "scratch-send=" .. review.token, { variant = "primary" })) end
+		return ui.node("col", { grow = 1, basis = 0, gap = "sm" }, {
+			ui.text(`Next task · OMP pane {review.pane}`),
+			ui.node("scroll", { grow = 1, basis = 0, key = `task-{review.page}` }, { ui.text(review.task:sub(first, last - 1)) }),
+			ui.node("row", { wrap = true, gap = "xs" }, actions),
+		})
+	end
+	local status = if state.read_error then "Read failed" elseif not text then "Reading…"
+		elseif state.saving or state.toggling or state.importing or (state.editor and closing_scratch[state.editor] and closing_scratch[state.editor].saving) then "Saving…"
+		elseif state.save_error then "Save failed" else "Saved"
 	local controls = {
-		Sidebar.button("Add note", "scratch-add"),
-		Sidebar.button("Edit", "scratch-edit", { title = "Edit the full note in a floating window" }),
+		if state.editor then Sidebar.button("Done", `scratch-done={state.editor}`, { title = "Save and close the Scratch editor" })
+			else Sidebar.button("Edit", "scratch-edit", { title = "Edit the full note in a floating window" }),
+		Sidebar.button("Search", "scratch-search", { icon = "search", title = "Search the full note" }),
 		Sidebar.button("Boards", "scratch-boards", { title = "Open a project board" }),
 	}
-	if tern.fs.exists(M.path(state.root, true)) then
-		table.insert(controls, Sidebar.button("Archived", "scratch-show-archive", { title = "Open the existing Scratch archive" }))
+	if state.query then table.insert(controls, Sidebar.button("Clear", "scratch-clear")) end
+	if tern.fs.exists(M.path(state.root, true)) or (text == "" and tern.fs.exists(state.root .. "/scratch.md")) then
+		table.insert(controls, Sidebar.button("More", "scratch-more", { title = "Archive and import options" }))
 	end
-	if state.text == "" and tern.fs.exists(state.root .. "/scratch.md") then
-		table.insert(controls, Sidebar.button("Import scratch.md", "scratch-import", { title = "Copy this project's scratch.md into the empty pad" }))
-	end
-	local rows = { ui.node("row", { wrap = true, gap = "xs" }, controls) }
-	local text = state.text
-	state.tasks = nil
+	local rows = {
+		ui.node("row", { wrap = true, justify = "between" }, { ui.text("Scratch"), ui.text("Private · " .. status) }),
+		ui.node("row", { wrap = true, gap = "xs" }, {
+			Sidebar.button("Add note", "scratch-add", { icon = "plus", variant = "primary", title = "Add a note (⌃⌘A)" }),
+			Sidebar.button("Add task", "scratch-task", { icon = "square" }),
+		}),
+		ui.node("row", { wrap = true, gap = "xs" }, controls),
+	}
 	if not text then
 		table.insert(rows, ui.text(if state.read_error then "Could not read Scratch." else "Reading Scratch…"))
+	elseif state.query then
+		search_rows(text, state.query, rows)
 	elseif text == "" then
-		table.insert(rows, ui.text("Add a note or open Edit to write Markdown."))
+		table.insert(rows, ui.text("Add a note or task, or open Edit to write Markdown."))
 	else
 		if #text > 24000 then
 			table.insert(rows, ui.text("Showing the end of Scratch. Edit opens the full note."))
 		end
 		table.insert(rows, ui.node("scroll", {
 			key = `notes-{state.additions or 0}`, stick = "end", grow = 1, basis = 0,
-		}, preview_nodes(state, text)))
+		}, preview_nodes(state, text, rows)))
 	end
 	return ui.node("col", { grow = 1, basis = 0, gap = "sm" }, rows)
+end
+
+repaint = function(cx: Cx, state: Scratch)
+	local tab = cx.session:tab_of(state.sidebar)
+	if tab and active(cx, tab, state) then Sidebar.paint(cx, state.sidebar, "scratch", view(state)) end
 end
 
 local function save_scratch(cx: Cx, state: Scratch)
 	if state.saving then return end
 	state.saving = true
+	repaint(cx, state)
 	cx.docs:save(M.path(state.root)):next(function(saved, err, current)
 		state.saving = nil
 		if not saved and not state.save_error and current then
 			current:toast("error", "Could not save the scratch pad", err)
 		end
 		state.save_error = not saved
+		if current then repaint(current, state) end
 	end)
 end
 
@@ -297,6 +361,8 @@ local function read(cx: Cx, tab: number, state: Scratch)
 		state.reading = nil
 		if not current or revision ~= Sidebar.revision or not active(current, tab, state) or state.importing then return end
 		if text == state.text and state.read_error == (text == nil) then return end
+		state.reviewing = nil
+		if state.query then Sidebar.offset = 0 end
 		state.text, state.read_error = text, text == nil
 		Sidebar.paint(current, state.sidebar, "scratch", view(state))
 	end)
@@ -344,10 +410,20 @@ function M.append(cx: Cx, root: string, content: string)
 				if not result then updated:toast("error", "Could not add note", failure); return end
 				updated.docs:save(path):next(function(saved, problem, final)
 					if not final then return end
-					if not saved then final:toast("error", "Could not save Scratch", problem); return end
+					if not saved then
+						for tab, state in M.by_tab do
+							if state.root == root and active(final, tab, state) then
+								state.save_error = true
+								repaint(final, state)
+							end
+						end
+						final:toast("error", "Could not save Scratch", problem)
+						return
+					end
 					for tab, state in M.by_tab do
 						if state.root == root and active(final, tab, state) then
 							state.additions = (state.additions or 0) + 1
+							state.query, state.reviewing, state.save_error = nil, nil, nil
 							state.reading = nil
 							read(final, tab, state)
 						end
@@ -360,11 +436,14 @@ function M.append(cx: Cx, root: string, content: string)
 	if canonical and tern.fs.exists(path) then append(cx) else prepare_scratch(cx, root, append) end
 end
 
-function M.prompt_note(cx: Cx, root: string)
+function M.prompt_note(cx: Cx, root: string, task: boolean?)
 	local folder = root:match("[^/]+$") or root
-	cx:prompt({ placeholder = "Scratch note · " .. Sidebar.clip(folder, 60), icon = "plus", action = "add" }):next(function(text, _, current)
+	local title = if task then "Scratch task · " else "Scratch note · "
+	cx:prompt({ placeholder = title .. Sidebar.clip(folder, 60), icon = "plus", action = "add" }):next(function(text, _, current)
 		local note = if text then text:match("^%s*(.-)%s*$") else nil
-		if current and note and note ~= "" then M.append(current, root, note) end
+		if current and note and note ~= "" then
+			M.append(current, root, if task then "- [ ] " .. note:gsub("[\r\n]+", " ") else note)
+		end
 	end)
 end
 
@@ -375,10 +454,23 @@ function M.run_next(cx: Cx, tab: number, state: Scratch)
 	if task:match("^%s*/") then cx:toast("error", "A task starting with / could run an OMP command."); return end
 	local agent = Agents.source(cx, tab, nil)
 	if not agent or Agents.preferred[tab] ~= agent.pane then cx:toast("error", "Choose an OMP session first."); return end
+	state.reviewing = { task = task:gsub("%c", " "), pane = agent.pane, page = 0,
+		token = tern.sha256(`{state.root}\0{agent.pane}\0{snapshot}`) }
+	repaint(cx, state)
+end
+
+local function send_task(cx: Cx, tab: number, state: Scratch, token: string?)
+	local review, snapshot = state.reviewing, state.text
+	if not review or review.token ~= token or (review.page + 1) * 24000 < #review.task then return end
+	local agent = Agents.source(cx, tab, nil)
+	if not agent or agent.pane ~= review.pane or Agents.preferred[tab] ~= review.pane then
+		cx:toast("error", "OMP session changed. Review the task again.")
+		return
+	end
 	local revision = Sidebar.revision
 	local function unchanged(current: Cx): boolean
 		return active(current, tab, state) and Sidebar.revision == revision and state.text == snapshot
-			and Agents.preferred[tab] == agent.pane
+			and state.reviewing == review and Agents.preferred[tab] == agent.pane
 	end
 	Sidebar.project_root(cx, agent.pane, function(current, root, err)
 		if not unchanged(current) then return end
@@ -390,7 +482,10 @@ function M.run_next(cx: Cx, tab: number, state: Scratch)
 			if not latest or not unchanged(latest) then return end
 			if live ~= snapshot then latest:toast("info", "The scratch pad changed or could not be read. Try again.", failure); return end
 			local target = Agents.source(latest, tab, nil)
-			if target and target.pane == agent.pane then Agents.paste_prompts(latest, target, { task }) end
+			if target and target.pane == agent.pane and Agents.paste_prompts(latest, target, { review.task }) then
+				state.reviewing = nil
+				repaint(latest, state)
+			end
 		end)
 	end)
 end
@@ -446,11 +541,13 @@ function M.show(cx: Cx, sidebar: number, tab: number, target: number?, update: S
 			state = fresh
 		end
 		state.target = target
+		local previous = state.editor
+		local pane = M.editor(current, tab)
+		if previous ~= pane then state.rendered = nil end
 		if state.rendered ~= Sidebar.revision then
 			update(current, view(state))
 			state.rendered = Sidebar.revision
 		end
-		local pane = M.editor(current, tab)
 		local file = if pane then current.session:read(pane, { lines = 1 }) else nil
 		if type(file) == "table" and file.kind == "file" and file.dirty then save_scratch(current, state) end
 		read(current, tab, state)
@@ -478,7 +575,46 @@ end
 function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 	local state = M.by_tab[tab]
 	if not state or state.sidebar ~= event.pane then return false end
-	if event.act == "scratch-edit" or event.act == "scratch-add" or (state.tasks and state.tasks[event.act]) then
+	if event.act == "page-prev" or event.act == "page-next" then
+		if state.query then repaint(cx, state) end
+	elseif event.act == "scratch-done" then
+		local pane = M.editor(cx, tab)
+		if pane and tostring(pane) == event.value then
+			M.close(cx, pane)
+			repaint(cx, state)
+		end
+	elseif event.act == "scratch-cancel" then
+		state.reviewing = nil
+		repaint(cx, state)
+	elseif event.act == "scratch-prev" or event.act == "scratch-next" then
+		local review = state.reviewing
+		if review then
+			review.page = math.clamp(review.page + (if event.act == "scratch-next" then 1 else -1), 0, math.ceil(#review.task / 24000) - 1)
+			repaint(cx, state)
+		end
+	elseif event.act == "scratch-search" then
+		local revision = Sidebar.revision
+		cx:prompt({ placeholder = "Search the full Scratch note", value = state.query, icon = "search", action = "search" }):next(function(input, _, current)
+			if not current or not input or revision ~= Sidebar.revision or not active(current, tab, state) then return end
+			state.query, Sidebar.offset = input:match("^%s*(.-%S)%s*$"), 0
+			repaint(current, state)
+		end)
+	elseif event.act == "scratch-clear" then
+		state.query, Sidebar.offset = nil, 0
+		repaint(cx, state)
+	elseif event.act == "scratch-more" then
+		local items: { PickItem } = {}
+		if tern.fs.exists(M.path(state.root, true)) then table.insert(items, { label = "Archived", archive = true }) end
+		if state.text == "" and tern.fs.exists(state.root .. "/scratch.md") then table.insert(items, { label = "Import scratch.md", import = true }) end
+		if #items == 0 then return true end
+		local revision = Sidebar.revision
+		cx:pick({ placeholder = "Scratch actions", items = items }):next(function(choice, _, current)
+			if not choice or not current or revision ~= Sidebar.revision or not active(current, tab, state) then return end
+			if choice.archive then current.docs:open(M.path(state.root, true), { how = "tab" })
+			elseif choice.import then import_note(current, tab, state) end
+		end)
+	elseif event.act == "scratch-edit" or event.act == "scratch-add" or event.act == "scratch-task"
+		or event.act == "scratch-run" or event.act == "scratch-send" or (state.tasks and state.tasks[event.act]) then
 		local revision, target = Sidebar.revision, state.target
 		local editing = event.act == "scratch-edit"
 		if editing and cx.session:focused() == event.pane then
@@ -497,17 +633,18 @@ function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 				local cwd = Sidebar.local_cwd(current, target)
 				if not cwd then return end
 				files_status(current, target, function(latest, files)
-					if selected(latest) and Sidebar.local_cwd(latest, target) == cwd then edit(latest, state, tab, files) end
+					if selected(latest) and Sidebar.local_cwd(latest, target) == cwd then
+						edit(latest, state, tab, files)
+						repaint(latest, state)
+					end
 				end)
-			elseif event.act == "scratch-add" then M.prompt_note(current, state.root)
+			elseif event.act == "scratch-run" then M.run_next(current, tab, state)
+			elseif event.act == "scratch-send" then send_task(current, tab, state, event.value)
+			elseif event.act == "scratch-add" or event.act == "scratch-task" then M.prompt_note(current, state.root, event.act == "scratch-task")
 			else toggle_task(current, tab, state, event.act) end
 		end)
-	elseif event.act == "scratch-show-archive" then
-		cx.docs:open(M.path(state.root, true), { how = "tab" })
 	elseif event.act == "scratch-boards" then
 		project_boards(cx, tab, state)
-	elseif event.act == "scratch-import" then
-		import_note(cx, tab, state)
 	else
 		return false
 	end

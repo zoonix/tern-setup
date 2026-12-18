@@ -30,7 +30,6 @@ local function is_enabled(cx: Cx): boolean
 	return enabled
 end
 local scope = ""
-local todo_key = ""
 local poll: { delay: number, timer: TimerHandle }? = nil
 
 -- Tern splits a leaf, but the saved width is a fraction of the whole tab.
@@ -148,12 +147,7 @@ local function request_view(cx: Cx, sidebar: number, tab: number, mode: string, 
 	elseif mode == "history" then
 		History.times(cx, agent, rows, update, just_opened)
 	elseif mode == "todo" then
-		local phases = if agent then Agents.omp_phases(cx, agent.pane) else nil
-		local key = `{Sidebar.revision}:{Sidebar.offset}:` .. (if phases then tern.json.encode(phases) else "missing")
-		if key ~= todo_key then
-			update(cx, Todo.view(agent, phases))
-			todo_key = key
-		end
+		Todo.update(cx, agent, update)
 	elseif mode == "scratch" then
 		Scratch.show(cx, sidebar, tab, target, update)
 	elseif mode == "changes" then
@@ -274,13 +268,12 @@ local function render(cx: Cx, claim: boolean?)
 	if (mode ~= "history" or not agent) and History.state.pane ~= 0 then
 		History.state = History.new(0)
 	end
-	local rows = if mode == "history" then History.read(cx, agent) else nil
+	local rows = if mode == "history" then History.read(cx, agent, target) else nil
 	local next_scope = view_scope(cx, tab, sidebar, mode, target, agent)
 	if scope ~= next_scope then
 		scope = next_scope
 		Sidebar.revision += 1
 		Sidebar.offset = 0
-		todo_key = ""
 		Changes.state, Servers.state = nil, nil
 	end
 	poll_view(mode, tab)
@@ -571,6 +564,8 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		Sidebar.offset = math.max(0, Sidebar.offset + (if event.act == "page-next" then Sidebar.PAGE else -Sidebar.PAGE))
 		if Sidebar.selected[tab] == "servers" and Servers.state then
 			Sidebar.paint(cx, event.pane, "servers", Servers.view(Servers.state.data))
+		elseif Sidebar.selected[tab] == "scratch" then
+			return Scratch.action(cx, tab, event)
 		else
 			Sidebar.refresh(cx)
 		end
@@ -582,6 +577,8 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		Sidebar.offset = 0
 		Sidebar.refocus(cx, tab)
 		Sidebar.refresh(cx)
+	elseif event.act:match("^roster%-") and Sidebar.selected[tab] == "agents" and not Agents.inbox then
+		Agents.roster_action(cx, event.act)
 	elseif event.act:match("^snooze%-%d+$") and Sidebar.selected[tab] == "agents" and not Agents.inbox then
 		Agents.snooze(cx, tonumber(event.act:match("%d+$")) :: number, event.value)
 	elseif event.act == "toggle-monitor" and Sidebar.selected[tab] == "agents" and not Agents.inbox then

@@ -1,17 +1,81 @@
+import datetime
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import runpy
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
+
+import checkpoints
+import sessions
 
 
 history = runpy.run_path(str(Path(__file__).with_name('prompt-times.py')))
 
 
 class PromptTimesTests(unittest.TestCase):
+    def test_local_calendar_days_across_utc_midnight(self):
+        self.addCleanup(time.tzset)
+        with patch.dict(os.environ, TZ='EST5'):
+            time.tzset()
+            today = datetime.date(2026, 1, 1)
+            local = history['local_time']
+            self.assertEqual(local('2026-01-01 05:03 UTC', today), dict(day='Today', time='00:03'))
+            self.assertEqual(local('2026-01-01 04:59 UTC', today), dict(day='Yesterday', time='23:59'))
+            self.assertEqual(local('2025-12-31 04:59 UTC', today), dict(day='2025-12-30', time='23:59'))
+
+    def test_output_matches_saved_session_in_worktree_subfolder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / '.git').touch()
+            cwd = root / 'sub'
+            cwd.mkdir()
+            path = root / 'journal.jsonl'
+            entry = dict(type='message', id='a', message=dict(role='user', content='hello', timestamp=0))
+            records = [dict(type='title', title='Example'), dict(type='session', id='s', cwd=str(cwd)), entry]
+            path.write_text(''.join(json.dumps(row) + '\n' for row in records))
+            expected = sessions.conversation(path, root, {cwd: root})['key']
+            snapshot = dict(panes=[dict(pane=1, omp_session_file=str(path))])
+            wanted = [history['prompt'](entry)[0], 'unsaved']
+            with patch('sys.argv', ['prompt-times.py', '1', folder]), \
+                    patch('sys.stdin', io.StringIO(json.dumps(dict(hashes=wanted, tokens=[])))), \
+                    patch('checkpoints.messages', side_effect=AssertionError('unexpected scan')), \
+                    patch('subprocess.check_output', return_value=json.dumps(snapshot)), \
+                    patch('subprocess.run', side_effect=AssertionError('unexpected shell call')):
+                result = history['main']()
+            local = datetime.datetime.fromtimestamp(0)
+            self.assertEqual(result, dict(session=expected, marks={}, times=[
+                dict(day=local.date().isoformat(), time=local.strftime('%H:%M')), None]))
+            self.assertIn('1970-01-01 00:00 UTC', (root / 'prompt-times.json').read_text())
+
+    def test_only_requested_checkpoints_with_matching_role_and_prefix(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'journal.jsonl'
+            header = dict(type='session', cwd=folder, id='s')
+            entries = [dict(type='message', id=str(i), message=dict(role=role, content=text))
+                       for i, (role, text) in enumerate([('user', 'first  '), ('assistant', 'reply\n'),
+                                                         ('user', 'second'), ('user', 'third')])]
+            path.write_text(''.join(json.dumps(row) + '\n' for row in [header, *entries]))
+            first, second, _ = (token for token, _ in checkpoints.messages(path, 'user'))
+            reply, _ = next(checkpoints.messages(path, 'assistant'))
+            tokens = {first: 'user', reply: 'assistant', second: 'assistant', 'absent': 'user'}
+            snapshot = dict(panes=[dict(pane=1, omp_session_file=str(path))])
+            with patch('sys.argv', ['prompt-times.py', '1', folder]), \
+                    patch('sys.stdin', io.StringIO(json.dumps(dict(hashes=[], tokens=tokens)))), \
+                    patch('subprocess.check_output', return_value=json.dumps(snapshot)):
+                result = history['main']()
+            self.assertEqual(result['marks'], {first: hashlib.sha256(b'first').hexdigest(),
+                                               reply: hashlib.sha256(b'reply').hexdigest()})
+
+    def test_missing_pane_returns_empty_object(self):
+        with patch('sys.stdin', io.StringIO('{"hashes":[],"tokens":{}}')), \
+                patch('subprocess.check_output', return_value='{"panes":[]}'):
+            self.assertEqual(history['main'](), {})
+
     def test_shared_ancestry_and_cycles(self):
         class Entries(dict):
             reads = 0

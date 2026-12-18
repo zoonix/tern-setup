@@ -154,19 +154,78 @@ def find_times(lines, wanted, cache=None):
     return result
 
 
+def session_key(lines):
+    header = json.loads(lines.readline(16384))
+    if header.get("type") == "title":
+        header = json.loads(lines.readline(16384))
+    sid = header["id"]
+    folder = Path(header["cwd"])
+    if header.get("type") != "session" or not isinstance(sid, str) or not sid or not folder.is_absolute():
+        raise ValueError("Invalid session header")
+    cwd = folder.resolve(strict=True)
+    if not cwd.is_dir():
+        raise ValueError("Invalid session folder")
+    # Match sessions.conversation without launching Git on each refresh.
+    root = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), cwd)
+    stat = os.fstat(lines.fileno())
+    identity = [str(root), lines.name, sid, str(cwd), stat.st_dev, stat.st_ino]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def local_time(stamp, today):
+    if stamp is None:
+        return None
+    utc = datetime.datetime.strptime(stamp, "%Y-%m-%d %H:%M UTC")
+    local = utc.replace(tzinfo=datetime.timezone.utc).astimezone()
+    day = local.date()
+    age = (today - day).days
+    label = "Today" if age == 0 else "Yesterday" if age == 1 else day.isoformat()
+    return dict(day=label, time=local.strftime("%H:%M"))
+
+
+def checkpoint_marks(path, tokens):
+    if not tokens:
+        return {}
+    import checkpoints
+
+    marks = {}
+    for role in set(tokens.values()):
+        if role not in ("user", "assistant"):
+            raise ValueError("Invalid checkpoint role")
+        for token, text in checkpoints.messages(path, role):
+            if tokens.get(token) == role:
+                marks[token] = hashlib.sha256(text.rstrip().encode()).hexdigest()
+                if len(marks) == len(tokens):
+                    return marks
+    return marks
+
+
 def main():
-    wanted = json.load(sys.stdin)
-    tern = shutil.which("tern") or "/Applications/Tern.app/Contents/MacOS/tern"
     try:
+        request = json.load(sys.stdin)
+        wanted, tokens = request["hashes"], request["tokens"]
+        if not isinstance(tokens, dict) and tokens != []:
+            return {}
+        if wanted == {}:  # Tern may encode an empty Luau table as an object.
+            wanted = []
+        if not isinstance(wanted, list) or not all(isinstance(item, str) for item in wanted):
+            return {}
+        tern = shutil.which("tern") or "/Applications/Tern.app/Contents/MacOS/tern"
         snapshot = json.loads(subprocess.check_output([tern, "inspect", "--json"], timeout=1.5))
         pane = next(p for p in snapshot["panes"] if p["pane"] == int(sys.argv[1]))
         path = Path(pane.get("omp_session_file") or "")
         if path.is_absolute() and path.suffix == ".jsonl" and path.is_file():
+            path = path.resolve(strict=True)
             with path.open("rb") as lines:
-                return find_times(lines, wanted, Path(sys.argv[2]) / "prompt-times.json")
-    except (OSError, ValueError, StopIteration, subprocess.SubprocessError):
+                session = session_key(lines)
+                times = find_times(lines, wanted, Path(sys.argv[2]) / "prompt-times.json")
+            today = datetime.date.today()
+            return dict(times=[local_time(stamp, today) for stamp in times], session=session,
+                        marks=checkpoint_marks(path, tokens))
+    except (OSError, ValueError, StopIteration, subprocess.SubprocessError, KeyError, IndexError,
+            TypeError, AttributeError, RuntimeError, OverflowError):
         pass
-    return []
+    return {}
 
 
 if __name__ == "__main__":

@@ -81,6 +81,7 @@ end
 local STATES = {
 	working = { "Working", "pending" }, waiting_input = { "Needs you", "warning" }, idle = { "Idle", "muted" },
 	later = { "Snoozed", "muted" },
+	failed = { "Failed", "error" },
 }
 
 -- The sidebar's bottom bar: the tab's omp session, whichever view shows.
@@ -124,9 +125,12 @@ end
 
 -- Keep reply previews in this window only. A pane can finish several turns.
 type Completion = {
-	id: number, pane: number, project: string, failed: boolean, preview: string?, unread: boolean, at: number, live: boolean,
+	id: number, pane: number, name: string, project: string, failed: boolean, preview: string?, expanded: boolean?,
+	unread: boolean, at: number, live: boolean,
 }
 local completions: { Completion } = {}
+local unread_only = false
+local PREVIEW = 120
 local serial = 0
 
 -- Native alerts belong to panes, but Inbox actions belong to individual turns.
@@ -181,6 +185,7 @@ local function notify(cx: Cx, pane: number, item: Completion?)
 end
 
 local working_since: { [number]: number } = {}
+local details: { [number]: boolean? } = {}
 local signal = ""
 local levels = { idle = "▁", working = "▆", waiting_input = "█", exited = "▂" }
 
@@ -242,6 +247,9 @@ function M.update_attention(cx: Cx, finished: AgentFinishedEvent?)
 		end
 	end
 	working_since = working
+	for pane in details do
+		if not cx.session:pane(pane) then details[pane] = nil end
+	end
 	local changed = count ~= M.waiting_count
 	M.waiting_count = count
 	if live then
@@ -257,8 +265,9 @@ function M.update_attention(cx: Cx, finished: AgentFinishedEvent?)
 		serial += 1
 		table.insert(completions, 1, {
 			id = serial, pane = finished.pane, at = tern.now(), failed = finished.result == "failed",
+			name = if completed and completed.state ~= "exited" then M.selected_name(cx, completed) else `Agent #{finished.pane}`,
 			project = Sidebar.clip(cwd:match("[^/]+/?$") or "Agent", 36),
-			preview = if type(message) == "string" then (Sidebar.clip(message, 240):gsub("%s+", " ")) else nil,
+			preview = if type(message) == "string" then (Sidebar.clip(message, 1200):gsub("%s+", " ")) else nil,
 			unread = cx.session:focused() ~= finished.pane, live = completed ~= nil and completed.state ~= "exited",
 		})
 		if completed and completed.state == "idle" then
@@ -276,7 +285,14 @@ function M.update_attention(cx: Cx, finished: AgentFinishedEvent?)
 	end
 end
 
-local priority = { waiting_input = 1, working = 2, idle = 3 }
+local priority = { failed = 0, waiting_input = 1, working = 2, idle = 3, later = 4 }
+
+local function status_of(agent: AgentBlock): string
+	if snoozed[agent.pane] then return "later" end
+	local item = latest[agent.pane]
+	if agent.state == "idle" and item and item.failed then return "failed" end
+	return agent.state
+end
 
 function M.live(cx: Cx, projects: { [number]: string }?): { AgentBlock }
 	local agents = {}
@@ -286,8 +302,7 @@ function M.live(cx: Cx, projects: { [number]: string }?): { AgentBlock }
 	if projects then Projects.local_roots(cx, agents, projects) end
 	table.sort(agents, function(a: AgentBlock, b: AgentBlock)
 		if projects and projects[a.pane] ~= projects[b.pane] then return projects[a.pane] < projects[b.pane] end
-		local left = if snoozed[a.pane] then 4 else priority[a.state]
-		local right = if snoozed[b.pane] then 4 else priority[b.state]
+		local left, right = priority[status_of(a)], priority[status_of(b)]
 		return if left == right then a.pane < b.pane else left < right
 	end)
 	return agents
@@ -318,8 +333,7 @@ function M.next_waiting(cx: Cx)
 	local first: number? = nil
 	local after_focus = false
 	for _, agent in M.live(cx) do
-		if agent.state ~= "waiting_input" then break end
-		if snoozed[agent.pane] then continue end
+		if status_of(agent) ~= "waiting_input" then continue end
 		first = first or agent.pane
 		if after_focus then M.focus(cx, agent.pane); return end
 		after_focus = agent.pane == focused
@@ -327,37 +341,44 @@ function M.next_waiting(cx: Cx)
 	if first then M.focus(cx, first) else cx:toast("info", "No agents need input.") end
 end
 
+local function clear_completion(cx: Cx, item: Completion, idle: { [number]: boolean })
+	if latest[item.pane] ~= item then return end
+	M.reset_alert(cx, item.pane)
+	if cx.session.clear_alert and idle[item.pane] then cx.session:clear_alert(item.pane) end
+end
+
 function M.inbox_action(cx: Cx, act: string)
 	if act == "inbox-toggle" then
 		M.inbox = not M.inbox
+	elseif act == "inbox-unread" then
+		unread_only = not unread_only
 	else
-		local action, id = act:match("^inbox%-(%a+)%-(%d+)$")
-		for index, item in completions do
-			if item.id ~= tonumber(id) then continue end
-			if (action == "dismiss" or action == "read") and latest[item.pane] == item then
-				M.reset_alert(cx, item.pane)
-				if cx.session.clear_alert then
-					for _, agent in cx.agents:list() do
-						if agent.pane == item.pane and agent.state == "idle" then
-							cx.session:clear_alert(item.pane)
-							break
-						end
-					end
-				end
-			end
-			if action == "dismiss" then
-				table.remove(completions, index)
-			elseif action == "read" then
-				item.unread = false
-			elseif action == "focus" then
-				if M.focus_live(cx, item.pane) then
-					item.unread = false
-					if latest[item.pane] == item then M.reset_alert(cx, item.pane) end
-				end
-			end
-			refresh_count()
-			break
+		local action, ids = act:match("^inbox%-(%a+)%-([%d%-]+)$")
+		if not ids then return end
+		-- Bulk buttons carry just the turn IDs visible when the user clicked.
+		local selected: { [number]: boolean } = {}
+		for id in ids:gmatch("%d+") do selected[tonumber(id) :: number] = true end
+		local idle: { [number]: boolean } = {}
+		if action == "dismiss" or action == "read" or action == "clear" then
+			for _, agent in cx.agents:list() do idle[agent.pane] = agent.state == "idle" end
 		end
+		for index = #completions, 1, -1 do
+			local item = completions[index]
+			if not selected[item.id] then continue end
+			if action == "dismiss" or (action == "clear" and not item.unread) then
+				clear_completion(cx, item, idle)
+				table.remove(completions, index)
+			elseif action == "read" and item.unread then
+				clear_completion(cx, item, idle)
+				item.unread = false
+			elseif action == "preview" then
+				item.expanded = not item.expanded
+			elseif action == "focus" and M.focus_live(cx, item.pane) then
+				item.unread = false
+				if latest[item.pane] == item then M.reset_alert(cx, item.pane) end
+			end
+		end
+		if action ~= "preview" then refresh_count() end
 	end
 	Sidebar.refresh(cx)
 end
@@ -372,7 +393,7 @@ function M.inbox_widget(): WidgetView
 		table.insert(actions, { id = "dismiss", label = "Dismiss" })
 		local result = if item.failed then "Failed" else "Done"
 		local status = if item.unread then "New · " .. result else result
-		table.insert(card, { id = tostring(item.id), text = `{status} · {item.project}`, actions = actions,
+		table.insert(card, { id = tostring(item.id), text = `{status} · {item.name}`, actions = actions,
 			tone = if item.failed then "error" else nil })
 		if item.preview and item.preview ~= "" then
 			table.insert(card, { text = Sidebar.clip(item.preview, 197), tone = "muted" })
@@ -398,29 +419,50 @@ local function inbox_view(agents: { AgentBlock }, only_changed: boolean?): Node?
 	if only_changed then
 		local inputs = {}
 		for _, item in completions do
-			table.insert(inputs, { id = item.id, unread = item.unread, live = live[item.pane] == true,
+			table.insert(inputs, { id = item.id, unread = item.unread, expanded = item.expanded, live = live[item.pane] == true,
 				minutes = math.floor((now - item.at) / 60000) })
 		end
-		if unchanged(inputs) then return nil end
+		if unchanged({ unreadOnly = unread_only, turns = inputs }) then return nil end
 	end
-	local children = { ui.node("row", { justify = "between", align = "center" }, {
+	local children = { ui.node("row", { justify = "between", align = "center", wrap = true }, {
 		ui.text(`Inbox ({M.unread} unread)`), Sidebar.button("Live agents", "inbox-toggle"),
 	}) }
-	if #completions == 0 then
+	local unread, read = {}, {}
+	for _, item in completions do
+		table.insert(if item.unread then unread else read, tostring(item.id))
+	end
+	local tools = { Sidebar.button("Unread only", "inbox-unread", { on = unread_only }) }
+	if #unread > 0 then table.insert(tools, Sidebar.button("Mark all read", "inbox-read-" .. table.concat(unread, "-"))) end
+	if #read > 0 and not unread_only then
+		table.insert(tools, Sidebar.button("Clear read", "inbox-clear-" .. table.concat(read, "-"), { variant = "quiet" }))
+	end
+	if #completions > 0 or unread_only then
+		table.insert(children, ui.node("row", { wrap = true, gap = "xs" }, tools))
+	end
+	if unread_only and #unread == 0 then
+		table.insert(children, ui.text("No unread turns. Turn off Unread only to see recent completions."))
+	elseif #completions == 0 then
 		table.insert(children, ui.text("Completed and failed turns will appear here."))
 	end
 	for _, item in completions do
+		if unread_only and not item.unread then continue end
 		local mins = math.floor((now - item.at) / 60000)
 		local age = if mins < 1 then "just now" elseif mins < 60 then `{mins}m ago` else `{math.floor(mins / 60)}h ago`
-		local target = `{item.project} · #{item.pane}`
-		table.insert(children, ui.rule(target))
+		local target = `{item.name} · pane {item.pane} · turn {item.id}`
+		table.insert(children, ui.rule(`{item.name} · {age}`))
 		local result = if item.failed then "Failed" else "Done"
-		table.insert(children, ui.row({
+		table.insert(children, ui.node("row", { wrap = true, gap = "xs" }, {
 			ui.badge(if item.unread then "New · " .. result else result, if item.failed then "error" else "success"),
-			ui.node("text", { text = age, tone = "muted" }),
+			ui.node("text", { text = `{item.project} · #{item.pane}`, tone = "muted" }),
 		}))
-		if item.preview and item.preview ~= "" then table.insert(children, ui.text(item.preview)) end
 		local actions = {}
+		if item.preview and item.preview ~= "" then
+			table.insert(children, ui.text(if item.expanded then item.preview else Sidebar.clip(item.preview, PREVIEW)))
+			if #item.preview > PREVIEW then
+				local label = if item.expanded then "Less" else "More"
+				table.insert(actions, Sidebar.button(label, "inbox-preview-" .. item.id, { aria = `{label} · {target}` }))
+			end
+		end
 		if live[item.pane] then
 			table.insert(actions, Sidebar.button("Focus", "inbox-focus-" .. item.id, { aria = "Focus " .. target }))
 		end
@@ -546,18 +588,37 @@ function M.snooze(cx: Cx, pane: number, token: string?)
 	cx:toast("info", "The waiting prompt changed. Choose again.")
 end
 
+local filter: string? = nil
+local folded: { [string]: boolean? } = {}
+
+function M.roster_action(cx: Cx, act: string)
+	local action, key = act:match("^roster%-(%a+)%-(.+)$")
+	if not key then return end
+	if action == "filter" and priority[key] then
+		filter = if filter == key then nil else key
+		Sidebar.offset = 0
+	elseif action == "group" then
+		folded[key] = if folded[key] then nil else true
+	elseif action == "activity" then
+		local pane = tonumber(key)
+		if not pane then return end
+		details[pane] = if details[pane] then nil else true
+	else return end
+	Sidebar.refresh(cx)
+end
+
 type Card = { name: string, label: string, queued: boolean, detail: string, duration: string, age: number? }
-local function activity(root: TspNode?): ({ Card }?, boolean)
+local function activity(root: TspNode?, expanded: boolean?): ({ Card }?, boolean, number)
 	local tray = by_role(root, "omp.tray")
-	if not tray or not tray.c or (tray.p and (tray.p.hidden or tray.p.quiet)) then return nil, false end
-	local cards: { Card } = {}
+	if not tray or not tray.c then return nil, false, 0 end
+	local cards: { Card }? = if expanded then {} else nil
 	local count = 0
 	for _, card in tray.c do
 		local props = card.p
-		if not props or props.role ~= "omp.tray.card" or (props.item ~= "agent" and props.item ~= "job")
+		if not props or props.hidden or props.quiet or props.role ~= "omp.tray.card" or (props.item ~= "agent" and props.item ~= "job")
 			or (props.status ~= "running" and props.status ~= "queued") then continue end
 		count += 1
-		if count > 4 then break end
+		if not cards or count > 4 then continue end
 		local job = props.item == "job"
 		local name = display_text(by_role(card, "omp.tray.name"), 56)
 		if name == "" and type(props.ref) == "string" then name = Sidebar.clip(props.ref, 56) end
@@ -569,7 +630,7 @@ local function activity(root: TspNode?): ({ Card }?, boolean)
 			duration = if age then "" else display_text(time, 20),
 			detail = display_text(by_role(card, if job then "omp.tray.stage" else "omp.tray.doing"), 100) })
 	end
-	return cards, count > 4 or tray.more ~= nil
+	return cards, count > 4 or tray.more ~= nil, count
 end
 
 local function draw_activity(children: { Node }, cards: { Card })
@@ -620,9 +681,14 @@ local function monitor_names(cx: Cx, agents: { AgentBlock }, tabs: { [number]: n
 	return names
 end
 
+function M.selected_name(cx: Cx, agent: AgentBlock): string
+	local names = monitor_names(cx, M.live(cx), {})
+	return names[agent.pane] or `OMP #{agent.pane}`
+end
+
 type AgentRow = {
 	pane: number, cwd: string, state: string, session: string, pose: string, label: string, name: string,
-	total: number, closed: number, cards: { Card }?, more: boolean, message: string,
+	total: number, closed: number, cards: { Card }?, more: boolean, activity: number, message: string,
 	task: string?, elapsed: string?, selected: boolean, project: string?, token: string?, minutes: number?,
 }
 
@@ -639,14 +705,15 @@ end
 -- Keep the same silhouette across status changes, tab renames and plugin reloads.
 local chassis = { "scout", "relay", "pilot", "rover", "spark" }
 
-local function monitor(rows: { AgentRow }): Node
+local filters = {
+	{ "failed", "FAULT", "FAULT" }, { "working", "RUN", "run" }, { "waiting_input", "WAIT", "wait" },
+	{ "later", "LATER", "wait" }, { "idle", "IDLE", "id" },
+}
+
+local function monitor(rows: { AgentRow }, counts: { [string]: number }): Node
 	local bots: {Node} = {}
-	local counts = { working = 0, waiting_input = 0, idle = 0, later = 0 }
-	local status = "ONLINE"
+	local status = if counts.failed > 0 then "FAULT" elseif counts.waiting_input > 0 then "INPUT" else "ONLINE"
 	for _, row in rows do
-		counts[row.state] += 1
-		if row.pose == "failed" then status = "FAULT"
-		elseif row.state == "waiting_input" and status ~= "FAULT" then status = "INPUT" end
 		if M.monitor_collapsed then continue end
 		local state = if row.pose == "done" then "Completed" elseif row.pose == "failed" then "Failed" else STATES[row.state][1]
 		if row.selected then state ..= " · selected" end
@@ -677,29 +744,61 @@ local function monitor(rows: { AgentRow }): Node
 	local toggle = Sidebar.button((if M.monitor_collapsed then "▸ " else "▾ ") .. status, "toggle-monitor", {
 		role = "omp-monitor-" .. status, variant = "quiet", title = title, aria = title .. " · " .. status,
 	})
-	if M.monitor_collapsed then return toggle end
-	return ui.node("col", { role = "omp-monitor", gap = "sm" }, {
-		ui.node("row", { wrap = true, justify = "between", align = "center" }, {
+	local controls = {}
+	if M.monitor_collapsed then table.insert(controls, toggle) end
+	for _, spec in filters do
+		local key, label, role = spec[1], spec[2], spec[3]
+		local count = counts[key]
+		if count == 0 and filter ~= key and (key == "failed" or key == "later") then continue end
+		local hint = if filter == key then "Show all agents" else `Filter agents: {STATES[key][1]}`
+		local caption = `{count} {label}` .. (if filter == key then " ×" else "")
+		table.insert(controls, Sidebar.button(caption, "roster-filter-" .. key, {
+			role = "omp-monitor-" .. role, variant = "quiet", on = filter == key, disabled = count == 0 and filter ~= key,
+			aria = `{count} {label} · {hint}`, title = hint,
+		}))
+	end
+	local children = {}
+	if not M.monitor_collapsed then
+		table.insert(children, ui.node("row", { wrap = true, justify = "between", align = "center" }, {
 			toggle, ui.node("text", { role = "omp-monitor-wave", text = signal, title = "Recent agent state changes" }),
-		}),
-		ui.node("row", { wrap = true, role = "omp-monitor-grid" }, bots),
-		ui.node("row", { wrap = true, justify = "between" }, {
-			ui.node("text", { role = "omp-monitor-run", text = `{counts.working} RUN` }),
-			ui.node("text", { role = "omp-monitor-wait", text = `{counts.waiting_input} WAIT` ..
-				(if counts.later > 0 then ` · {counts.later} LATER` else "") }),
-			ui.node("text", { role = "omp-monitor-id", text = `{counts.idle} IDLE` }),
-		}),
-	})
+		}))
+		if #bots > 0 then table.insert(children, ui.node("row", { wrap = true, role = "omp-monitor-grid" }, bots)) end
+	end
+	table.insert(children, ui.node("row", { wrap = true, justify = "between", gap = "xs" }, controls))
+	return ui.node("col", { role = "omp-monitor", gap = "sm" }, children)
 end
 
 function M.view(cx: Cx, only_changed: boolean?): Node?
+	-- A changed question must rejoin the queue even outside the current page or filter.
+	for pane, item in snoozed do
+		if cx.session:pane(pane) and pending_question(cx, pane, dock(cx, pane)) ~= item.question then
+			clear_snooze(pane)
+			M.update_attention(cx)
+			notify(cx, pane, nil)
+		end
+	end
 	local projects: { [number]: string }? = if M.group_projects and not M.inbox then {} else nil
 	local agents = M.live(cx, projects)
 	if M.inbox then return inbox_view(agents, only_changed) end
 	local focused = cx.session:focused()
 	local current = if focused then cx.session:tab_of(focused) else nil
 	local selected = (current and M.preferred[current]) or focused
-	Sidebar.clamp_page(#agents)
+	local totalAgents = #agents
+	local counts = { failed = 0, working = 0, waiting_input = 0, idle = 0, later = 0 }
+	local groups: { [string]: number } = {}
+	local tabs: { [number]: number? } = {}
+	local names = if totalAgents > 0 then monitor_names(cx, agents, tabs) else {}
+	local matched = 0
+	for _, agent in agents do
+		local status = status_of(agent)
+		counts[status] += 1
+		if filter and filter ~= status then continue end
+		matched += 1
+		agents[matched] = agent
+		local group = if projects then projects[agent.pane] else status
+		groups[group] = (groups[group] or 0) + 1
+	end
+	Sidebar.clamp_page(matched)
 	local sessions: { [number]: string } = {}
 	if #agents > 0 then
 		for _, session in cx.session:sessions() do
@@ -707,9 +806,7 @@ function M.view(cx: Cx, only_changed: boolean?): Node?
 		end
 	end
 	local rows: { AgentRow } = {}
-	local last = math.min(#agents, Sidebar.offset + Sidebar.PAGE)
-	local tabs: { [number]: number? } = {}
-	local names = if #agents > 0 then monitor_names(cx, agents, tabs) else {}
+	local last = math.min(matched, Sidebar.offset + Sidebar.PAGE)
 	for i = Sidebar.offset + 1, last do
 		local agent = agents[i]
 		local tab = tabs[agent.pane]
@@ -735,72 +832,92 @@ function M.view(cx: Cx, only_changed: boolean?): Node?
 		local token: string? = nil
 		local later: Snooze? = snoozed[agent.pane]
 		if agent.state == "waiting_input" then
-			local question = pending_question(cx, agent.pane, root)
-			if later and later.question ~= question then
-				clear_snooze(agent.pane)
-				later = nil
-				M.update_attention(cx)
-				notify(cx, agent.pane, nil)
-			end
+			local question = if later then later.question else pending_question(cx, agent.pane, root)
 			token = question_token(agent.pane, question)
 			message = if question ~= "" then question else "Focus this agent to respond."
 		end
-		local cards, more = activity(root)
+		local cards, more, count = activity(root, details[agent.pane])
+		if count == 0 then details[agent.pane] = nil end
 		local item = latest[agent.pane]
 		local pose = if agent.state == "idle" and item then (if item.failed then "failed" else "done") else agent.state
 		local animated = not M.monitor_collapsed and agent.state == "working"
 		if animated then pose = Motion.activity(cx, agent.pane, root, task) or pose end
 		if later then pose = "later" end
-		local row: AgentRow = { pane = agent.pane, cwd = agent.cwd, state = if later then "later" else agent.state, session = session,
+		local row: AgentRow = { pane = agent.pane, cwd = agent.cwd, state = status_of(agent), session = session,
 			selected = selected == agent.pane, project = if projects then projects[agent.pane] else nil,
 			token = token, minutes = if later then math.max(1, math.ceil((later.until_ms - tern.now()) / 60000)) else nil,
 			pose = pose, label = label, name = names[agent.pane],
-			total = total, closed = closed, cards = cards, more = more,
-			task = task, elapsed = if animated then working_time(agent.pane) else nil,
+			total = total, closed = closed, cards = cards, more = more, activity = count,
+			task = task, elapsed = if agent.state == "working" then working_time(agent.pane) else nil,
 			message = if type(message) == "string" then (Sidebar.clip(message, 180):gsub("%s+", " ")) else "" }
 		table.insert(rows, row)
 	end
-	if only_changed and unchanged({ count = #agents, offset = Sidebar.offset, rows = rows,
+	if only_changed and unchanged({ counts = counts, groups = groups, filter = filter, folded = folded, offset = Sidebar.offset, rows = rows,
 		grouped = M.group_projects, collapsed = M.monitor_collapsed, signal = if M.monitor_collapsed then nil else signal }) then return nil end
 	local children = { ui.node("row", { justify = "between", align = "center", wrap = true }, {
-		ui.text(`Agents ({#agents})`),
+		ui.text(if filter then `Agents ({matched}/{totalAgents})` else `Agents ({totalAgents})`),
 		Sidebar.button(if M.unread > 0 then `Inbox ({M.unread})` else "Inbox", "inbox-toggle"),
 		Sidebar.button("By project", "group-projects", { on = M.group_projects, title = "Group agents by project" }),
 		Sidebar.button("New agent", "new-agent", { icon = "plus" }),
 	}) }
-	if #agents == 0 then table.insert(children, ui.text("No active agents in this window."))
-	else table.insert(children, monitor(rows)) end
-	for i, row in rows do
-		local state = STATES[row.state]
-		if row.project then
-			if i == 1 or rows[i - 1].project ~= row.project then
-				table.insert(children, ui.rule(Sidebar.clip(row.project, 96)))
-			end
-		elseif i == 1 or rows[i - 1].state ~= row.state then
-			table.insert(children, ui.rule(if row.state == "waiting_input" then "Needs attention" else state[1]))
-		end
-		local details = `{Sidebar.clip(row.session, 48)} · {Sidebar.clip(row.label, 64)} · pane {row.pane}\n{Sidebar.clip(row.cwd, 240)}`
-		local focus = `Focus {row.name} · {details}`
-		local controls = { ui.node("text", { text = if row.project then `{row.name} · {state[1]}` else row.name,
-			tone = state[2], title = details }) }
-		if row.token then
-			local label = if row.minutes then `Resume · {row.minutes}m` else "Later · 10m"
-			table.insert(controls, Sidebar.button(label, `snooze-{row.pane}={row.token}`, { aria = `{label} · pane {row.pane}` }))
-		end
-		table.insert(controls, Sidebar.button("Focus", "agent-focus-" .. row.pane, { title = focus, aria = focus }))
-		table.insert(children, ui.node("row", { justify = "between", align = "center", wrap = true }, controls))
-		if row.state == "waiting_input" then
-			table.insert(children, ui.node("text", { text = row.message, tone = "warning" }))
-		elseif row.message ~= "" then
-			table.insert(children, ui.text(row.message))
-		end
-		if M.monitor_collapsed and row.total > 0 then
-			table.insert(children, ui.progress(row.closed / row.total, `{row.closed}/{row.total}`))
-		end
-		if row.cards then draw_activity(children, row.cards) end
-		if row.more then table.insert(children, ui.text("More work in OMP · Focus to view")) end
+	if totalAgents == 0 then
+		table.insert(children, ui.node("empty", { icon = "app-omp", title = "Choose New agent to start a session in this tab." }))
+		return ui.col(children)
 	end
-	Sidebar.pagination(children, #agents)
+	table.insert(children, monitor(rows, counts))
+	if matched == 0 then table.insert(children, ui.text("No matching agents. Click the active count to show all.")) end
+	local previous: string? = nil
+	local hidden = false
+	for _, row in rows do
+		local state = STATES[row.state]
+		local group = row.project or row.state
+		if previous ~= group then
+			previous = group
+			local key = if row.project then tern.sha256(group) else group
+			hidden = folded[key] == true
+			local label = if row.project then Sidebar.clip(group, 72) elseif row.state == "waiting_input" then "Needs attention" else state[1]
+			local hint = (if hidden then "Expand " else "Collapse ") .. (if row.project then Sidebar.clip(group, 240) else label)
+			table.insert(children, Sidebar.button(`{if hidden then "▸" else "▾"} {label} ({groups[group]})`, "roster-group-" .. key,
+				{ variant = "quiet", aria = hint, title = hint }))
+		end
+		if hidden then continue end
+		local info = `{Sidebar.clip(row.session, 48)} · {Sidebar.clip(row.label, 64)} · pane {row.pane}\n{Sidebar.clip(row.cwd, 240)}`
+		local label = if row.state == "waiting_input" then "Respond" else "Focus"
+		local focus = `{label} · {row.name} · {info}`
+		local name = if row.project then `{row.name} · {state[1]}` else row.name
+		local controls = { ui.node("text", { text = name, tone = state[2], title = info }) }
+		if row.selected then table.insert(controls, ui.badge("Selected", "info")) end
+		if row.token then
+			local later = if row.minutes then `Resume · {row.minutes}m` else "Later · 10m"
+			table.insert(controls, Sidebar.button(later, `snooze-{row.pane}={row.token}`, { aria = `{later} · pane {row.pane}` }))
+		end
+		table.insert(controls, Sidebar.button(label, "agent-focus-" .. row.pane, { title = focus, aria = focus }))
+		local card = { ui.node("row", { justify = "between", align = "center", wrap = true, gap = "xs" }, controls) }
+		local meta = Sidebar.clip(row.label, 36)
+		if row.elapsed then meta ..= ` · {row.elapsed} observed` end
+		if row.total > 0 then meta ..= ` · {row.closed}/{row.total} tasks` end
+		table.insert(card, ui.node("text", { text = meta, tone = "muted", title = info }))
+		if row.state == "waiting_input" or row.state == "failed" then
+			table.insert(card, ui.node("text", { text = if row.message == "" then "Turn failed. Focus to inspect." else row.message, tone = state[2] }))
+		elseif row.message ~= "" then
+			table.insert(card, ui.text(if row.state == "idle" then Sidebar.clip(row.message, 84) else row.message))
+		end
+		if M.monitor_collapsed and row.total > 0 then table.insert(card, ui.progress(row.closed / row.total, "")) end
+		if row.activity > 0 then
+			local summary = `{if row.cards then "▾" else "▸"} Activity ({row.activity})`
+			table.insert(card, Sidebar.button(summary, `roster-activity-{row.pane}`, {
+				variant = "quiet", aria = `{summary} · {row.name} · pane {row.pane}`, title = "Running and queued subagents and jobs",
+			}))
+			if row.cards then
+				draw_activity(card, row.cards)
+				if row.more then table.insert(card, ui.text("More work in OMP · Focus to view")) end
+			end
+		end
+		local role = if row.selected then "omp-agent-selected" elseif row.state == "failed" then "omp-agent-failed"
+			elseif row.state == "waiting_input" then "omp-agent-waiting" else "omp-agent-card"
+		table.insert(children, ui.node("col", { role = role, gap = "xs" }, card))
+	end
+	Sidebar.pagination(children, matched)
 	return ui.col(children)
 end
 

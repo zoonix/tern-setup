@@ -46,11 +46,35 @@ function M.check(review: Review, key: string, digest: string?): boolean
 	return changed
 end
 
-function M.lines(patch: string): { PickItem }
+-- Prefer whole lines. Split exceptionally long lines only at a UTF-8 boundary.
+function M.pages(patch: string): { number }
+	local starts = { 1 }
+	local first, lines = 1, 0
+	local function split(pos: number)
+		table.insert(starts, pos)
+		first, lines = pos, 0
+	end
+	local pos = 1
+	while pos <= #patch do
+		local last = patch:find("\n", pos, true) or #patch
+		if pos > first and (last - first >= 20000 or lines >= 300) then split(pos) end
+		while last - first >= 20000 do
+			split(utf8.offset(patch, 0, first + 20000) :: number)
+		end
+		lines += 1
+		pos = last + 1
+	end
+	return starts
+end
+
+function M.lines(patch: string, first: number, last: number): { PickItem }
 	local items: { PickItem } = {}
 	local old, new = 0, 0
 	local hunk = false
-	for line in Sidebar.clip(patch, 20000):gmatch("[^\n]+") do
+	for pos, raw in patch:gmatch("()([^\n]+)") do
+		local line = raw :: string
+		local start = tonumber(pos) :: number
+		if start > last then break end
 		local left, right = line:match("^@@ %-(%d+),?%d* %+(%d+),?%d* @@")
 		if left and right then
 			old, new = tonumber(left) :: number, tonumber(right) :: number
@@ -58,8 +82,11 @@ function M.lines(patch: string): { PickItem }
 		elseif hunk then
 			local sign = line:sub(1, 1)
 			if sign ~= "-" and sign ~= "+" and sign ~= " " then continue end
-			local anchor = if sign == "-" then `old {old}` else `new {new}`
-			table.insert(items, { label = anchor .. " · " .. Sidebar.clip(line, 100), anchor = anchor })
+			if start + #line > first then
+				local anchor = if sign == "-" then `old {old}` else `new {new}`
+				local part = if start < first then line:sub(first - start + 1) else line
+				table.insert(items, { label = anchor .. " · " .. Sidebar.clip(part, 100), anchor = anchor })
+			end
 			if sign ~= "+" then old += 1 end
 			if sign ~= "-" then new += 1 end
 		end
@@ -72,8 +99,7 @@ local function scope(note: Comment): string
 end
 
 function M.feedback(review: Review): Node
-	local count = #review.comments
-	local children = { ui.rule(`Feedback ({count})`) }
+	local children: { Node } = {}
 	local stale = false
 	for i, note in review.comments do
 		local target = Sidebar.clip(note.patch.row.path, 100) .. " · " .. scope(note)

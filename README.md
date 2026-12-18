@@ -55,7 +55,9 @@ Tern persists the sidebar canvas and shares it with clients viewing the same ses
 
 ### Agents
 
-Open **Agents** or run **Show agent control center** to see live sessions in this window grouped by **Needs attention**, **Working** and **Idle**. Each card uses the robot’s name and shows the current task or latest message. Hover over the name or **Focus** for the session, model or command, pane ID and folder. **Focus** jumps to the pane. **New agent** opens Tern’s configured agent in the current tab.
+Open **Agents** or run **Show agent control center** to see live sessions in this window. Unacknowledged **Failed** turns come first, followed by **Needs attention**, **Working**, **Idle** and **Snoozed**. Focus a failed agent or mark its latest turn read to return it to Idle. Click a group heading to collapse or expand its cards.
+
+The selected card is highlighted. Each card shows the robot’s name, model or command, current task or latest message, and available checklist counts and observed working time. Hover over the name for session and pane details. **Focus** and **Respond** jump to the pane without sending an answer or approving a request. **New agent** opens Tern’s configured agent in the current tab.
 
 **By project** groups the list by local Git checkout, including agents in subfolders. Worktrees stay separate. Outside Git the folder is the group, and remote folders are grouped by host and path without a local lookup. Within each project, agents needing attention come first. Turn **By project** off to return to status groups. Tern remembers this choice.
 
@@ -78,15 +80,19 @@ To name a robot, rename its tab in Tern. Otherwise it uses the agent’s folder 
 | Mint, hopping twice | Turn completed |
 | Red, glitching | Turn failed |
 
-The robots and **RUN**, **WAIT**, **LATER** and **IDLE** counts cover the current page. Working robots use OMP’s compaction indicator or a running tool from the latest message. If neither identifies the activity, they use the active checklist item as a hint. Completed and failed turns can stay visible on idle robots until acknowledged. The graph shows the last 16 agent state changes across the window, not CPU usage. The CRT effect requires Tern 0.9.59 or later.
+Click a **RUN**, **WAIT**, **FAULT**, **LATER** or **IDLE** count to filter robots and cards. Click the same count again to clear the filter. Counts cover the whole window, even when the list spans several pages. Robots represent the current page.
 
-Click the status label to collapse or expand the monitor. When collapsed, checklist progress moves to the agent cards. **FAULT** takes priority over **INPUT** when the page shows both a failure and an agent waiting for input. Otherwise the label reads **ONLINE** when neither needs attention. Tern remembers the collapse setting locally.
+Working robots use OMP’s compaction indicator or a running tool from the latest message. If neither identifies the activity, they use the active checklist item as a hint. Completed and failed turns can stay visible on idle robots until acknowledged. The graph shows the last 16 agent state changes across the window, not CPU usage. The CRT effect requires Tern 0.9.59 or later.
+
+Click the status label to collapse or expand the monitor. Counts stay visible and checklist bars move to the cards. **FAULT** takes priority over **INPUT** across the window. The label reads **ONLINE** when neither needs attention. Tern remembers the monitor’s collapse setting locally.
 
 #### Activity and inbox
 
-Below each session, Agents shows up to four running or queued subagents and background jobs from OMP’s live tray, including elapsed time and the current activity when available. **Focus** opens the parent pane for the full tray. Finished work drops off the list. The sidebar doesn’t read job output or scan session files for activity.
+Expand **Activity** on a card to see up to four running or queued subagents and background jobs from OMP’s live tray, including elapsed time and the current activity when available. **Focus** opens the parent pane for the full tray. Finished work drops off the list. The sidebar doesn’t read job output or scan session files for activity.
 
-**Inbox** keeps the latest 20 completed or failed turns, newest first. Each entry shows the project, pane, elapsed time and a short reply preview when available. Turns that finish outside the focused pane are unread. **Focus** opens a live agent and marks the turn read. **Mark read** keeps the preview; **Dismiss** removes it. Closing an agent leaves its previews available until you reload the plugin or close the window.
+**Inbox** keeps the latest 20 completed or failed turns, newest first. Each entry shows the agent’s name at completion, age, project, pane and a short reply preview when available. **More** expands the preview. Turns that finish outside the focused pane are unread. **Focus** opens a live agent and marks the turn read. **Mark read** keeps the preview; **Dismiss** removes it. Closing an agent leaves its previews available until you reload the plugin or close the window.
+
+Use **Unread only** to filter the list. **Mark all read** keeps the previews. **Clear read** removes only read entries from the inbox, not the original conversations. Neither bulk action affects turns arriving after you click.
 
 On Tern 0.9.58 or later, **Configure OMP agent notifications** sets background notifications for this window. Choose **Needs input and failures** (default), **Also notify on success**, or **Off**. The sidebar skips categories already enabled in **Settings → Agents → Notifications**. Those Tern alerts work independently, even with the sidebar setting off.
 
@@ -94,15 +100,17 @@ Sidebar notifications show the event and pane number, never the prompt or reply.
 
 ### History
 
-History shows recent prompts, the last completed reply and available timestamps in UTC. On Tern 0.9.57 and later, relative links and images in Markdown replies resolve from the selected agent’s current working directory. Reply previews don’t offer to run shell code blocks. **Search** matches literal text in the latest 1,000 prompts and replies, newest first. Search again to update results or use **Clear** to return to recent activity.
+History shows ten turns at a time, newest first. The latest completed reply starts open. Use **Show reply** or **Hide reply** on individual turns, and **Older turns** or **Newer turns** to browse up to 1,000 messages. When local journal timestamps are available, History groups prompts by local date and shows local time. Markdown links and images in replies resolve from the conversation’s working directory. Code blocks don’t offer to run shell commands.
+
+**Search** → **Current** matches literal text in the latest 1,000 messages. **Prompts only** skips replies. Open a highlighted result to read the full message and switch between prompt and reply. **Back** returns to the same results page. Search again to refresh the results or use **Clear** to return to the timeline.
 
 **Sessions** lists saved local conversations even when OMP isn’t running. Pinned conversations appear first, then recent ones, newest first in each group. Use **Manage pins…**, **Rename conversation…** or **Edit tags…** at the bottom of the picker, then choose a conversation. Clear a name or tag list to reset it. Pins, names and tags stay in local plugin storage per project. They don’t change OMP journals. Moving or replacing a journal can break the association.
 
 Type to filter names, tags, titles, opening prompt excerpts and project subfolders. Excerpts come from the first 64 KiB after each journal header. The picker follows the selected OMP session, or the workspace terminal if none is selected. It includes subfolders of the same Git root, not nested repositories or other worktrees. Outside Git, it matches the exact folder.
 
-Open **More** for **Search saved** and **Checkpoints** in a local project. When the selected OMP session is idle, **More** also offers **Hand off** and **Fork**.
+**Search** → **Project** scans saved local prompts and replies for literal text, ignoring case. Without a live session, **Search** opens project search directly. The picker shows the first match in each of the 100 most recently updated matching conversations. Choose a result to read the exchange, then **Back** for the results or **Open session** to focus or resume it. Search skips tool output and hidden reasoning and keeps no search index.
 
-**Search saved** scans prompts and replies across those journals for literal text, ignoring case. It shows the first match in each of the 100 most recently updated matching conversations. It skips tool output and hidden reasoning and keeps no search index.
+**Checkpoints** opens the project’s bookmarks directly. **Bookmarked** identifies matching messages in the current saved journal. **More** offers **Hand off** and **Fork** when the selected OMP session is idle.
 
 **Fork** sends `/fork pane` to the selected idle OMP session with an empty draft. To branch from a journal instead, choose **Fork saved conversation…** in the picker. This opens `omp --fork` in a right split, even if the original session is open. Both require an OMP version with native forks.
 
@@ -116,29 +124,35 @@ Choose a conversation to focus its live pane or resume it in a new tab in its or
 
 Hover over a message to read or copy the full text or save it as a quoted Scratch note. **Reuse** puts a prompt into an empty OMP draft without sending it.
 
-While History is visible, it checks the latest eight messages for idle conversation switches such as `/new` and `/resume`. Changes reset search and expanded messages. Tern doesn’t expose a conversation ID, so conversations with identical recent messages can look the same. History omits timestamps when multiple journal branches match.
+History checks the latest eight messages for idle conversation switches such as `/new` and `/resume`. It keeps the reader and search results open when it can verify that new messages were appended. Replaced or unrecognized history resets the view. Tern doesn’t expose a conversation ID, so conversations with identical recent messages can look the same. History omits timestamps when multiple journal branches match.
 
 ### Todo
 
-Todo shows the selected agent’s live checklist and progress. **Add** appends an item. Click the box beside an open item to mark it done. Both actions run OMP’s `/todo` command, so send or clear any draft first. Complete tasks with ambiguous labels or surrounding whitespace directly in OMP.
+Todo follows the selected OMP session. Click the agent name to switch sessions. If OMP hides the checklist, **Show plan** runs `/todo expand`. The progress bar counts completed tasks out of all tasks still in the plan. Dropped tasks are shown separately. **Jump to task** clears filters and opens the page containing the current task.
+
+Use **All**, **Open** or **Done** and **Search** to filter by task or phase. Finished phases start collapsed in All. Toggle a phase with its arrow, or expand or collapse all phases. **Copy plan** copies the full checklist as Markdown, regardless of filters. Open **…** beside a task to read or copy its full text.
+
+**Add task** appends an item. Check an open task to mark it done. Under **…**, **Start** changes the active task and **Drop** asks for confirmation before abandoning it. These actions run OMP’s `/todo` commands, so send or clear any draft first. Update ambiguous or whitespace-padded labels directly in OMP. If a change can’t be confirmed, check the live plan before retrying.
 
 ### Changes
 
-Each section shows its own count. File status uses Git initials such as **M** for modified, **A** for added and **D** for deleted. **?** marks untracked files and **!** marks conflicts. Hover over the indicator for the full status.
+The summary counts distinct files and shows additions, deletions and review progress for the current turn filter. A partially staged file counts once but has two patches to review. **Refresh** updates Git status. **Search** filters paths, including old names after a rename. **Unreviewed** hides marked patches. Click a section heading to collapse or expand it. These controls don’t change the summary.
 
-**PR & worktrees** shows the current checkout first, then up to four other worktrees. On a branch, it asks `gh` for the associated pull request, review decision, check results and unresolved threads. The panel refreshes about once a minute while visible. Use **Refresh** for an immediate update or **Open PR** for the full discussion. Switching branches or commits clears the panel. Local worktrees remain visible if GitHub is unavailable.
+File status uses Git initials such as **M** for modified, **A** for added and **D** for deleted. **?** marks untracked files and **!** marks conflicts. Hover over the indicator for the full status.
+
+**PR & worktrees** shows the current checkout first, then up to four other worktrees. On a branch, it asks `gh` for the associated pull request, review decision, check results and unresolved threads. Collapse the panel to keep the last PR number and check status visible. Expand it to refresh. The panel refreshes about once a minute while open. Use **Refresh** for an immediate update or **Open PR** for the full discussion. Switching branches or commits clears the panel. Local worktrees remain visible if GitHub is unavailable.
 
 Worktrees with live local agents have a shortcut to focus the matching pane. If several agents share a checkout, choose one from the picker. The sidebar checks the agent’s Git root again before moving focus.
 
 **Draft fix** rechecks the PR and puts failed checks and unresolved feedback into an empty OMP composer for the same checkout and branch. Partial GitHub results disable drafting. The sidebar reads at most 100 checks, latest reviews and threads each.
 
-Open a filename in the editor or click **Diff** for an inline preview. **Hide** closes the preview. A partially staged file has separate staged and working-tree entries. **Copy patch** copies the full returned patch even when the preview is shortened. If a refresh replaces the row or preview before your click arrives, select it again. **Open Git** opens Tern’s Git block.
+Click a filename to open it or **Diff** for an inline preview. **Previous file** and **Next file** move through expanded sections in the filtered list. Large patches have separate **Previous** and **Next** page controls. **Comment** lists lines on the current page. **Copy patch** copies the entire returned patch. **Hide** closes the preview. If a refresh replaces the row or preview before your click arrives, select it again. **Open Git** opens Tern’s Git block.
 
-**Ask OMP** immediately sends a read-only review request for the file’s full staged or unstaged changes and focuses the agent. Choose an idle OMP session in the same local project with an empty prompt.
+**Ask OMP** shows the selected OMP pane and whether you’re reviewing staged or working-tree changes. Choose **Draft review** to fill the composer or **Send review** to request a read-only review of the full comparison. Both recheck the patch and require an idle OMP session in the same local project with an empty prompt.
 
 **Mark reviewed** tracks that exact patch in this window. Staged and working-tree marks are independent. A changed or removed patch loses its mark when refreshed.
 
-**Comment** opens a searchable list of lines in the preview. Deleted lines use the old line number; additions and context use the new one. Collect up to 12 comments across files in the same repository. **Draft feedback** pastes them into the selected OMP composer without sending. **Send feedback** immediately asks for a read-only response. Both check the patches again and clear the batch after pasting. Remove outdated comments and reselect the lines before sending. Marks and unsent comments disappear when you reload the plugin or close the window.
+**Comment** opens a searchable list of lines in the preview. Deleted lines use the old line number; additions and context use the new one. Collect up to 12 comments across files in the same repository. Collapse **Feedback** to keep reviewing without losing comments. **Draft feedback** pastes them into the selected OMP composer without sending. **Send feedback** immediately asks for a read-only response. Both check the patches again and clear the batch after pasting. Remove outdated comments and reselect the lines before sending. Marks and unsent comments disappear when you reload the plugin or close the window.
 
 When a local agent starts working, the sidebar records fingerprints of dirty files in memory. For dirty submodules, it includes the checked-out commit, not the contents of individual files inside the submodule. For the selected agent’s latest turn in the same repository, choose:
 
@@ -152,13 +166,13 @@ A file edited both before and during a turn appears in both filters. Files that 
 
 ### Servers
 
-Running servers and favorite scripts come first. **Run configurations** and **Workspace** start collapsed.
+Running servers and favorite scripts come first. **Run configurations** and **Workspace** start collapsed. **Scripts** also starts collapsed while a server is running. Search or edit the workspace selection to expand it.
 
 Expand **Run configurations** and click **Add**. Enter a name and an executable (for example `npm`), then set **Arguments** (`run dev`), **Working directory** (`apps/web`, relative to the project root) or **Environment** (`PORT=3000 TITLE="My app"`). Quote spaces in arguments and values. **Save configuration** stores the settings locally for this project. Environment values are plain text, so don’t put secrets here. Click **Run** to launch it in a new terminal tab.
 
-**Open** and **Preview** use the listener’s IPv4 or IPv6 address. For wildcard binds they use `127.0.0.1` or `[::1]`. **Open** uses your browser. **Preview** opens a browser split beside the workspace and reuses it for other ports in the same tab and project. If you move it to another tab, close it or navigate away, Preview opens a fresh split.
+**Open** uses your browser. **Preview** opens a browser split beside the workspace and reuses it for other ports in the same tab and project. **× Close Preview** closes that split without stopping the server. If you move it to another tab or navigate away, the sidebar leaves it alone. Both Open and Preview use the listener’s address, substituting `127.0.0.1` or `[::1]` for wildcard binds.
 
-**Workspace** identifies managed listeners. **OMP** means a listener’s process ancestry leads to OMP. Detached servers and slow terminal lookups may leave a listener without a label. **Stop** rechecks the listener before sending `SIGTERM`. Listeners refresh every five seconds while Servers is open. Scripts refresh every 30 seconds. Use **Refresh** after editing a manifest. A broken manifest produces a warning without hiding other packages or running servers.
+**Workspace** identifies managed listeners. **OMP** means a listener’s process ancestry leads to OMP. Detached servers and slow terminal lookups may leave a listener without a label. **Stop** asks for confirmation and rechecks the listener before sending `SIGTERM`. Listeners refresh every five seconds while Servers is open. Scripts refresh every 30 seconds. Use **Refresh** after editing a manifest. A broken manifest produces a warning without hiding other packages or running servers.
 
 To run a single script, use **Search**, expand its package and click **Start**. **Pin** moves the script to Favorites. To launch several services:
 
@@ -168,7 +182,7 @@ To run a single script, use **Search**, expand its package and click **Start**. 
 
 Pins and workspace selections are saved separately per project. If the project, selected scripts or their order changes before a click reaches the sidebar, review the selection and click **Start workspace** again. Nothing starts automatically. Only run scripts from projects you trust.
 
-**Server terminals** shows startup errors and exit codes. **Logs** previews recent output. **Show** moves the terminal into a bottom split. **Hide** returns it to a background tab without parking it or stopping the server. **Restart** reruns the command. After you focus a managed terminal or reload the plugin, starting again uses a fresh tab and leaves the old shell alone.
+Managed terminals appear on their listener’s card, or under **Server terminals** before they start listening and after they exit. **Logs** previews recent output. **Show** moves the terminal into a bottom split. Click **× Hide** on the card to return it to a background tab without stopping the server. **Restart** reruns the command. After you focus a managed terminal or reload the plugin, starting again uses a fresh tab and leaves the old shell alone.
 
 Scripts come from `composer.json`, `package.json` and packages declared in `workspaces` (an array or a `packages` object) or `pnpm-workspace.yaml`. Directory globs include `apps/*`, `packages/**` and `!**/test/**`. Discovery skips symlinked directories and `node_modules`. An explicit `packageManager` takes precedence over lockfiles. Packages inherit the project’s npm, pnpm, Yarn or Bun selection unless they specify their own.
 
@@ -180,11 +194,13 @@ To open a different Markdown file as a board, use **Open board…** or choose a 
 
 ### Scratch
 
-Scratch previews your project notepad as Markdown without splitting the workspace. The preview fills the space below the toolbar, which stays visible as you scroll. **Add note** appends a separate paragraph and scrolls to it. For long pads the preview shows the end of the document. **Edit** opens the full note in a floating editor or focuses an existing editor. The preview checks for edits every second while editing in the Scratch float and every five seconds otherwise. It never offers to run code blocks. **Archived** opens an existing archive. To move a task to a board, copy it manually. Nothing copies private notes into the checkout.
+Scratch previews your project notepad as Markdown without splitting the workspace. **Add note** appends a paragraph. **Add task** appends an unchecked Markdown item. The preview scrolls to the new entry. **Search** finds matching lines throughout the note, including older text outside the preview. **Clear** returns to the note.
+
+**Edit** opens the full note in a floating editor or focuses an existing editor. **Done** saves and closes the float Scratch opened. The header shows save status. The preview checks for edits every second while editing in the Scratch float and every five seconds otherwise. It never offers to run code blocks. **More → Archived** opens an existing archive. To move a task to a board, copy it manually. Nothing copies private notes into the checkout.
 
 Click a Markdown checkbox (`- [ ]` or `- [x]`) to check or uncheck it. Scratch saves the change without sending anything to OMP or updating a board. Scratch ignores checkboxes in fenced code examples, including fences that start on a list item. For more than 160 tasks in the preview, use **Edit** for the rest.
 
-**Run next Scratch task** sends the first unchecked item in the private pad to the selected OMP session in the same project, without checking it off. If Tern reports a disk conflict, use **Compare** in the editor before choosing which version to keep.
+Progress counts tasks throughout the note. **Run next task with OMP** and the **Run next Scratch task** command show the first unchecked item and the selected OMP pane. Review the text, then choose **Send to OMP** or **Cancel**. Sending requires a session in the same project and leaves the task unchecked. If Tern reports a disk conflict, use **Compare** in the editor before choosing which version to keep.
 
 **Edit** keeps the visible Files pane on your project while you type in the floating editor. If Files follows the workspace, Scratch temporarily pins that folder and restores following when you return to the workspace. Existing pins stay in place. If Tern’s local control connection is unavailable, Files may follow the editor instead. Select **Scratch** to return to the project.
 
@@ -223,13 +239,13 @@ Hold Control and Command together. View shortcuts open the sidebar if hidden. Qu
 
 Select text in a local file, terminal or chat and run **Review selection with OMP**. Choose an idle agent on the same host. The read-only review request opens as an unsent draft. File selections include unsaved edits and can span up to 64,000 bytes. Terminal and chat selections can span up to 64,000 characters. Check the destination and remove sensitive text before sending.
 
-From any view, search the selected session, copy its last completed reply, or reuse its latest prompt as an unsent draft. **Run next Scratch task**, **Review current diff with OMP** and **Start workspace** require Scratch, an expanded text diff in Changes, and Servers respectively. These actions send or launch immediately.
+From any view, search the selected session, copy its last completed reply, or reuse its latest prompt as an unsent draft. **Run next Scratch task** opens a review in Scratch. **Review current diff with OMP** offers draft and send options for the expanded diff in Changes. **Start workspace** launches the selected scripts from Servers.
 
 Tern skips shortcuts already used by a preset. To customize them, use the action IDs in [Tern’s `keybinds` settings](https://docs.stencil.so/tern/guides/commands.md#plugin-actions-in-settingsjson).
 
 ## Local data
 
-Scratch autosaves outside the checkout in Tern’s `plugin-data/omp-sidebar/scratch/<project-hash>/scratch.md`. These files are **plain text, not encrypted**. Moving the Git root or project folder leaves the old pad under the previous path’s hash. In an empty pad, **Import scratch.md** copies the project note without changing the original.
+Scratch autosaves outside the checkout in Tern’s `plugin-data/omp-sidebar/scratch/<project-hash>/scratch.md`. These files are **plain text, not encrypted**. Moving the Git root or project folder leaves the old pad under the previous path’s hash. In an empty pad, **More → Import scratch.md** copies the project note without changing the original.
 
 The timestamp helper keeps one local index at `plugin-data/omp-sidebar/prompt-times.json`. It contains file metadata, hashes, journal entry links and UTC timestamps, not message text. Switching journals replaces the index. Delete it to force a rebuild.
 

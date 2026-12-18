@@ -31,7 +31,28 @@ class MatchTests(unittest.TestCase):
                                           dict(type='text', text='Second'), None,
                                           dict(type='text', text='part')]))
         self.assertIsNone(session_search.match(io.BytesIO(data), 'hidden'))
-        self.assertEqual(session_search.match(io.BytesIO(data), 'second part'), 'Second part')
+        self.assertEqual(session_search.match(io.BytesIO(data), 'second part'), 'Assistant: 【Second part】')
+        self.assertIsNone(session_search.exchange(io.BytesIO(data), 'hidden'))
+
+    def test_exchange_follows_ancestry_through_tools_and_skips_siblings(self):
+        data = records(
+            dict(turn('user', 'First prompt'), id='a', parentId=None),
+            dict(turn('assistant', [dict(type='text', text='Checking'),
+                                    dict(type='toolCall', arguments='secret')]), id='b', parentId='a'),
+            dict(turn('toolResult', 'secret'), id='c', parentId='b'),
+            dict(turn('user', 'Other prompt'), id='d', parentId=None),
+            dict(turn('assistant', 'Other answer', stopReason='stop'), id='e', parentId='d'),
+            dict(turn('assistant', 'Final\nanswer'), id='f', parentId='c'))
+        pair = dict(prompt='First prompt', reply='Final\nanswer')
+        self.assertEqual(session_search.exchange(io.BytesIO(data), 'prompt'), dict(role='user', **pair))
+        self.assertEqual(session_search.exchange(io.BytesIO(data), 'FINAL'), dict(role='assistant', **pair))
+        self.assertIsNone(session_search.exchange(io.BytesIO(data), 'secret'))
+
+    def test_unpaired_messages_do_not_borrow_adjacent_text(self):
+        data = records(turn('user', 'Pending'), turn('assistant', 'Checking', stopReason='toolUse'),
+                       dict(turn('assistant', 'Orphan'), id='a', parentId='missing'))
+        self.assertEqual(session_search.exchange(io.BytesIO(data), 'pending'), dict(role='user', prompt='Pending'))
+        self.assertEqual(session_search.exchange(io.BytesIO(data), 'orphan'), dict(role='assistant', reply='Orphan'))
 
     def test_late_literal_hit_across_broken_turns(self):
         data = records(turn('user', 'abc'), turn('toolResult', 'x' * 100000))
@@ -76,8 +97,25 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(listing['root'], str(self.root))
         self.assertFalse(listing['truncated'])
         item, = listing['items']
-        self.assertEqual(item['label'], 'Review · Try $(example)')
+        self.assertEqual(item['label'], 'Review · You: Try 【$(example)】')
         self.assertEqual(item['key'], sessions.conversation(path, self.root, {self.root: self.root})['key'])
+
+    def test_cli_exchange_rechecks_key_and_match(self):
+        path = self.journal('Review', 1)
+        key = sessions.conversation(path, self.root, {self.root: self.root})['key']
+
+        def lookup(query):
+            result = subprocess.run([sys.executable, '-B', session_search.__file__, str(self.root), key, 'exchange'],
+                                    env={**os.environ, 'OMP_AGENT_DIR': str(self.base)},
+                                    input=query, text=True, capture_output=True, check=True)
+            return json.loads(result.stdout)
+
+        self.assertEqual(lookup('$(example)'), dict(root=str(self.root), cwd=str(self.root), role='user',
+                                                   prompt='Try $(example)', reply='another $(example)'))
+        self.assertIn('error', lookup('gone'))
+        path.rename(path.with_suffix('.old'))
+        self.journal('Review', 2)
+        self.assertIn('error', lookup('$(example)'))
 
     def test_newest_matches_and_exact_limit(self):
         self.journal('old', 1)
@@ -88,4 +126,4 @@ class SearchTests(unittest.TestCase):
             listing = session_search.main(self.root, 'example')
         self.assertTrue(listing['truncated'])
         self.assertEqual([item['label'] for item in listing['items']],
-                         ['new · Try $(example)', 'middle · Try $(example)'])
+                         ['new · You: Try $(【example】)', 'middle · You: Try $(【example】)'])

@@ -37,6 +37,7 @@ return function(cx: Cx, target: number, cwd: string, active: (Cx) -> boolean,
 				table.insert(marks, 1, { session = result.session, role = result.role, token = result.token, name = name })
 				tern.kv.set(key, marks)
 				latest:toast("success", "Checkpoint saved", name)
+				Sidebar.refresh(latest)
 			end)
 		end)
 		return
@@ -72,6 +73,7 @@ return function(cx: Cx, target: number, cwd: string, active: (Cx) -> boolean,
 					table.remove(saved, i)
 					tern.kv.set(key, if #saved > 0 then saved else nil)
 					latest:toast("success", "Checkpoint removed")
+					Sidebar.refresh(latest)
 					return
 				end
 				request(latest, { action.op, mark.session, mark.role, mark.token }, function(fresh, result)

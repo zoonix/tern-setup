@@ -12,10 +12,12 @@ type Listener = { pid: number, port: number, address: string, command: string, b
 type Script = { id: string, path: string, name: string, command: string }
 type Flags = { [string]: boolean }
 type Shell = { pid: number, birth: string }
+type Browser = { pane: number, tab: number, root: string, url: string }
 type ServerData = {
 	error: string?, root: string?, scripts: { Script }, warning: string?,
 	listeners: { Listener }, managed: { Managed }, shells: { [string]: Shell }?,
 	selection: { Script }?, review_pages: number?, scan_key: string?,
+	browser: Browser?, expanded: boolean?,
 }
 type Catalog = { root: string, due: number, scripts: { Script }, warning: string? }
 
@@ -38,7 +40,7 @@ function M.focused(pane: number)
 end
 local timed_out: Flags = {}
 local preview: number? = nil
-local browsers: { [number]: { tab: number, root: string, url: string } } = {}
+local browsers: { [number]: Browser } = {}
 local preview_request = 0
 
 local function preferences(root: string): (string, { [string]: Flags })
@@ -84,6 +86,25 @@ local function listener_id(root: string, server: Listener): string
 	return tern.sha256(`{root}\0{server.pid}:{server.address}:{server.port}:{server.birth}`)
 end
 
+local function server_url(server: Listener): string
+	local host = if server.address == "0.0.0.0" then "127.0.0.1" elseif server.address == "[::]" then "[::1]" else server.address
+	return `http://{host}:{server.port}`
+end
+
+local function current_browser(cx: Cx, tab: number, root: string): Browser?
+	for pane, browser in browsers do
+		if browser.tab ~= tab or browser.root ~= root then continue end
+		local info = cx.session:pane(pane)
+		if info and info.kind == "browser" and cx.session:tab_of(pane) == tab
+			and (info.url == browser.url or info.url == browser.url .. "/") then
+			return browser
+		end
+		browsers[pane] = nil
+	end
+	return nil
+end
+
+local scripts_open: boolean? = nil
 local query = ""
 local runs_open, workspace_open, editing = false, false, false
 local reviewing: { Script }? = nil
@@ -160,7 +181,7 @@ end
 
 local function scan_key(state: ServerData, prefs: { [string]: Flags }, runs: { Runs.Config }): string
 	return tern.sha256(tern.json.encode({ listeners = state.listeners, managed = state.managed, prefs = prefs,
-		runs = runs, offset = Sidebar.offset, revision = Sidebar.revision }))
+		browser = state.browser, runs = runs, offset = Sidebar.offset, revision = Sidebar.revision }))
 end
 
 function M.view(state: ServerData?): Node
@@ -173,6 +194,7 @@ function M.view(state: ServerData?): Node
 	local root = state.root :: string
 	if scope ~= Sidebar.revision or project ~= root then
 		scope, project, query, reviewing = Sidebar.revision, root, "", nil
+		scripts_open = nil
 		runs_open, workspace_open, editing = false, false, false
 		table.clear(collapsed)
 	end
@@ -182,6 +204,7 @@ function M.view(state: ServerData?): Node
 	local selected: { Script }, favorites: { Script } = {}, {}
 	local groups: { [string]: { Script } }, paths: { string } = {}, {}
 	local filter = query:lower()
+	local script_count = 0
 	for _, script in state.scripts do
 		if prefs.include[script.id] then table.insert(selected, script) end
 		if filter ~= "" and not script.name:lower():find(filter, 1, true)
@@ -189,6 +212,7 @@ function M.view(state: ServerData?): Node
 		if prefs.pin[script.id] then
 			table.insert(favorites, script)
 		else
+			script_count += 1
 			local path = script.path
 			if not groups[path] then
 				groups[path] = {}
@@ -212,9 +236,31 @@ function M.view(state: ServerData?): Node
 	end
 	reviewing = nil
 
-	local total = #state.listeners + #state.managed + #favorites + (if runs_open then #runs else 0)
-	for _, path in paths do
-		total += if collapsed[path] then 1 else #groups[path]
+	local by_pane: { [number]: Managed }, started: Flags = {}, {}
+	local running = #state.listeners > 0
+	for _, record in state.managed do
+		by_pane[record.pane] = record
+		if record.busy then
+			started[record.command] = true
+			running = true
+		end
+	end
+	local linked: { [number]: boolean } = {}
+	local terminals = #state.managed
+	for _, server in state.listeners do
+		local pane = server.pane
+		if pane and by_pane[pane] and not linked[pane] then
+			linked[pane] = true
+			terminals -= 1
+		end
+	end
+	local expanded = if scripts_open == nil then not running else scripts_open
+	state.expanded = expanded
+	local total = #state.listeners + terminals + #favorites + (if runs_open then #runs else 0)
+	if expanded then
+		for _, path in paths do
+			total += if collapsed[path] then 1 else #groups[path]
+		end
 	end
 	Sidebar.clamp_page(total)
 	local index = 0
@@ -222,11 +268,18 @@ function M.view(state: ServerData?): Node
 		index += 1
 		return index > Sidebar.offset and index <= Sidebar.offset + Sidebar.PAGE
 	end
-	local by_pane: { [number]: Managed }, started: Flags = {}, {}
-	for _, record in state.managed do
-		by_pane[record.pane] = record
-		if record.busy then started[record.command] = true end
+	local function terminal_controls(record: Managed): Node
+		local id, name = tostring(record.pane), record.name
+		return line({
+			control("Logs", "logs-" .. id, "Logs for " .. name, { on = record.logs ~= nil }),
+			if record.output_shown then control("× Hide", "hide-output-" .. id, "Hide output for " .. name .. " without stopping it")
+				else control("Show", "show-output-" .. id, "Show output for " .. name),
+			control("Restart", "restart-script-" .. id, "Restart " .. name, { disabled = pending[record.pane] ~= nil }),
+		})
 	end
+	local browser = state.browser
+	local close = if browser then control("× Close Preview", `close-preview-{browser.pane}={tern.sha256(browser.url)}`,
+		"Close preview of " .. browser.url) else nil
 	if #state.listeners > Sidebar.offset then add(ui.rule("Listening")) end
 	for _, server in state.listeners do
 		if not visible() then continue end
@@ -235,30 +288,31 @@ function M.view(state: ServerData?): Node
 			elseif server.omp then "OMP · " .. server.command else server.command
 		local target = `{server.address}:{server.port} · {name}`
 		local id = listener_id(root, server)
-		add(line({ ui.badge(":" .. server.port, "success"), label(`{name} · {server.address}`, target) }))
-		add(line({
+		local active = browser and browser.url == server_url(server)
+		local body = { line({
 			control("Open", "open-server-" .. id, "Open " .. target),
-			control("Stop", "stop-server-" .. id, "Stop " .. target),
-			control("Preview", "preview-server-" .. id, "Preview " .. target .. " beside the workspace"),
-		}))
+			if active and close then close else control("Preview", "preview-server-" .. id, "Preview " .. target .. " beside the workspace"),
+			control("Stop", "stop-server-" .. id, "Stop " .. target, { variant = "danger" }),
+		}) }
+		if active then close = nil end
+		if record and linked[record.pane] then
+			linked[record.pane] = false
+			table.insert(body, terminal_controls(record))
+			if record.logs then table.insert(body, ui.text(record.logs)) end
+		end
+		add(ui.card(Sidebar.clip(`:{server.port} · {name}`, 120), body,
+			{ meta = server.address, title = Sidebar.clip(target, 320) }))
 	end
-	if #state.listeners == 0 and #state.managed == 0 then add(ui.text("Nothing is listening from this project.")) end
-	if #state.managed > 0 and index < Sidebar.offset + Sidebar.PAGE and index + #state.managed > Sidebar.offset then
+	if close then add(close) end
+	if #state.listeners == 0 and terminals == 0 then add(ui.text("Nothing is listening from this project.")) end
+	if terminals > 0 and index < Sidebar.offset + Sidebar.PAGE and index + terminals > Sidebar.offset then
 		add(ui.rule("Server terminals"))
 	end
 	for _, record in state.managed do
-		if not visible() then continue end
-		local id = tostring(record.pane)
-		local name = record.name
-		local status = name .. " · " .. record.status
-		add(line({
-			label(status, status),
-			control("Logs", "logs-" .. id, "Logs for " .. name, { on = record.logs ~= nil }),
-			if record.output_shown then control("Hide", "hide-output-" .. id, "Hide output for " .. name)
-				else control("Show", "show-output-" .. id, "Show output for " .. name),
-			control("Restart", "restart-script-" .. id, "Restart " .. name, { disabled = pending[record.pane] ~= nil }),
-		}))
-		if record.logs then add(ui.text(record.logs)) end
+		if linked[record.pane] ~= nil or not visible() then continue end
+		local body = { terminal_controls(record) }
+		if record.logs then table.insert(body, ui.text(record.logs)) end
+		add(ui.card(Sidebar.clip(record.name, 120), body, { meta = Sidebar.clip(record.status, 160) }))
 	end
 	local project_id = tern.sha256(root)
 	local function group(rows: { Script }, path: string?)
@@ -330,7 +384,8 @@ function M.view(state: ServerData?): Node
 		else
 			add(workspace)
 		end
-		add(line({ ui.text("Scripts"), control("Search", "servers-search", "Search scripts", { icon = "search" }) }))
+		add(line({ disclosure("Scripts", script_count, "servers-scripts", expanded),
+			control("Search", "servers-search", "Search scripts", { icon = "search" }) }))
 		if query ~= "" then
 			add(line({ label(query, query), control("Clear", "servers-clear", "Clear script search") }))
 			if #favorites == 0 and #paths == 0 then add(ui.text("No matching scripts.")) end
@@ -338,7 +393,9 @@ function M.view(state: ServerData?): Node
 	elseif not state.warning then
 		add(ui.text("No package.json or composer.json scripts here."))
 	end
-	for _, path in paths do group(groups[path], path) end
+	if expanded then
+		for _, path in paths do group(groups[path], path) end
+	end
 	Sidebar.pagination(children, total)
 	return ui.col(children)
 end
@@ -362,6 +419,7 @@ function M.scan(cx: Cx, sidebar: number, target: number?, update: Sidebar.Update
 		if result.root then
 			result.managed = {}
 			local tab = current.session:tab_of(sidebar)
+			if tab then result.browser = current_browser(current, tab, result.root) end
 			for id, record in managed_panes(current) do
 				if record.root == result.root then
 					local pane = tonumber(id) :: number -- managed_panes keeps only ids of live panes.
@@ -633,17 +691,9 @@ local function preview_server(cx: Cx, sidebar: number, target: number, root: str
 	end
 	Sidebar.project_root(cx, target, function(current, resolved)
 		if not active(current) or resolved ~= root then return end
-		local reuse: number? = nil
-		for pane, browser in browsers do
-			if browser.tab ~= tab or browser.root ~= root then continue end
-			local info = current.session:pane(pane)
-			if info and info.kind == "browser" and current.session:tab_of(pane) == tab
-				and (info.url == browser.url or info.url == browser.url .. "/") then
-				reuse = pane
-			end
-			browsers[pane] = nil
-			break
-		end
+		local browser = current_browser(current, tab, root)
+		local reuse = browser and browser.pane
+		if reuse then browsers[reuse] = nil end
 		local op: { [string]: any } = if reuse then { op = "goto", block = reuse, url = url }
 			else { op = "open", owner = target, how = "beside", url = url }
 		current.browser:call(op):next(function(result, err, latest)
@@ -654,8 +704,10 @@ local function preview_server(cx: Cx, sidebar: number, target: number, root: str
 				latest:toast("error", "Could not preview server", if result and result.error then result.error.message else err)
 				return
 			end
-			if latest.session:tab_of(pane) == tab then
-				browsers[pane] = { tab = tab, root = root, url = url }
+			if state and latest.session:tab_of(pane) == tab then
+				browsers[pane] = { pane = pane, tab = tab, root = root, url = url }
+				state.data.browser = browsers[pane]
+				redraw(latest, sidebar, state.data)
 			end
 		end)
 	end)
@@ -667,6 +719,19 @@ function M.action(cx: Cx, event: CanvasAction): boolean
 	local target, data = state.target, state.data
 	local root = data.root
 	if not target or not root then return false end
+	local close = tonumber(event.act:match("^close%-preview%-(%d+)$"))
+	if close then
+		local tab = cx.session:tab_of(event.pane)
+		local browser = tab and current_browser(cx, tab, root)
+		if browser and browser == data.browser and browser.pane == close and event.value == tern.sha256(browser.url) then
+			preview_request += 1
+			browsers[close] = nil
+			cx.layout:close(close)
+		end
+		data.browser = if tab then current_browser(cx, tab, root) else nil
+		redraw(cx, event.pane, data)
+		return true
+	end
 	if event.act:match("^runs%-") then
 		if not runs_open then return true end
 		local shown, revision = Sidebar.shown, Sidebar.revision
@@ -704,6 +769,7 @@ function M.action(cx: Cx, event: CanvasAction): boolean
 			if not tab or Sidebar.selected[tab] ~= "servers" then return end
 			if input then
 				query, Sidebar.offset = input:match("^%s*(.-)%s*$") or "", 0
+				scripts_open = true
 				table.clear(collapsed)
 				redraw(current, event.pane, active.data)
 			end
@@ -712,6 +778,10 @@ function M.action(cx: Cx, event: CanvasAction): boolean
 		return true
 	elseif event.act == "servers-clear" then
 		query, Sidebar.offset = "", 0
+		redraw(cx, event.pane, data)
+		return true
+	elseif event.act == "servers-scripts" then
+		scripts_open, Sidebar.offset = not data.expanded, 0
 		redraw(cx, event.pane, data)
 		return true
 	elseif event.act == "servers-runs" then
@@ -723,7 +793,9 @@ function M.action(cx: Cx, event: CanvasAction): boolean
 		redraw(cx, event.pane, data)
 		return true
 	elseif workspace_open and (event.act == "servers-edit" or event.act == "servers-review") then
-		if event.act == "servers-edit" then editing = not editing
+		if event.act == "servers-edit" then
+			editing = not editing
+			if editing then scripts_open = true end
 		else reviewing, Sidebar.offset = if reviewing then nil else data.selection, 0 end
 		redraw(cx, event.pane, data)
 		return true
@@ -794,8 +866,7 @@ function M.action(cx: Cx, event: CanvasAction): boolean
 		return true
 	end
 	if verb == "open" or verb == "preview" then
-		local host = if server.address == "0.0.0.0" then "127.0.0.1" elseif server.address == "[::]" then "[::1]" else server.address
-		local url = `http://{host}:{server.port}`
+		local url = server_url(server)
 		if verb == "open" then cx:open(url) else preview_server(cx, event.pane, target, root, url) end
 		return true
 	end
@@ -804,14 +875,32 @@ function M.action(cx: Cx, event: CanvasAction): boolean
 		cx:toast("error", "Focus a local terminal in a project.")
 		return true
 	end
-	local input = tern.json.encode({ root = root, pid = server.pid, address = server.address, port = server.port, birth = server.birth })
-	local started = Sidebar.local_helper({ "/usr/bin/python3", "servers.py", cwd, "stop" }, input, function(current, result)
-		if not result or result.error then
-			current:toast("error", "Could not stop server", result and result.error)
+	local tab, revision = cx.session:tab_of(event.pane), Sidebar.revision
+	if not tab then return true end
+	cx:pick({ placeholder = "Stop server?", items = {
+		{ label = "Cancel" }, { label = `Stop {server.address}:{server.port} · {Sidebar.clip(server.command, 100)}`, stop = true },
+	} }):next(function(item, _, current)
+		if not item or not item.stop or not current then return end
+		local latest = M.state
+		if revision ~= Sidebar.revision or not latest or latest.pane ~= event.pane or latest.target ~= target
+			or latest.data.root ~= root or Sidebar.local_cwd(current, target) ~= cwd or not on_target(current, tab, event.pane, target) then
+			current:toast("info", "Servers changed. Try again.")
+			return
 		end
-		Sidebar.refresh(current)
+		for _, candidate in latest.data.listeners do
+			if listener_id(root, candidate) ~= token then continue end
+			local input = tern.json.encode({ root = root, pid = candidate.pid, address = candidate.address, port = candidate.port, birth = candidate.birth })
+			local started = Sidebar.local_helper({ "/usr/bin/python3", "servers.py", cwd, "stop" }, input, function(fresh, result)
+				if not result or result.error then
+					fresh:toast("error", "Could not stop server", result and result.error)
+				end
+				Sidebar.refresh(fresh)
+			end)
+			if not started then current:toast("error", "Could not stop server") end
+			return
+		end
+		current:toast("info", "Server changed. Refresh and try again.")
 	end)
-	if not started then cx:toast("error", "Could not stop server") end
 	return true
 end
 

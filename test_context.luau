@@ -4,13 +4,19 @@ do
     local view,rows=Changes.view('/demo',{conflicts={{path='merge.lua',conflict='both modified'}},
         staged={file},unstaged={file,{path='new.lua',unstaged='untracked'}}})
     local function status(index,code,label)
-        local facts=view.c[index].c[2].c
-        assert(facts[1].p.text==code and facts[2].p.aria:find(label,1,true))
+        for _, row in view.c do
+            if buttonAction(row,'diff-change-'..index) then
+                local facts=row.c[2].c
+                assert(facts[1].p.text==code and facts[2].p.aria:find(label,1,true))
+                return
+            end
+        end
+        error('Missing change: '..label)
     end
-    status(3,'!','Conflicts · both modified · merge.lua')
-    status(5,'A','Staged · added · same.lua')
-    status(7,'M','Unstaged · modified · same.lua')
-    status(8,'?','Unstaged · untracked · new.lua')
+    status(1,'!','Conflicts · both modified · merge.lua')
+    status(2,'A','Staged · added · same.lua')
+    status(3,'M','Unstaged · modified · same.lua')
+    status(4,'?','Unstaged · untracked · new.lua')
     assert(rows[2].staged and not rows[3].staged)
 end
 
