@@ -563,6 +563,11 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		end
 	elseif event.act:match("^history%-") and (Sidebar.selected[tab] or "history") == "history" then
 		History.action(cx, tab, event.act)
+	elseif event.act == "toggle-monitor" and Sidebar.selected[tab] == "agents" and not Agents.inbox then
+		Agents.monitor_collapsed = not Agents.monitor_collapsed
+		tern.kv.set("monitor-collapsed", Agents.monitor_collapsed)
+		Sidebar.refocus(cx, tab)
+		Sidebar.refresh(cx)
 	elseif event.act:match("^inbox%-") and Sidebar.selected[tab] == "agents" then
 		Agents.inbox_action(cx, event.act)
 	elseif event.act == "new-agent" then

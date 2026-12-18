@@ -49,6 +49,10 @@ Tern persists the sidebar canvas and shares it with clients viewing the same ses
 
 ### Agents
 
+The monitor shows one pixel robot per agent on the current page. Robots use the name you gave the tab, otherwise the agent’s folder name. Matching labels get numbers in pane order, such as **API 1** and **API 2**. Hover for the model, folder path, status and pane ID. Click a robot to focus its pane.
+
+Amber means waiting for input, green means working and blue means idle. A finished turn can show a mint celebration or a red failure face until acknowledged. The graph shows the last 16 agent state changes in the window, not CPU usage. Click **ONLINE**, **INPUT** or **FAULT** to collapse or expand the monitor. Tern remembers the setting locally. The CRT effect requires Tern 0.9.59 or later.
+
 Agents groups live sessions in this window by **Needs attention**, **Working** and **Idle**. Each entry identifies the project, session, pane and model or command. It shows the current task or latest message and checklist progress when available. **Focus** jumps to the pane. **New agent** opens Tern’s configured agent in the current tab.
 
 Below each session, Agents shows up to four running or queued subagents and background jobs from OMP’s live tray, including elapsed time and the current activity when available. **Focus** opens the parent pane for the full tray. Finished work drops off the list. The sidebar doesn’t read job output or scan session files for activity.

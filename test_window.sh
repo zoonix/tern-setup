@@ -227,10 +227,38 @@ local ordered = Agents.live(cx)
 assert(#ordered == 4 and ordered[1].pane == 6 and ordered[2].pane == 14)
 assert(ordered[3].state == 'working' and ordered[4].state == 'idle')
 cx.session.sessions = function() return {{name='Default', tabs={1}}} end
+cx.session.tabs = function() return {{id=1}} end
 for _, agent in roster do agent.cwd = '/work/project' end
 surface.main.p.phases[1].items = {{text='Finished',status='done'}, {text='Current task',status='active'}}
 Sidebar.offset = Sidebar.PAGE
 local rows = Agents.view(cx).c
+do
+    local tab_of, tabs = cx.session.tab_of, cx.session.tabs
+    cx.session.tabs = function() return {{id=1,name='API'}, {id=2,name='  ',title='Auto'}} end
+    cx.session.tab_of = function(_, pane)
+        if pane == 4 then return nil end
+        return if pane == 12 then 2 else 1
+    end
+    local function labels()
+        local result = {}
+        local function visit(n)
+            if type(n) ~= 'table' then return end
+            if n.c and n.c[2] and type(n.c[2]) == 'table' and n.c[2].p and n.c[2].p.role == 'omp-monitor-id' then
+                result[n.c[1].p.actions.click] = n.c[2].p.text
+            end
+            for _, child in n.c or {} do visit(child) end
+        end
+        visit(Agents.view(cx))
+        return result
+    end
+    local names = labels()
+    assert(names['agent-focus-6']=='API 1' and names['agent-focus-14']=='API 2')
+    assert(names['agent-focus-4']=='project 1' and names['agent-focus-12']=='project 2')
+    roster[4].state = 'idle'
+    assert(labels()['agent-focus-14']=='API 2')
+    roster[4].state = 'waiting_input'
+    cx.session.tab_of, cx.session.tabs = tab_of, tabs
+end
 do
     local nav = Sidebar.view('agents', ui.col({})).c[2]
     local ids = {}
@@ -316,7 +344,7 @@ do
     tern.json.encode = encode
     cx.session.surface = original
 end
-events.agent_state({pane=6}, cx)
+events.agent_state({pane=6,new='waiting_input'}, cx)
 assert(widgets.agents.render().text == '2 waiting')
 Agents.next_waiting(cx); assert(focused == 6)
 Agents.next_waiting(cx); assert(focused == 14)
@@ -1289,6 +1317,21 @@ do
     local function inbox_widget_click(row, act)
         assert(events.widget_action({widget='inbox', row=row, act=act}, cx))
     end
+    local function robot(view)
+        if type(view) ~= 'table' then return end
+        if view.p and view.p.role == 'omp-bot-idle' then return view end
+        for _, child in view.c or {} do
+            local found = robot(child)
+            if found then return found end
+        end
+    end
+    local expanded = Agents.view(cx)
+    assert(buttonAction(robot(expanded), 'agent-focus-2'))
+    click(assert(buttonAction(expanded, 'toggle-monitor')))
+    local compact = Agents.view(cx)
+    assert(not robot(compact) and buttonAction(compact, 'agent-focus-2') and store['monitor-collapsed'])
+    click(assert(buttonAction(compact, 'toggle-monitor')))
+    assert(robot(Agents.view(cx)) and not store['monitor-collapsed'])
     commands.inbox(cx)
     assert(openedMode == 'agents' and Agents.inbox and Agents.unread == 0)
     events.agent_finished({pane=2,result='done'}, cx)
