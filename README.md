@@ -18,7 +18,7 @@ To update a copied installation, run `tern plugin install . --force`. For a live
 
 ### Requirements
 
-Tested with Tern 0.9.58 on macOS. Changes, Servers, Scratch and the external app launchers require a local project. Remote panes show the folder and host without running local scans.
+Tested with Tern 0.9.60 on macOS. Changes, Servers, Scratch and the external app launchers require a local project. Remote panes show the folder and host without running local scans.
 
 | Feature | Additional requirements |
 | --- | --- |
@@ -49,11 +49,25 @@ Tern persists the sidebar canvas and shares it with clients viewing the same ses
 
 ### Agents
 
-The monitor shows one pixel robot per agent on the current page. Robots use the name you gave the tab, otherwise the agent’s folder name. Matching labels get numbers in pane order, such as **API 1** and **API 2**. Hover for the model, folder path, status and pane ID. Click a robot to focus its pane.
+Open **Agents** or run **Show agent control center** to see live sessions in this window grouped by **Needs attention**, **Working** and **Idle**. Each entry identifies the project, session, pane and model or command. It shows the current task or latest message and checklist progress when available. **Focus** jumps to the pane. **New agent** opens Tern’s configured agent in the current tab.
 
-Amber means waiting for input, green means working and blue means idle. A finished turn can show a mint celebration or a red failure face until acknowledged. The graph shows the last 16 agent state changes in the window, not CPU usage. Click **ONLINE**, **INPUT** or **FAULT** to collapse or expand the monitor. Tern remembers the setting locally. The CRT effect requires Tern 0.9.59 or later.
+#### Agent monitor
 
-Agents groups live sessions in this window by **Needs attention**, **Working** and **Idle**. Each entry identifies the project, session, pane and model or command. It shows the current task or latest message and checklist progress when available. **Focus** jumps to the pane. **New agent** opens Tern’s configured agent in the current tab.
+Click a robot to focus its pane. Hover over it or its label for the model or command, folder path, status and pane ID. To name a robot, rename its tab in Tern. Otherwise it uses the agent’s folder name, or **Agent** if the folder is unknown. Long names are shortened. Matching labels get numbers in pane ID order across all pages, so **API 1** and **API 2** keep their numbers when they switch between working and idle.
+
+| Robot | Meaning |
+| --- | --- |
+| Amber, pulsing | Waiting for input |
+| Green, typing | Working |
+| Blue, breathing | Idle |
+| Mint, hopping twice | Turn completed |
+| Red, pulsing | Turn failed |
+
+The robots and **RUN**, **WAIT** and **IDLE** counts cover the current page. Completed and failed turns can stay visible on idle robots until acknowledged. The graph shows the last 16 agent state changes across the window, not CPU usage. The CRT effect requires Tern 0.9.59 or later.
+
+Click the status label to collapse or expand the monitor. **FAULT** takes priority over **INPUT** when the page shows both a failure and an agent waiting for input. Otherwise the label reads **ONLINE** when neither needs attention. Tern remembers the collapse setting locally.
+
+#### Activity and inbox
 
 Below each session, Agents shows up to four running or queued subagents and background jobs from OMP’s live tray, including elapsed time and the current activity when available. **Focus** opens the parent pane for the full tray. Finished work drops off the list. The sidebar doesn’t read job output or scan session files for activity.
 
@@ -148,6 +162,7 @@ Switching sidebar views or hiding the sidebar saves and closes the floating edit
 | ⌃⌘5 | Show OMP Scratch | `plugin.omp-sidebar.scratch` |
 | ⌃⌘J | Next waiting agent | `plugin.omp-sidebar.next-waiting` |
 | ⌃⌘A | Quick-add Scratch note | `plugin.omp-sidebar.quick-add` |
+| — | Toggle OMP sidebar | `plugin.omp-sidebar.toggle` |
 | — | Show agent control center | `plugin.omp-sidebar.agents` |
 | — | Show agent completion inbox | `plugin.omp-sidebar.inbox` |
 | — | Configure OMP agent notifications | `plugin.omp-sidebar.notifications` |
@@ -157,6 +172,9 @@ Switching sidebar views or hiding the sidebar saves and closes the floating edit
 | — | Run next Scratch task | `plugin.omp-sidebar.run-next` |
 | — | Review current diff with OMP | `plugin.omp-sidebar.review-diff` |
 | — | Start workspace | `plugin.omp-sidebar.start-workspace` |
+| — | Open project in Zed | `plugin.omp-sidebar.open-zed` |
+| — | Open project in VS Code | `plugin.omp-sidebar.open-vscode` |
+| — | Open project in GitHub Desktop | `plugin.omp-sidebar.open-github-desktop` |
 
 Hold Control and Command together. View shortcuts open the sidebar if hidden. Quick-add appends a note to the local workspace project’s Scratch pad without switching views or sending anything to OMP. The prompt names the project. Press Enter to save or Escape to cancel.
 
@@ -184,7 +202,7 @@ Check the Luau code against the API your Tern ships and run the regression tests
 
 ```sh
 tern plugin types .
-# Tern 0.9.58 declares PaneEvent twice; rename the second copy or analysis reports hundreds of false errors.
+# Tern 0.9.60 still declares PaneEvent twice. Rename the duplicate in a temporary copy.
 awk '/^export type PaneEvent = /&&seen++{sub(/PaneEvent/,"HostPaneEvent")}1' tern.d.luau > /tmp/tern.d.luau
 luau-lsp analyze --platform=standard --definitions=@tern=/tmp/tern.d.luau window.luau lib/*.luau
 /usr/bin/python3 -m unittest test_servers test_prompt_times test_sessions \
