@@ -14,11 +14,11 @@ This repository contains a window-only [Tern](https://docs.stencil.so/tern/) plu
 | `lib/projects.luau` | Live agent checkout resolution for project groups and worktree navigation |
 | `lib/usage.luau`, `usage.py` | Local provider quota widget, usage picker and account redaction |
 | `lib/followups.luau` | Window-local agent and PR watches, snapshot checks and unsent follow-up drafts |
-| `lib/history.luau`, `prompt-times.py`, `sessions.py` | Transcript search and reuse, journal timestamps and saved session discovery |
+| `lib/history.luau`, `prompt-times.py`, `sessions.py`, `session_search.py` | Transcript search and reuse, journal timestamps, saved sessions, labels and forks |
 | `lib/todo.luau` | Live OMP checklist and `/todo` commands |
 | `lib/scratch.luau` | Private project notes, editor lifecycle, existing archives and the native Board picker |
 | `lib/changes.luau`, `lib/review.luau`, `baseline.py`, `repo_context.py` | Git status, inline patches, review feedback, turn fingerprints, PR status and worktrees |
-| `lib/servers.luau`, `servers.py` | Listener discovery, workspace scripts, managed terminals and process validation |
+| `lib/servers.luau`, `servers.py`, `lib/runs.luau`, `runs.py` | Listeners, workspace scripts, saved run configurations, managed terminals and process validation |
 
 Keep Luau modules in strict mode. Use Tern’s native canvas, editor, Board and Git APIs where they cover the operation. Check signatures in the installed SDK’s `tern.d.luau`; regenerate it with `tern plugin types .` when missing or after upgrading Tern. Don’t edit or commit the generated file.
 
@@ -39,7 +39,7 @@ Run checks from the repository root. See [development setup](README.md#develop) 
 
 - Luau: follow the `awk` and `luau-lsp analyze` steps in [Develop](README.md#develop). Tern 0.9.60 still declares `PaneEvent` twice. The workaround renames only the second declaration in a temporary copy. Drop it once the generated SDK declares the type once.
 - Window behavior: `./test_window.sh` uses the standalone `luau` interpreter. If you add a module, include it in the fixture’s module list before its dependents. Cover stale callbacks and target changes for actions that send, save, launch or stop anything.
-- Python helpers: run `/usr/bin/python3 -m unittest` with the matching module: `test_baseline`, `test_prompt_times`, `test_repo_context`, `test_servers`, `test_sessions` or `test_usage`. Use temporary repositories and synthetic session data.
+- Python helpers: run `/usr/bin/python3 -m unittest` with the matching module: `test_baseline`, `test_prompt_times`, `test_repo_context`, `test_runs`, `test_servers`, `test_session_search`, `test_sessions` or `test_usage`. Use temporary repositories and synthetic session data.
 - UI: exercise the changed flow in an isolated Tern window. Check narrow and wide layouts, switching tabs and returning focus to the intended pane. The Luau fixture can’t verify native rendering or shell timing.
 - Agent monitor: check unnamed and renamed tabs, duplicate labels after a state change, click-to-focus and collapse state after reload. For animation changes, compare native frames with `tern ctl --control "$endpoint" motion-at 0` and `motion-at 1600` for the idle robot. Keep preview captures out of commits.
 - Fresh Tern profiles: before testing, run `tern ctl --control "$endpoint" system` for each isolated window. If “Let Tern keep omp up to date?” is pending and **Not Now** is its cancel action, run `tern ctl --control "$endpoint" dialog "$id" cancel` using that dialog’s ID. Leave other dialogs untouched. The prompt can appear a few seconds after launch, so check again right before `quit`. An unanswered prompt can block shutdown and trigger exit 137 after the harness’s 10-second timeout. After `quit`, verify the process exits, not just that it acknowledged the request.

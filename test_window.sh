@@ -40,7 +40,7 @@ local modules = {}
 
 local function require(path) return assert(modules[path], path) end
 LUA
-for name in sidebar projects motion agents usage followups todo scratch history review changes servers commands; do
+for name in sidebar projects motion agents usage followups todo scratch history review changes runs servers commands; do
     printf 'modules["./%s"] = (function()\n' "$name" >> "$file"
     cat "lib/$name.luau" >> "$file"
     printf 'end)()\nmodules["./lib/%s"] = modules["./%s"]\n' "$name" "$name" >> "$file"
@@ -781,6 +781,23 @@ assert(not sent and errorText == "OMP's prompt has a draft")
 surface.main.c[1].p.text = ''
 click(action(prompt, 'reuse'))
 assert(sent[1] == 1 and sent[2] == '\27[200~plan\nthis\27[201~' and focused == 1)
+do
+    local fork = 'history-fork-' .. History.state.generation
+    sent = nil
+    a.state='working'
+    click(fork)
+    assert(not sent)
+    a.state='idle'
+    surface.main.c[1].p.text='draft'
+    click(fork)
+    assert(not sent)
+    surface.main.c[1].p.text=''
+    click(fork..'0')
+    assert(not sent)
+    click(fork)
+    assert(sent[1]==1 and sent[2]=='\27[200~/fork pane\27[201~\r')
+    sent=nil
+end
 local long = string.rep('a', History.READER_BYTES - 1) .. '界\n- [ ] Find.Me'
 local messages = {{role='user',text='find.me'}, {role='assistant',text='findXme'}, {role='assistant',text=long}}
 cx.agents.transcript = function(_, pane, opts)
@@ -793,11 +810,11 @@ Sidebar.refresh = function(current) rendered = History.view(History.read(current
 do
     local helper, shown, pick, launch = Sidebar.local_helper, Sidebar.shown, cx.pick, cx.layout.new_tab
     local list, work = cx.agents.list, Sidebar.work[1]
-    local reply, choose, opened, items, requested
+    local reply, choose, opened, items, requested, script, input, mode
     Sidebar.shown, Sidebar.work[1] = {tab=1,pane=9}, 1
-    Sidebar.local_helper = function(argv, _, callback)
+    Sidebar.local_helper = function(argv, stdin, callback)
         assert(argv[4] == '/one')
-        reply, requested = callback, argv[5]
+        reply, requested, script, input, mode = callback, argv[5], argv[3], stdin, argv[6]
         return true
     end
     cx.pick = function(_, opts)
@@ -857,6 +874,68 @@ do
     assert(requested == 'old')
     reply(cx,result)
     assert(opened.cwd == '/one' and opened.command == result.command)
+    local prompt, split = cx.prompt, cx.layout.split
+    local answer, forked
+    cx.prompt=function() return {next=function(_,fn) answer=fn end} end
+    local labels = 'history-labels:' .. tern.sha256('/one')
+    sessions()
+    choose(5)
+    choose(3)
+    answer('Index work',nil,cx)
+    reply(cx,listing('replacement'))
+    assert(not store[labels])
+    sessions()
+    choose(5)
+    choose(3)
+    answer('Index work',nil,cx)
+    reply(cx,listing())
+    assert(items[3].label=='Index work · Private' and items[2].label=='Private')
+    choose(6)
+    choose(3)
+    answer('api, API #urgent',nil,cx)
+    reply(cx,listing())
+    assert(items[3].label=='#api #urgent · Index work · Private')
+    click('history-saved')
+    answer('  literal.*  ',nil,cx)
+    assert(script=='session_search.py' and input=='literal.*' and not requested)
+    local stale=reply
+    click('history-saved')
+    answer('later',nil,cx)
+    stale(cx,listing('other'))
+    assert(items[3].key=='old')
+    reply(cx,{root='/one',items={{key='old',label='later in a reply'}}})
+    assert(items[1].label=='#api #urgent · Index work · later in a reply')
+    choose(1)
+    assert(requested=='old' and script=='sessions.py')
+    cx.layout.split=function(_,target,dir,spec)
+        assert(target==1 and dir=='right')
+        forked=spec
+        return 22
+    end
+    sessions()
+    choose(7)
+    choose(3)
+    assert(mode=='fork' and requested=='old')
+    Sidebar.revision+=1
+    reply(cx,result)
+    assert(not forked)
+    sessions()
+    choose(7)
+    choose(3)
+    reply(cx,{cwd='/one',command='omp --fork /local/one.jsonl'})
+    assert(forked.command=='omp --fork /local/one.jsonl')
+    sessions()
+    choose(5)
+    choose(3)
+    answer('',nil,cx)
+    reply(cx,listing())
+    assert(items[3].label=='#api #urgent · Private')
+    choose(6)
+    choose(3)
+    answer('',nil,cx)
+    reply(cx,listing())
+    assert(not store[labels])
+    cx.prompt, cx.layout.split=prompt, split
     opened, reply, Sidebar.work[1], focused = nil,nil,2,2
     click('history-sessions')
     assert(not reply and not opened)
@@ -1990,6 +2069,51 @@ do
     Servers.view(data)
 end
 assert(#runs == 0)
+do
+    local prompt, pick, newTab, current, helper = cx.prompt, cx.pick, cx.layout.new_tab, cx.hosts.current, Sidebar.local_helper
+    local answer, choose, done, launched
+    cx.prompt = function() return {next=function(_,cb) answer=cb end} end
+    cx.pick = function() return {next=function(_,cb) choose=cb end} end
+    cx.hosts.current = function() return {kind='local'} end
+    cx.layout.new_tab = function(_,opts) launched=opts; return 88 end
+    Sidebar.local_helper = function(argv, _, cb)
+        assert(argv[3]=='runs.py' and argv[4]=='/repo' and argv[5]=='/repo')
+        done=cb
+        return true
+    end
+    local function action(act) serverAction(serverButton(Servers.view(data), 'runs-'..act).actions.click) end
+    local result = {root='/repo',cwd='/repo/web',command='npm run dev'}
+    action('add')
+    answer('Dev',nil,cx)
+    answer('npm',nil,cx)
+    choose({field='args'},nil,cx)
+    answer('run dev',nil,cx)
+    choose({save=true},nil,cx)
+    done(cx,result)
+    assert(not launched)
+    action('run')
+    panes[1].cwd='/other'
+    done(cx,result)
+    panes[1].cwd='/repo'
+    assert(not launched)
+    action('run')
+    done(cx,result)
+    assert(launched.cwd=='/repo/web' and launched.command=='npm run dev')
+    local old = serverButton(Servers.view(data),'runs-run').actions.click
+    action('edit')
+    choose({field='args'},nil,cx)
+    answer('run build',nil,cx)
+    choose({save=true},nil,cx)
+    done(cx,result)
+    done=nil
+    serverAction(old)
+    assert(not done)
+    action('delete')
+    choose({delete=true},nil,cx)
+    done(cx,result)
+    assert(not serverButton(Servers.view(data),'runs-run'))
+    cx.prompt, cx.pick, cx.layout.new_tab, cx.hosts.current, Sidebar.local_helper = prompt, pick, newTab, current, helper
+end
 do
     local button = serverButton(Servers.view(data), 'start-a').actions.click
     Sidebar.roots['/another'] = {path='/another',expires=100}

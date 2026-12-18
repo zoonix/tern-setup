@@ -157,8 +157,9 @@ end
 
 function M.view(rows: { Row }?, cwd: string?, times: { any }?): Node
 	table.clear(M.state.visible)
-	local sessions = Sidebar.button("Project sessions", "history-sessions", { title = "Find, pin or resume a local OMP conversation" })
-	if not rows then return ui.col({ ui.row({ sessions }), Sidebar.no_session() }) end
+	local sessions = Sidebar.button("Project sessions", "history-sessions", { title = "Open, organize or fork a saved conversation" })
+	local saved = Sidebar.button("Search saved", "history-saved", { title = "Search prompts and replies across local project sessions" })
+	if not rows then return ui.col({ ui.node("row", { wrap = true }, { sessions, saved }), Sidebar.no_session() }) end
 	if cwd == "" then cwd = nil end
 	local expanded = M.state.expanded
 	if expanded then
@@ -175,6 +176,8 @@ function M.view(rows: { Row }?, cwd: string?, times: { any }?): Node
 	local tools = { Sidebar.button("Search", "history-search", { icon = "search", title = "Search the latest 1,000 messages" }) }
 	if results then table.insert(tools, Sidebar.button("Clear", "history-clear")) end
 	table.insert(tools, sessions)
+	table.insert(tools, saved)
+	table.insert(tools, Sidebar.button("Fork", `history-fork-{M.state.generation}`, { title = "Fork the selected OMP conversation into a neighbouring pane" }))
 	local children = { ui.node("row", { wrap = true, gap = "xs" }, tools) }
 	if results then
 		local count = if #results == 1 then "1 match" else `{#results} matches`
@@ -267,7 +270,7 @@ end
 
 local session_request = 0
 
-local function project_sessions(cx: Cx, tab: number, agent: AgentBlock?)
+local function project_sessions(cx: Cx, tab: number, agent: AgentBlock?, search: boolean)
 	local target = if agent then agent.pane else Sidebar.workspace_pane(cx, tab, cx.session:focused(), nil)
 	local cwd = Sidebar.local_cwd(cx, target)
 	if not target or not cwd then cx:toast("info", "Project sessions require a local project."); return end
@@ -279,21 +282,22 @@ local function project_sessions(cx: Cx, tab: number, agent: AgentBlock?)
 		if serial ~= session_request or revision ~= Sidebar.revision or not shown or shown.tab ~= tab
 			or (Sidebar.selected[tab] or "history") ~= "history" or not focused or current.session:tab_of(focused) ~= tab
 			or current.session:tab_of(shown.pane) ~= tab or current.session:tab_of(target) ~= tab
-			or Sidebar.local_cwd(current, target) ~= cwd then return false end
+			or not Sidebar.owns_canvas(current, shown.pane) or Sidebar.local_cwd(current, target) ~= cwd then return false end
 		local selected = Agents.source(current, tab, nil)
 		return (if selected then selected.pane else Sidebar.workspace_pane(current, tab, focused, nil)) == target
 	end
-	local function request(current: Cx, key: string?, done: (Cx, any) -> ())
-		local argv = { "/usr/bin/python3", "-B", "sessions.py", cwd }
+	local function request(current: Cx, key: string?, done: (Cx, any) -> (), query: string?, fork: boolean?)
+		local argv = { "/usr/bin/python3", "-B", if query then "session_search.py" else "sessions.py", cwd }
 		if key then table.insert(argv, key) end
-		local started = Sidebar.local_helper(argv, "", function(latest, result)
+		if fork then table.insert(argv, "fork") end
+		local started = Sidebar.local_helper(argv, query or "", function(latest, result)
 			if not active(latest) then return end
 			if not result or result.error then
 				latest:toast("error", if result then result.error else "Could not read project sessions.")
 				return
 			end
 			done(latest, result)
-		end)
+		end, if query then 30000 else nil)
 		if not started then current:toast("error", "Could not start project session lookup.") end
 	end
 	local function open_session(latest: Cx, session: any)
@@ -309,58 +313,117 @@ local function project_sessions(cx: Cx, tab: number, agent: AgentBlock?)
 			latest:toast("error", "Could not open the conversation.")
 		end
 	end
-	local function show(current: Cx, result: any, managing: boolean?)
-		if #result.items == 0 then current:toast("info", "No saved OMP conversations in this project."); return end
-		local storage = "history-pins:" .. tern.sha256(result.root)
+	local function fork_session(latest: Cx, session: any)
+		if not latest.layout:split(target, "right", { cwd = session.cwd, command = session.command }) then
+			latest:toast("error", "Could not split the pane for this fork.")
+		end
+	end
+	local function show(current: Cx, result: any, mode: string?)
+		if #result.items == 0 then
+			current:toast("info", if search then "No matching saved conversations." else "No saved OMP conversations in this project.")
+			return
+		end
+		local project = tern.sha256(result.root)
+		local storage = "history-pins:" .. project
+		local metadata = "history-labels:" .. project
 		local pins = tern.kv.get(storage) or {}
+		local labels = tern.kv.get(metadata) or {}
 		local items: { PickItem } = {}
-		-- Preserve newest-first order in each group, and keep Enter on a conversation for opening.
 		for _, group in { "Pinned", "Recent" } do
 			for _, item in result.items do
 				local pinned = pins[item.key] == true
 				if pinned ~= (group == "Pinned") then continue end
-				item.group = group
-				if managing then item.label = (if pinned then "Unpin · " else "Pin · ") .. item.label end
-				table.insert(items, item)
+				local meta = labels[item.key]
+				local label = item.label
+				if meta and meta.name then label = meta.name .. " · " .. label end
+				if meta and meta.tags then label = meta.tags .. " · " .. label end
+				if mode == "pin" then label = (if pinned then "Unpin · " else "Pin · ") .. label end
+				table.insert(items, { label = label, detail = item.detail, key = item.key, group = group })
 			end
 		end
-		if not managing then table.insert(items, { label = "Manage pins…", group = "Actions", manage = true }) end
-		local hint = if managing then "Pin or unpin" else "Project sessions · Type “manage pins”"
-		current:pick({ placeholder = hint .. " · " .. Sidebar.clip(result.root, 100),
-			items = items, action = if managing then "update" else "open" }):next(function(choice, _, after)
+		local hints = { pin = "Pin or unpin", name = "Rename conversation", tags = "Edit tags", fork = "Fork into a new pane" }
+		if not mode then
+			table.insert(items, { label = "Manage pins…", group = "Actions", mode = "pin" })
+			table.insert(items, { label = "Rename conversation…", group = "Actions", mode = "name" })
+			table.insert(items, { label = "Edit tags…", group = "Actions", mode = "tags" })
+			table.insert(items, { label = "Fork saved conversation…", group = "Actions", mode = "fork" })
+		end
+		local hint = if mode then hints[mode] elseif result.truncated then "Newest 100 matches · narrow your search"
+			elseif search then "Saved message matches" else "Project sessions · Filter titles, tags or actions"
+		current:pick({ placeholder = hint .. " · " .. Sidebar.clip(result.root, 100), items = items,
+			action = if mode == "fork" then "fork" elseif mode then "edit" else "open" }):next(function(choice, _, after)
 			if not after or not choice or not active(after) then return end
-			if choice.manage then show(after, result, true); return end
-			if not managing then request(after, choice.key, open_session); return end
-
-			-- Recheck the journal identity without requiring an OMP lease to pin it.
-			local pin = not pins[choice.key]
-			request(after, nil, function(latest, updated)
-				if updated.root ~= result.root then return end
-				for _, item in updated.items do
-					if item.key ~= choice.key then continue end
-					local saved = tern.kv.get(storage) or {}
-					saved[item.key] = pin or nil
-					tern.kv.set(storage, if next(saved) then saved else nil)
-					show(latest, updated)
-					return
+			if choice.mode then show(after, result, choice.mode); return end
+			local key = choice.key
+			if not mode then request(after, key, open_session); return end
+			if mode == "fork" then request(after, key, fork_session, nil, true); return end
+			local previous = labels[key] or {}
+			local function save(ready: Cx, value: string?)
+				-- Recheck journal and prior field without acquiring its session lease.
+				request(ready, nil, function(latest, updated)
+					if updated.root ~= result.root then return end
+					for _, item in updated.items do
+						if item.key ~= key then continue end
+						local store = if mode == "pin" then storage else metadata
+						local data = tern.kv.get(store) or {}
+						if mode == "pin" then
+							data[key] = if pins[key] then nil else true
+						else
+							local fields = data[key] or {}
+							if fields[mode] ~= previous[mode] then
+								latest:toast("info", "Conversation labels changed. Open Project sessions again.")
+								return
+							end
+							fields[mode] = value
+							data[key] = if next(fields) then fields else nil
+						end
+						tern.kv.set(store, if next(data) then data else nil)
+						show(latest, if search then result else updated)
+						return
+					end
+					latest:toast("info", "Conversation changed or disappeared. Open Project sessions again.")
+				end)
+			end
+			if mode == "pin" then save(after, nil); return end
+			after:prompt({ placeholder = if mode == "tags" then "Space-separated tags · blank to clear" else "Local display name · blank to reset",
+				value = previous[mode], action = "save" }):next(function(input, _, ready)
+				if not ready or not input or not active(ready) then return end
+				local value = input:match("^%s*(.-)%s*$") or ""
+				if mode == "tags" then
+					local tags, seen = {}, {}
+					for tag in value:gmatch("[^,%s#]+") do
+						if not seen[tag:lower()] then table.insert(tags, "#" .. tag); seen[tag:lower()] = true end
+					end
+					value = table.concat(tags, " ")
 				end
-				latest:toast("info", "Conversation changed or disappeared. Open Project sessions again.")
+				if #value > 160 or value:find("%c") then ready:toast("error", "Use one line of at most 160 bytes."); return end
+				save(ready, if value ~= "" then value else nil)
 			end)
 		end)
 	end
-	request(cx, nil, show)
+	if not search then request(cx, nil, show); return end
+	cx:prompt({ placeholder = "Search saved project prompts and replies", icon = "search", action = "search" }):next(function(input, _, current)
+		if not current or not input or not active(current) then return end
+		local query = input:match("^%s*(.-)%s*$")
+		if not query or query == "" then return end
+		request(current, nil, show, query)
+	end)
 end
 
 function M.action(cx: Cx, tab: number, act: string)
 	local agent = Agents.source(cx, tab, nil)
-	if act == "history-sessions" then project_sessions(cx, tab, agent); return end
+	if act == "history-sessions" or act == "history-saved" then project_sessions(cx, tab, agent, act == "history-saved"); return end
 	if not agent or Agents.preferred[tab] ~= agent.pane or M.state.pane ~= agent.pane then return end
 	if changed(cx, M.state) then
 		Sidebar.refresh(cx)
 		cx:toast("info", "History changed. Select the message again.")
 		return
 	end
-	if act == "history-search" then
+	if act == `history-fork-{M.state.generation}` then
+		if agent.state ~= "idle" then cx:toast("info", "Wait for OMP to be idle before forking."); return end
+		if Agents.paste_prompts(cx, agent, { "/fork pane" }) then Agents.focus(cx, agent.pane) end
+		return
+	elseif act == "history-search" then
 		local state = M.state
 		cx:prompt({ placeholder = "Search prompts and replies", value = state.query, icon = "search", action = "search" }):next(function(input, _, current)
 			if not current or not input or M.state ~= state or Agents.preferred[tab] ~= agent.pane

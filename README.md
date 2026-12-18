@@ -93,9 +93,13 @@ Sidebar notifications show the event and pane number, never the prompt or reply.
 
 History shows recent prompts, the last completed reply and available timestamps in UTC. On Tern 0.9.57 and later, relative links and images in Markdown replies resolve from the selected agent’s current working directory. Reply previews don’t offer to run shell code blocks. **Search** matches literal text in the latest 1,000 prompts and replies, newest first. Search again to update results or use **Clear** to return to recent activity.
 
-**Project sessions** lists saved local conversations even when OMP isn’t running. Pinned conversations appear first, then recent ones, newest first in each group. Choose **Manage pins…** at the bottom or search for “manage pins” to pin or unpin a conversation. The plugin saves only opaque pin IDs per project. Moving or replacing a journal can break its pin.
+**Project sessions** lists saved local conversations even when OMP isn’t running. Pinned conversations appear first, then recent ones, newest first in each group. Use **Manage pins…**, **Rename conversation…** or **Edit tags…** at the bottom of the picker, then choose a conversation. Clear a name or tag list to reset it. Pins, names and tags stay in local plugin storage per project. They don’t change OMP journals. Moving or replacing a journal can break the association.
 
-Type to filter titles, opening prompt excerpts and project subfolders. Excerpts come from the first 64 KiB after each journal header. The picker follows the selected OMP session, or the workspace terminal if none is selected. It includes subfolders of the same Git root, not nested repositories or other worktrees. Outside Git, it matches the exact folder.
+Type to filter names, tags, titles, opening prompt excerpts and project subfolders. Excerpts come from the first 64 KiB after each journal header. The picker follows the selected OMP session, or the workspace terminal if none is selected. It includes subfolders of the same Git root, not nested repositories or other worktrees. Outside Git, it matches the exact folder.
+
+**Search saved** scans prompts and replies across those journals for literal text, ignoring case. It shows the first match in each of the 100 most recently updated matching conversations. It skips tool output and hidden reasoning and keeps no search index.
+
+**Fork** sends `/fork pane` to the selected idle OMP session with an empty draft. To branch from a journal instead, choose **Fork saved conversation…** in the picker. This opens `omp --fork` in a right split, even if the original session is open. Both require an OMP version with native forks.
 
 Choose a conversation to focus its live pane or resume it in a new tab in its original folder. The sidebar won’t launch a second copy if OMP reports the session is in use or ownership can’t be verified. It reads local journals under `OMP_AGENT_DIR/sessions` when configured, otherwise `~/.omp/agent/sessions` and `~/.pi/agent/sessions`. The list isn’t saved.
 
@@ -144,6 +148,8 @@ When a local agent starts working, the sidebar records fingerprints of dirty fil
 A file edited both before and during a turn appears in both filters. Files that become clean disappear. The filters don’t establish authorship or narrow the diff sent for review. Capture runs asynchronously and can miss early edits. Resuming after a request for input keeps the baseline; reloading the plugin clears it.
 
 ### Servers
+
+Under **Run configurations**, click **Add**, enter a name and an executable (for example `npm`), then set **Arguments** (`run dev`), **Working directory** (`apps/web`, relative to the project root) or **Environment** (`PORT=3000 TITLE="My app"`). Quote spaces in arguments and values. **Save configuration** stores the settings locally for this project. Environment values are plain text, so don’t put secrets here. Only **Run** launches the command, in a new terminal tab.
 
 **Open** and **Preview** use the listener’s IPv4 or IPv6 address. For wildcard binds they use `127.0.0.1` or `[::1]`. **Open** uses your browser. **Preview** opens a browser split beside the workspace and reuses it for other ports in the same tab and project. If you move it to another tab, close it or navigate away, Preview opens a fresh split.
 
@@ -237,7 +243,7 @@ tern plugin types .
 awk '/^export type PaneEvent = /&&seen++{sub(/PaneEvent/,"HostPaneEvent")}1' tern.d.luau > /tmp/tern.d.luau
 luau-lsp analyze --platform=standard --definitions=@tern=/tmp/tern.d.luau window.luau lib/*.luau
 /usr/bin/python3 -m unittest test_servers test_prompt_times test_sessions \
-  test_baseline test_repo_context test_usage
+  test_baseline test_repo_context test_usage test_runs test_session_search
 ./test_window.sh  # requires the standalone luau interpreter
 ```
 

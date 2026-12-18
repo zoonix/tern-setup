@@ -1,5 +1,6 @@
 --!strict
 local Sidebar = require("./sidebar")
+local Runs = require("./runs")
 
 type Cx = WindowCx
 local ui = tern.ui
@@ -157,9 +158,9 @@ local function review(children: { Node }, root: string, selection: { Script }): 
 	return math.ceil(#rows / Sidebar.PAGE)
 end
 
-local function scan_key(state: ServerData, prefs: { [string]: Flags }): string
+local function scan_key(state: ServerData, prefs: { [string]: Flags }, runs: { Runs.Config }): string
 	return tern.sha256(tern.json.encode({ listeners = state.listeners, managed = state.managed, prefs = prefs,
-		offset = Sidebar.offset, revision = Sidebar.revision }))
+		runs = runs, offset = Sidebar.offset, revision = Sidebar.revision }))
 end
 
 function M.view(state: ServerData?): Node
@@ -175,7 +176,8 @@ function M.view(state: ServerData?): Node
 		table.clear(collapsed)
 	end
 	local _, prefs = preferences(root)
-	state.scan_key = scan_key(state, prefs)
+	local runs = Runs.list(root)
+	state.scan_key = scan_key(state, prefs, runs)
 	local selected: { Script }, favorites: { Script } = {}, {}
 	local groups: { [string]: { Script } }, paths: { string } = {}, {}
 	local filter = query:lower()
@@ -208,7 +210,7 @@ function M.view(state: ServerData?): Node
 	end
 	reviewing = nil
 
-	local total = #state.listeners + #state.managed + #favorites
+	local total = #state.listeners + #state.managed + #runs + #favorites
 	for _, path in paths do
 		total += if collapsed[path] then 1 else #groups[path]
 	end
@@ -256,6 +258,18 @@ function M.view(state: ServerData?): Node
 		}))
 		if record.logs then add(ui.text(record.logs)) end
 	end
+	local project_id = tern.sha256(root)
+	add(line({ ui.text("Run configurations"), control("Add", "runs-add=" .. project_id, "Add run configuration") }))
+	for _, run in runs do
+		if not visible() then continue end
+		local token = "=" .. Runs.token(root, run)
+		add(line({
+			label(run.name, run.name),
+			control("Run", "runs-run" .. token, "Run " .. run.name .. " in a new terminal"),
+			control("Edit", "runs-edit" .. token, "Edit run configuration " .. run.name),
+			control("Delete", "runs-delete" .. token, "Delete run configuration " .. run.name),
+		}))
+	end
 	if state.warning then add(ui.text(Sidebar.clip(state.warning, 512))) end
 	if #state.scripts > 0 then
 		add(line({ ui.text("Workspace"), Sidebar.button(if editing then "Done" else "Edit selection", "servers-edit") }))
@@ -274,7 +288,6 @@ function M.view(state: ServerData?): Node
 		add(ui.text("No package.json or composer.json scripts here."))
 	end
 
-	local project_id = tern.sha256(root)
 	local function group(rows: { Script }, path: string?)
 		local folded = path and collapsed[path]
 		local count = if folded then 1 else #rows
@@ -374,7 +387,7 @@ function M.scan(cx: Cx, sidebar: number, target: number?, update: Sidebar.Update
 		end
 		if previous and previous.pane == sidebar and previous.target == target and previous.data.root == root
 			and previous.data.scripts == result.scripts and previous.data.warning == result.warning
-			and previous.data.scan_key == scan_key(result, select(2, preferences(root))) then
+			and previous.data.scan_key == scan_key(result, select(2, preferences(root)), Runs.list(root)) then
 			-- Shell identities are only used by the next scan, not by the view.
 			previous.data.shells = result.shells
 		else
@@ -527,6 +540,14 @@ local function matches_selection(scripts: { Script }, include: Flags, selection:
 	return index == #selection
 end
 
+local function on_target(cx: Cx, tab: number, pane: number, target: number): boolean
+	local focused = cx.session:focused()
+	return Sidebar.selected[tab] == "servers" and cx.session:tab_of(pane) == tab
+		and Sidebar.owns_canvas(cx, pane) and cx.session:tab_of(target) == tab
+		and focused ~= nil and cx.session:tab_of(focused) == tab
+		and Sidebar.workspace_pane(cx, tab, focused, nil) == target
+end
+
 local function start(cx: Cx, pane: number, script: Script?)
 	local state, shown = M.state, Sidebar.shown
 	if not state or state.pane ~= pane or not shown or shown.pane ~= pane or not state.target or not state.data.root then
@@ -536,13 +557,8 @@ local function start(cx: Cx, pane: number, script: Script?)
 	local target, selection = state.target, state.data.selection
 	local revision = Sidebar.revision
 	Sidebar.project_root(cx, target, function(current, root, err)
-		local tab = shown.tab
-		local focused = current.session:focused()
 		if not root or root ~= state.data.root or M.state ~= state or revision ~= Sidebar.revision
-			or Sidebar.shown ~= shown or Sidebar.selected[tab] ~= "servers" or current.session:tab_of(pane) ~= tab
-			or not Sidebar.owns_canvas(current, pane)
-			or current.session:tab_of(target) ~= tab or not focused or current.session:tab_of(focused) ~= tab
-			or Sidebar.workspace_pane(current, tab, focused, nil) ~= target or state.data.selection ~= selection then
+			or Sidebar.shown ~= shown or not on_target(current, shown.tab, pane, target) or state.data.selection ~= selection then
 			current:toast("info", "Servers changed. Try again.", err)
 			return
 		end
@@ -631,6 +647,24 @@ function M.action(cx: Cx, event: CanvasAction): boolean
 	local target, data = state.target, state.data
 	local root = data.root
 	if not target or not root then return false end
+	if event.act:match("^runs%-") then
+		local shown, revision = Sidebar.shown, Sidebar.revision
+		local cwd = Sidebar.local_cwd(cx, target)
+		if not shown or shown.pane ~= event.pane or not cwd then return true end
+		local tab = shown.tab
+		if cx.session:focused() == event.pane then Sidebar.refocus(cx, tab) end
+		Runs.action(cx, event, root, cwd, function(current, repaint)
+			local latest = M.state
+			local active = Sidebar.shown
+			if revision ~= Sidebar.revision or not active or active.tab ~= tab or active.pane ~= event.pane
+				or not latest or latest.pane ~= event.pane
+				or latest.target ~= target or latest.data.root ~= root or Sidebar.local_cwd(current, target) ~= cwd
+				or not on_target(current, tab, event.pane, target) then return false end
+			if repaint then redraw(current, event.pane, latest.data) end
+			return true
+		end)
+		return true
+	end
 	if event.act == "start-workspace" then
 		if data.selection and event.value == workspace_id(root, data.selection) then
 			M.start_workspace(cx, event.pane)

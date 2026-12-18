@@ -661,7 +661,8 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 			return true
 		end
 		local handled = Servers.action(cx, event)
-		if handled and event.act ~= "servers-search" and not event.act:match("^show%-output") then Sidebar.refocus(cx, tab) end
+		if handled and event.act ~= "servers-search" and not event.act:match("^show%-output")
+			and not event.act:match("^runs%-") then Sidebar.refocus(cx, tab) end
 		return handled
 	elseif Sidebar.selected[tab] == "changes" then
 		return Changes.action(cx, tab, event)

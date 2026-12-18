@@ -278,9 +278,9 @@ function M.no_session(): Node
 	return ui.node("empty", { icon = "app-omp", title = "No OMP session in this tab", text = "Run omp here to follow it." })
 end
 
-function M.local_helper(argv: { string }, stdin: string, done: (cx: Cx, value: any) -> ()): boolean
+function M.local_helper(argv: { string }, stdin: string, done: (cx: Cx, value: any) -> (), timeout: number?): boolean
 	return pcall(function()
-		tern.process.run(argv, { stdin = stdin, timeout_ms = 5000 }, function(result: ProcessResult, current: Cx?)
+		tern.process.run(argv, { stdin = stdin, timeout_ms = timeout or 5000 }, function(result: ProcessResult, current: Cx?)
 			if not current then return end
 			if result.status ~= 0 then done(current, nil); return end
 			local decoded, value = pcall(tern.json.decode, result.stdout)

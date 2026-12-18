@@ -68,6 +68,17 @@ class SessionTests(unittest.TestCase):
             path.unlink()
             self.assertIn('error', sessions.main(self.root, key))
 
+    def test_fork_uses_verified_source_and_separate_identity(self):
+        path = self.journal('fork this; $(echo bad)', self.root)
+        key = self.rows()[0]['key']
+        with patch.dict(os.environ, OMP_AGENT_DIR=str(self.base)):
+            launch = sessions.main(self.root, key, 'fork')
+            self.assertEqual(shlex.split(launch['command'])[1:], ['--fork', str(path)])
+            self.assertEqual(launch['cwd'], str(self.root))
+            path.rename(self.base / 'previous')
+            self.journal(path.stem, self.root)
+            self.assertIn('error', sessions.main(self.root, key, 'fork'))
+
     def test_lease_and_literal_resume_path(self):
         path = self.journal('one; $(echo bad)', self.root)
         row = self.rows()[0]
