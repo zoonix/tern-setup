@@ -2,6 +2,7 @@
 local Sidebar = require("./sidebar")
 local Agents = require("./agents")
 local Review = require("./review")
+local Followups = require("./followups")
 
 type Cx = WindowCx
 local ui = tern.ui
@@ -15,7 +16,7 @@ type Preview = { row: Change, patch: string?, error: string?, loading: boolean?,
 local preview_id = 0
 type Fingerprints = { [string]: string }
 type Baseline = { pane: number, root: string?, files: Fingerprints?, pending: boolean, filter: string }
-type Context = { panel: Node }
+type Context = { panel: Node, pull: Followups.Pull?, version: string?, due: number, loading: boolean }
 type Changes = { pane: number, root: string, repo: GitRepo, target: number, cwd: string, context: Context?,
 	status: GitStatus, rows: { Change }, preview: Preview?, baseline: Baseline?,
 	pending: { [string]: Change }?, reads: { [string]: { preview: Preview? } }? }
@@ -185,6 +186,7 @@ function M.view(root: string, status: GitStatus, preview: Preview?, baseline: Ba
 	table.insert(children, 1, ui.node("row", { justify = "between", align = "center", wrap = true }, {
 		ui.text(if total == 1 then "1 change" else `{total} changes`),
 		Sidebar.button("PR & worktrees", "repo-context", { on = context ~= nil }),
+		Sidebar.button("Tests", "workspace-tests", { title = "Open workspace Test Explorer" }),
 		Sidebar.button("Open Git", "open-git", { icon = "branch" }),
 	}))
 	if review and #review.comments > 0 then table.insert(children, 2, Review.feedback(review)) end
@@ -202,9 +204,46 @@ local function same_repo(a: GitRepo, b: GitRepo): boolean
 	return a.root == b.root and a.branch == b.branch and a.head == b.head and a.upstream == b.upstream
 end
 
-local function context_panel(result: any): Node
-	if not result then return ui.text("Could not read repository details.") end
-	local nodes = { ui.text(Sidebar.clip(result.pr, 240)), ui.rule(`Worktrees ({result.total})`) }
+local function context_panel(result: any, context: Context): Node
+	if not result then return ui.text("Could not read repository details. Reopen to retry.") end
+	local nodes = { ui.text(Sidebar.clip(result.pr, 240)) }
+	local controls = { Sidebar.button("Refresh", "pr-refresh") }
+	local pull = context.pull
+	if pull and context.version then
+		local token = "=" .. context.version
+		table.insert(controls, Sidebar.button("Open PR", "pr-open" .. token))
+		if pull.complete and pull.state == "OPEN" then
+			table.insert(controls, Sidebar.button("Draft fix", "pr-draft" .. token))
+			table.insert(controls, Sidebar.button("Watch", "pr-watch" .. token, { title = "Watch for completed checks or review changes" }))
+		end
+		local passed, failed, pending = 0, 0, 0
+		for _, check in pull.checks do
+			if check.status == "pass" then passed += 1
+			elseif check.status == "fail" then failed += 1
+			elseif check.status == "pending" then pending += 1 end
+		end
+		if not pull.complete then table.insert(nodes, ui.text("Partial GitHub data · open the PR for full results.")) end
+		table.insert(nodes, ui.rule(`Checks ({#pull.checks})`))
+		table.insert(nodes, ui.text(`{passed} passed · {failed} failed · {pending} pending · {#pull.checks - passed - failed - pending} skipped`))
+		local shown = 0
+		for _, check in pull.checks do
+			if check.status ~= "fail" and check.status ~= "pending" then continue end
+			if shown == 6 then break end
+			shown += 1
+			table.insert(nodes, ui.node("text", { text = Sidebar.clip(check.name, 90),
+				tone = if check.status == "fail" then "error" else "pending", title = check.status .. " · " .. check.name }))
+		end
+		if failed + pending > shown then table.insert(nodes, ui.text(`+{failed + pending - shown} more on GitHub`)) end
+		table.insert(nodes, ui.rule(`Unresolved threads ({#pull.threads})`))
+		for i, thread in pull.threads do
+			if i > 4 then table.insert(nodes, ui.text(`+{#pull.threads - 4} more on GitHub`)); break end
+			local line = if type(thread.line) == "number" then ":" .. thread.line else ""
+			table.insert(nodes, ui.text(Sidebar.clip(thread.path, 90) .. line))
+			table.insert(nodes, ui.node("text", { text = Sidebar.clip(thread.body, 180), tone = "muted" }))
+		end
+	end
+	table.insert(nodes, 2, ui.node("row", { wrap = true }, controls))
+	table.insert(nodes, ui.rule(`Worktrees ({result.total})`))
 	for _, tree in result.trees do
 		local name = (if tree.current then "Here · " else "") .. tree.name
 		table.insert(nodes, ui.node("text", { text = Sidebar.clip(name, 100), tone = if tree.current then "accent" else "default" }))
@@ -214,16 +253,15 @@ local function context_panel(result: any): Node
 	return ui.col(nodes)
 end
 
-local function toggle_context(cx: Cx, state: Changes)
-	if state.context then
-		state.context = nil
-		draw_changes(cx, state)
-		return
-	end
+local function refresh_context(cx: Cx, state: Changes)
 	if Sidebar.local_cwd(cx, state.target) ~= state.cwd then return end
-	local context = { panel = ui.text("Reading PR and worktrees…") }
-	state.context = context
-	draw_changes(cx, state)
+	local context: Context = state.context or { panel = ui.text("Reading PR and worktrees…"), due = 0, loading = false }
+	if context.loading then return end
+	context.loading = true
+	if not state.context then
+		state.context = context
+		draw_changes(cx, state)
+	end
 	local function done(current: Cx, result: any)
 		if not M.state or M.state.context ~= context then return end
 		current.git:repo(state.target):next(function(repo, _, fresh)
@@ -235,11 +273,16 @@ local function toggle_context(cx: Cx, state: Changes)
 				Sidebar.refresh(fresh)
 				return
 			end
-			context.panel = context_panel(result)
+			context.loading = false
+			context.due = tern.now() + 60000
+			local pull = if result and type(result.pull) == "table" then result.pull else nil
+			context.pull = pull
+			context.version = if pull then Followups.version(pull) else nil
+			context.panel = context_panel(result, context)
 			draw_changes(fresh, latest)
 		end)
 	end
-	if not Sidebar.local_helper({ "/usr/bin/python3", "repo_context.py", state.root }, "", done) then done(cx, nil) end
+	Followups.snapshot(cx, state.root, done)
 end
 
 -- Background reads share a window budget, even while an old scan is draining.
@@ -405,6 +448,7 @@ function M.scan(cx: Cx, sidebar: number, target: number?, update: Sidebar.Update
 					context = context, status = visible, rows = rows, baseline = baseline }
 				M.state = state
 				update(current, body)
+				if context and context.due <= tern.now() then refresh_context(current, state) end
 				if preview then
 					for _, row in rows do
 						if same_change(row, preview.row) then
@@ -553,7 +597,30 @@ function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 		return true
 	end
 	if event.act == "repo-context" then
-		toggle_context(cx, state)
+		if state.context then state.context = nil; draw_changes(cx, state) else refresh_context(cx, state) end
+		return true
+	end
+	if event.act:match("^pr%-") then
+		local context = state.context
+		if not context or Sidebar.local_cwd(cx, state.target) ~= state.cwd then return true end
+		if event.act == "pr-refresh" then refresh_context(cx, state); return true end
+		local pull = context.pull
+		if not pull or event.value ~= context.version then cx:toast("info", "PR refreshed. Choose again."); return true end
+		if event.act == "pr-open" then
+			if pull.url:match("^https://") then cx:open(pull.url) end
+		elseif pull.complete and pull.state == "OPEN" then
+			if event.act == "pr-watch" then
+				Followups.watch(cx, state.target, state.cwd, state.repo, pull)
+			elseif event.act == "pr-draft" then
+				local pane = Agents.preferred[tab]
+				if not pane then cx:toast("info", "Choose an OMP session first."); return true end
+				local version = context.version
+				Followups.draft(cx, tab, pane, state.root, state.repo.branch, pull, function(current)
+					return M.state ~= nil and M.state.context == context and context.version == version
+						and Sidebar.owns_canvas(current, state.pane) and Sidebar.local_cwd(current, state.target) == state.cwd
+				end)
+			end
+		end
 		return true
 	end
 	if event.act == "open-git" then

@@ -26,6 +26,8 @@ Tested with Tern 0.9.60 on macOS. Changes, Servers, Scratch and the external app
 | Project sessions | `/usr/bin/python3`, Git, Tern and a local OMP installation supporting `omp session lease --json`. |
 | Git turn filters | `/usr/bin/python3` and Git |
 | PR & worktrees | `/usr/bin/python3` and Git. PR status also needs an authenticated GitHub CLI (`gh`). |
+| Usage | `/usr/bin/python3` and a local OMP installation supporting `omp usage --json`. |
+| Tests | [Test Explorer](https://github.com/sneaky-bulgarian/tern-plugins/tree/main/tern-testview) installed on the local Tern host. |
 | Servers | `/usr/bin/python3`, macOS `lsof` and the project’s package manager to run scripts. Reading `pnpm-workspace.yaml` also requires `/usr/bin/ruby`. |
 
 ### Widgets
@@ -35,6 +37,7 @@ Open **Edit widgets…** to add any of these controls:
 - **OMP Sidebar** toggles the pane. Place it last to keep it on the right. The header button hides the pane.
 - **Agent attention** cycles through waiting agents. If nobody is waiting, it opens the inbox when there are unread turns, otherwise the live overview.
 - **Inbox** shows the unread count. Click it for the three latest completions without opening the sidebar. You can **Focus** a live agent, **Mark read**, or **Dismiss** from the card. Choose **Open full inbox** for all retained turns and longer previews.
+- **OMP usage** shows the lowest reported percentage left across local accounts, not the selected pane’s context window. Open **Show OMP usage and quotas** for provider limits and local reset times. The widget checks every five minutes while displayed and retries failures after 30 seconds. The sidebar keeps readings in memory and omits account identifiers.
 - **Open in Zed**, **Open in VS Code** and **Open in GitHub Desktop** open the focused project’s Git root in the installed app. Zed and VS Code also accept a folder outside Git. Place these widgets before **OMP Sidebar** to group them, or use the **Open project in …** palette commands.
 
 ## Using the sidebar
@@ -99,9 +102,21 @@ While History is visible, it checks the latest eight messages for idle conversat
 
 Todo shows the selected agent’s live checklist and progress. **Add** appends an item. Click the box beside an open item to mark it done. Both actions run OMP’s `/todo` command, so send or clear any draft first. Complete tasks with ambiguous labels or surrounding whitespace directly in OMP.
 
+### Follow-ups
+
+Open **Agents → Follow-ups** to watch a working local agent’s next completion or failure. For GitHub, choose **Changes → PR & worktrees → Watch**. The sidebar checks once a minute for a change in submitted reviews, unresolved threads or completed checks. You can switch tabs or close the sidebar while waiting.
+
+A toast announces the first matching event. Return to **Follow-ups** to draft or dismiss the result, or stop a pending watch. Choose an idle OMP session in the same folder for an agent result, or the same checkout and branch for a PR. Drafts can include an agent reply excerpt or GitHub feedback. Review the text before pressing Enter. The sidebar never sends a follow-up automatically or replaces an existing draft.
+
+Watches belong to this window and disappear on plugin reload. Closing the source pane cancels a pending watch. PR watches stop if the PR changes identity, closes or fails to refresh three times in a row.
+
 ### Changes
 
-**PR & worktrees** shows the current checkout first, then up to four other worktrees with their branches and paths. On a branch, opening the panel asks `gh` for the associated GitHub pull request, including its state and review decision. Local worktrees remain visible if GitHub is unavailable. Close and reopen the panel to refresh. Switching branches or commits clears the snapshot.
+**PR & worktrees** shows the current checkout first, then up to four other worktrees. On a branch, it asks `gh` for the associated pull request, review decision, check results and unresolved threads. The panel refreshes about once a minute while visible. Use **Refresh** for an immediate update or **Open PR** for the full discussion. Switching branches or commits clears the panel. Local worktrees remain visible if GitHub is unavailable.
+
+**Draft fix** rechecks the PR and puts failed checks and unresolved feedback into an empty OMP composer for the same checkout and branch. Partial GitHub results disable drafting and watching. The sidebar reads at most 100 checks, latest reviews and threads each.
+
+**Tests** opens Test Explorer beside the workspace. To enable it, run `tern plugin install github.com/sneaky-bulgarian/tern-plugins/tern-testview`. Only open trusted projects: test discovery can import project code. Choose a test or suite and press Enter to run it, select a failure to see its trace, or press O to open the source. Test Explorer stores results separately and adds a Python hook through `PYTHONPATH` in new panes to follow pytest and unittest runs, including agent runs. Its **Follow test runs in panes (on/off)** command controls that hook. Run Vitest and Jest from the explorer itself.
 
 Open a filename in the editor or click **Diff** for an inline preview. **Hide** closes the preview. A partially staged file has separate staged and working-tree entries. **Copy patch** copies the full returned patch even when the preview is shortened. If a refresh replaces the row or preview before your click arrives, select it again. **Open Git** opens Tern’s Git block.
 
@@ -171,6 +186,9 @@ Switching sidebar views or hiding the sidebar saves and closes the floating edit
 | — | Toggle OMP sidebar | `plugin.omp-sidebar.toggle` |
 | — | Show agent control center | `plugin.omp-sidebar.agents` |
 | — | Show agent completion inbox | `plugin.omp-sidebar.inbox` |
+| — | Show OMP usage and quotas | `plugin.omp-sidebar.usage` |
+| — | OMP follow-ups | `plugin.omp-sidebar.follow-ups` |
+| — | Open workspace Test Explorer | `plugin.omp-sidebar.tests` |
 | — | Configure OMP agent notifications | `plugin.omp-sidebar.notifications` |
 | — | Search OMP history | `plugin.omp-sidebar.search-history` |
 | — | Copy last OMP reply | `plugin.omp-sidebar.copy-last-reply` |
@@ -212,7 +230,7 @@ tern plugin types .
 awk '/^export type PaneEvent = /&&seen++{sub(/PaneEvent/,"HostPaneEvent")}1' tern.d.luau > /tmp/tern.d.luau
 luau-lsp analyze --platform=standard --definitions=@tern=/tmp/tern.d.luau window.luau lib/*.luau
 /usr/bin/python3 -m unittest test_servers test_prompt_times test_sessions \
-  test_baseline test_repo_context
+  test_baseline test_repo_context test_usage
 ./test_window.sh  # requires the standalone luau interpreter
 ```
 

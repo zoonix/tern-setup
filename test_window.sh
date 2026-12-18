@@ -40,7 +40,7 @@ local modules = {}
 
 local function require(path) return assert(modules[path], path) end
 LUA
-for name in sidebar agents todo scratch history review changes servers commands; do
+for name in sidebar agents usage followups todo scratch history review changes servers commands; do
     printf 'modules["./%s"] = (function()\n' "$name" >> "$file"
     cat "lib/$name.luau" >> "$file"
     printf 'end)()\nmodules["./lib/%s"] = modules["./%s"]\n' "$name" "$name" >> "$file"
@@ -2006,6 +2006,94 @@ do
     assert(serverButton(Servers.view(data), 'start-' .. data.scripts[Sidebar.PAGE+1].id))
     serverAction('package-' .. data.scripts[1].id)
     assert(Sidebar.offset == 0 and not serverButton(Servers.view(data), 'page-next'))
+end
+do
+    local focused, opened, picked, callback, reply, repoReply, editor, draft = 1, nil, nil, nil, nil, nil, '', nil
+    local agent = {pane=1, command='omp', cwd='/demo', state='working', last_message='Result details'}
+    local demo = {
+        hosts={list=function() return {{kind='local',panes={1}}, {kind='remote',panes={2}}} end},
+        session={focused=function() return focused end, tab_of=function() return 1 end,
+            pane=function() return {kind='terminal',cwd='/demo'} end,
+            surface=function() return {main={k='editor',p={sendable=true,text=editor}}} end},
+        agents={list=function() return {agent} end},
+        git={repo=function() return {next=function(_,fn) repoReply=fn end} end},
+        pick=function(_,opts) picked=opts.items; return {next=function(_,fn) callback=fn end} end,
+        new_block=function(_,kind,args) opened={kind,args[1]}; return 5 end,
+        layout={focus=function(_,id) focused=id end}, toast=ignore,
+        run=function(_,pane,text) assert(pane==1); draft=text end,
+    }
+    Agents.preferred[1]=1
+    commands.tests(demo)
+    assert(opened[1]=='testview.explorer' and opened[2]=='/demo')
+    focused, opened=2,nil
+    commands.tests(demo)
+    assert(not opened)
+    focused=1
+    local function choose(prefix)
+        picked=nil
+        commands['follow-ups'](demo)
+        for _,entry in picked or {} do
+            if entry.label:sub(1,#prefix)==prefix then callback(entry,nil,demo); return true end
+        end
+        return false
+    end
+    assert(choose('Watch agent'))
+    agent.state='idle'
+    Followups.finished(demo,{pane=1,result='done'})
+    assert(not draft)
+    editor='my work'
+    assert(choose('Draft') and not draft)
+    editor=''
+    assert(choose('Draft') and draft:find('Result details',1,true) and draft:sub(-6)=='\27[201~')
+    assert(not choose('Draft'))
+    draft=nil
+    local original=Sidebar.local_helper
+    Sidebar.local_helper=function(_,_,done) reply=done; return true end
+    local pull={id='PR_test',number=42,head='abc',state='OPEN',title='Title',reviews='',review='',complete=true,
+        checks={{name='CI',status='pending'}},threads={}}
+    local repo={root='/demo',branch='main'}
+    Followups.watch(demo,1,'/demo',repo,pull)
+    timers[#timers](demo)
+    local failed=table.clone(pull)
+    failed.checks={{name='CI',status='fail'}}
+    reply(demo,{pull=failed})
+    assert(not draft and choose('Draft'))
+    reply(demo,{pull=pull})
+    assert(not draft and not repoReply)
+    assert(choose('Draft'))
+    reply(demo,{pull=failed})
+    repoReply({root='/other',branch='main'},nil,demo)
+    assert(not draft and choose('Draft'))
+    reply(demo,{pull=failed})
+    Agents.preferred[1]=2
+    repoReply(repo,nil,demo)
+    Agents.preferred[1]=1
+    assert(not draft and choose('Draft'))
+    reply(demo,{pull=failed})
+    repoReply(repo,nil,demo)
+    assert(draft:find('Failed: CI',1,true) and draft:sub(-6)=='\27[201~')
+    draft=nil
+    Followups.watch(demo,1,'/demo',repo,pull)
+    timers[#timers](demo)
+    local review=table.clone(pull)
+    review.threads={{id='thread',updated='comment',path='main.py',body='Check race',line=3}}
+    reply(demo,{pull=review})
+    assert(not draft and choose('Draft'))
+    reply(demo,{pull=review})
+    repoReply(repo,nil,demo)
+    assert(draft:find('main.py:3 · Check race',1,true))
+    Followups.watch(demo,1,'/demo',repo,pull)
+    timers[#timers](demo)
+    assert(choose('Stop watching'))
+    reply(demo,{pull=failed})
+    assert(not choose('Draft'))
+    widgets.usage.render()
+    timers[#timers](demo)
+    reply(demo,{rows={{label='Codex · 5h',text='62% left',fraction=0.62}}})
+    assert(widgets.usage.render().value==0.62)
+    commands.usage(demo)
+    assert(picked[1].detail=='62% left')
+    Sidebar.local_helper=original
 end
 print('Window regression checks passed')
 LUA

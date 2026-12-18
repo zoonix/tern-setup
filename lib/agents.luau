@@ -671,6 +671,7 @@ function M.view(cx: Cx, only_changed: boolean?): Node?
 	local children = { ui.node("row", { justify = "between", align = "center", wrap = true }, {
 		ui.text(`Agents ({#agents})`),
 		Sidebar.button(if M.unread > 0 then `Inbox ({M.unread})` else "Inbox", "inbox-toggle"),
+		Sidebar.button("Follow-ups", "follow-ups"),
 		Sidebar.button("New agent", "new-agent", { icon = "plus" }),
 	}) }
 	if #agents == 0 then table.insert(children, ui.text("No active agents in this window."))
