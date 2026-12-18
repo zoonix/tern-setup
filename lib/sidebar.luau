@@ -56,12 +56,12 @@ function M.owns_canvas(cx: Cx, pane: number): boolean
 end
 
 M.work = {} :: { [number]: number } -- the terminal or agent pane last focused in each tab
-M.roots = {} :: { [string]: { path: string, expires: number } }
+M.roots = {} :: { [string]: { path: string, expires: number, git: boolean } }
 
 local ROOT_TTL = 30000
 local prune_due = 0
 
-local function cache_root(cwd: string, root: string, now: number)
+function M.cache_root(cwd: string, root: string, now: number, git: boolean)
 	-- Sweep on writes at most once per TTL, without keeping an idle timer.
 	if now >= prune_due then
 		prune_due = now + ROOT_TTL
@@ -69,7 +69,7 @@ local function cache_root(cwd: string, root: string, now: number)
 			if entry.expires <= now then M.roots[dir] = nil end
 		end
 	end
-	M.roots[cwd] = { path = root, expires = now + ROOT_TTL }
+	M.roots[cwd] = { path = root, expires = now + ROOT_TTL, git = git }
 end
 
 local function pane_host(cx: Cx, pane: number): ManagedHost?
@@ -315,7 +315,7 @@ function M.apply_repo(cx: Cx, active: Project, repo: GitRepo?, mode: string)
 	active.root, active.repo = root, repo
 	local now = tern.now()
 	if repo then
-		cache_root(active.cwd, root, now)
+		M.cache_root(active.cwd, root, now, true)
 	else
 		M.roots[active.cwd] = nil
 		active.added, active.removed = nil, nil
@@ -394,17 +394,17 @@ function M.project_root(cx: Cx, pane: number, done: (Cx, string?, string?) -> ()
 		if known.expires > tern.now() then done(cx, known.path); return end
 		M.roots[cwd] = nil
 	end
-	local function resolved(current: Cx, root: string?, err: string?)
+	local function resolved(current: Cx, root: string?, err: string?, git: boolean?)
 		if M.local_cwd(current, pane) ~= cwd then
 			done(current, nil, "The project changed. Try again.")
 			return
 		end
-		if root then cache_root(cwd, root, tern.now()) end
+		if root then M.cache_root(cwd, root, tern.now(), git == true) end
 		done(current, root, err)
 	end
 	cx.git:repo(pane):next(function(repo, err, current)
 		if not current then return end
-		if repo then resolved(current, repo.root); return end
+		if repo then resolved(current, repo.root, nil, true); return end
 		if M.local_cwd(current, pane) ~= cwd then resolved(current, nil, err); return end
 		if not M.local_helper({ "/usr/bin/python3", "servers.py", cwd, "root" }, "", function(latest, result)
 			resolved(latest, result and result.root, (result and result.error) or err)

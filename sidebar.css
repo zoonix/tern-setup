@@ -44,6 +44,8 @@
 
 /* One pixel is 3px. Stack the face and hands over the shared chassis. */
 .sf-button[data-role^="omp-bot-"] {
+	position: relative;
+	--ink: #53ffa2;
 	width: 62px;
 	height: 60px;
 	min-height: 60px;
@@ -64,37 +66,87 @@
 	filter: retro() crt();
 }
 .sf-button[data-role^="omp-bot-"]:hover { background-color: #234255 !important; }
-[data-role="omp-unit-relay"] .sf-button {
+[data-role^="omp-unit-"][data-role$="-selected"] {
+	background-color: #173449;
+	box-shadow: inset 0 0 0 1px #94cfff;
+	border-radius: 8px;
+}
+[data-role^="omp-unit-relay"] .sf-button {
 	--antenna: var(--lit) 16px 3px / 3px 12px, var(--lit) 43px 3px / 3px 12px;
 	--helmet: var(--lit) 13px 12px / 36px 27px;
 	--eyes: var(--lit) 19px 24px / 24px 3px;
 }
-[data-role="omp-unit-pilot"] .sf-button {
+[data-role^="omp-unit-pilot"] .sf-button {
 	--antenna: var(--lit) 22px 6px / 18px 3px, var(--lit) 28px 9px / 6px 6px;
 	--helmet: var(--lit) 13px 12px / 36px 27px, var(--lit) 7px 21px / 48px 9px;
 	--eyes: var(--lit) 19px 21px / 9px 6px, var(--lit) 34px 21px / 9px 6px;
 }
-[data-role="omp-unit-rover"] .sf-button {
+[data-role^="omp-unit-rover"] .sf-button {
 	--antenna: var(--lit) 13px 3px / 9px 6px, var(--lit) 16px 9px / 3px 6px;
 	--helmet: var(--lit) 10px 15px / 42px 21px, var(--lit) 19px 12px / 24px 27px;
 	--eyes: var(--lit) 25px 21px / 12px 9px, var(--lit) 22px 24px / 18px 3px;
 }
-[data-role="omp-unit-spark"] .sf-button {
+[data-role^="omp-unit-spark"] .sf-button {
 	--antenna: var(--lit) 13px 6px / 6px 12px, var(--lit) 43px 6px / 6px 12px,
 		var(--lit) 19px 9px / 3px 6px, var(--lit) 40px 9px / 3px 6px;
 	--helmet: var(--lit) 13px 12px / 36px 24px, var(--lit) 19px 36px / 24px 3px;
 	--eyes: var(--lit) 19px 21px / 6px 6px, var(--lit) 34px 21px / 6px 6px;
 }
-.sf-button[data-role="omp-bot-idle"] {
-	--ink: #90baff;
+.sf-button[data-role="omp-bot-idle"],
+.sf-button[data-role="omp-bot-later"] {
 	--eyes: var(--lit) 19px 27px / 9px 3px, var(--lit) 34px 27px / 9px 3px,
 		var(--lit) 40px 3px / 12px 3px, var(--lit) 43px 6px / 6px 3px, var(--lit) 40px 9px / 12px 3px;
+}
+.sf-button[data-role="omp-bot-idle"] {
+	--ink: #90baff;
 	animation: omp-breathe 3.2s ease-in-out infinite;
 }
-.sf-button[data-role="omp-bot-working"] {
-	--ink: #53ffa2;
+.sf-button[data-role="omp-bot-later"] { --ink: #c99c5e; }
+.sf-button[data-role="omp-bot-working"],
+.sf-button[data-role="omp-bot-writing"] {
 	--arms: var(--lit) 4px 39px / 6px 12px, var(--lit) 52px 39px / 6px 12px, var(--lit) 10px 48px / 42px 3px;
 	animation: omp-type 1.2s ease-in-out infinite;
+}
+.sf-button[data-role="omp-bot-writing"] { animation-duration: 540ms; }
+/* Move the display pixels independently of the helmet. */
+.sf-button[data-role="omp-bot-reading"],
+.sf-button[data-role="omp-bot-testing"],
+.sf-button[data-role="omp-bot-thinking"] { --eyes: none; }
+.sf-button[data-role="omp-bot-reading"]::after,
+.sf-button[data-role="omp-bot-testing"]::after,
+.sf-button[data-role="omp-bot-thinking"]::after {
+	content: "";
+	position: absolute;
+	pointer-events: none;
+	background: var(--ink);
+}
+.sf-button[data-role="omp-bot-reading"]::after {
+	left: 19px;
+	top: 21px;
+	width: 6px;
+	height: 9px;
+	box-shadow: 12px 0 var(--ink);
+	animation: omp-scan 900ms ease-in-out alternate infinite;
+}
+.sf-button[data-role="omp-bot-testing"]::after {
+	left: 19px;
+	top: 22px;
+	width: 24px;
+	height: 6px;
+	background: repeating-linear-gradient(to right, var(--ink) 0 3px, transparent 3px 6px);
+	animation: omp-lights 1.2s steps(3) infinite;
+}
+.sf-button[data-role="omp-bot-thinking"]::after {
+	left: 22px;
+	top: 24px;
+	width: 3px;
+	height: 3px;
+	box-shadow: 9px 0 var(--ink), 18px 0 var(--ink);
+	animation: omp-dots 1.6s ease-in-out infinite;
+}
+.sf-button[data-role="omp-bot-compacting"] {
+	transform-origin: bottom;
+	animation: omp-compress 1.4s ease-in-out infinite;
 }
 .sf-button[data-role="omp-bot-waiting_input"] {
 	--ink: #ffbf56;
@@ -115,8 +167,20 @@
 		var(--lit) 19px 27px / 3px 3px, var(--lit) 25px 27px / 3px 3px,
 		var(--lit) 34px 21px / 3px 3px, var(--lit) 40px 21px / 3px 3px, var(--lit) 37px 24px / 3px 3px,
 		var(--lit) 34px 27px / 3px 3px, var(--lit) 40px 27px / 3px 3px;
-	animation: omp-pulse 3s ease-in-out infinite;
+	animation: omp-glitch 2.8s steps(1) infinite;
 }
+@keyframes omp-glitch {
+	4% { transform: translateX(-3px); opacity: .65; }
+	7% { transform: translateX(3px) skewX(-5deg); }
+	10% { transform: none; opacity: 1; }
+}
+@keyframes omp-scan { to { transform: translateX(6px); } }
+@keyframes omp-lights {
+	from { width: 6px; }
+	75%, to { width: 24px; }
+}
+@keyframes omp-dots { 50% { transform: translateY(-3px); } }
+@keyframes omp-compress { 50% { transform: scaleY(.6); } }
 @keyframes omp-breathe { 50% { transform: translateY(-4px); } }
 @keyframes omp-type {
 	20% { transform: translate(-1px, 4px); }
@@ -125,6 +189,11 @@
 }
 @keyframes omp-pulse { 50% { opacity: .58; } }
 @keyframes omp-hop { 50% { transform: translateY(-7px); } }
+.sf-paused .sf-button[data-role^="omp-bot-"],
+.sf-paused .sf-button[data-role^="omp-bot-"]::after,
+.sf-covered .sf-button[data-role^="omp-bot-"],
+.sf-covered .sf-button[data-role^="omp-bot-"]::after { animation-play-state: paused; }
 @media (prefers-reduced-motion: reduce) {
-	.sf-button[data-role^="omp-bot-"] { animation: none; }
+	.sf-button[data-role^="omp-bot-"],
+	.sf-button[data-role^="omp-bot-"]::after { animation: none; }
 }

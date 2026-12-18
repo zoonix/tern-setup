@@ -1,6 +1,7 @@
 --!strict
 local Sidebar = require("./sidebar")
 local Agents = require("./agents")
+local Projects = require("./projects")
 local Review = require("./review")
 local Followups = require("./followups")
 
@@ -16,7 +17,11 @@ type Preview = { row: Change, patch: string?, error: string?, loading: boolean?,
 local preview_id = 0
 type Fingerprints = { [string]: string }
 type Baseline = { pane: number, root: string?, files: Fingerprints?, pending: boolean, filter: string }
-type Context = { panel: Node, pull: Followups.Pull?, version: string?, due: number, loading: boolean }
+type Details = { pr: string, total: number, trees: { { path: string, name: string, current: boolean } } }
+type Link = { path: string, id: number, count: number, panes: { [number]: boolean } }
+type Context = { panel: Node, pull: Followups.Pull?, version: string?, due: number, loading: boolean,
+	details: Details?, links: { Link } }
+local link_id = 0
 type Changes = { pane: number, root: string, repo: GitRepo, target: number, cwd: string, context: Context?,
 	status: GitStatus, rows: { Change }, preview: Preview?, baseline: Baseline?,
 	pending: { [string]: Change }?, reads: { [string]: { preview: Preview? } }? }
@@ -204,7 +209,7 @@ local function same_repo(a: GitRepo, b: GitRepo): boolean
 	return a.root == b.root and a.branch == b.branch and a.head == b.head and a.upstream == b.upstream
 end
 
-local function context_panel(result: any, context: Context): Node
+local function context_panel(result: Details?, context: Context): Node
 	if not result then return ui.text("Could not read repository details. Reopen to retry.") end
 	local nodes = { ui.text(Sidebar.clip(result.pr, 240)) }
 	local controls = { Sidebar.button("Refresh", "pr-refresh") }
@@ -244,18 +249,55 @@ local function context_panel(result: any, context: Context): Node
 	end
 	table.insert(nodes, 2, ui.node("row", { wrap = true }, controls))
 	table.insert(nodes, ui.rule(`Worktrees ({result.total})`))
-	for _, tree in result.trees do
+	for index, tree in result.trees do
 		local name = (if tree.current then "Here · " else "") .. tree.name
-		table.insert(nodes, ui.node("text", { text = Sidebar.clip(name, 100), tone = if tree.current then "accent" else "default" }))
-		table.insert(nodes, ui.node("text", { text = Sidebar.clip(tree.path, 160), tone = "muted" }))
+		local heading = ui.node("text", { text = Sidebar.clip(name, 100), tone = if tree.current then "accent" else "default" })
+		local path = Sidebar.clip(tree.path, 160)
+		local link = context.links[index]
+		if link.count > 0 then
+			local label = if link.count == 1 then "Open" else `Open ({link.count})`
+			local action = (if link.count == 1 then "Focus agent" else `Choose from {link.count} agents`) .. " · " .. path
+			heading = ui.node("row", { justify = "between", align = "center", wrap = true }, {
+				heading, Sidebar.button(label, `worktree-open-{index}={link.id}`, { title = action, aria = action }),
+			})
+		end
+		table.insert(nodes, heading)
+		table.insert(nodes, ui.node("text", { text = path, tone = "muted" }))
 	end
 	if result.total > #result.trees then table.insert(nodes, ui.text(`+{result.total - #result.trees} more`)) end
 	return ui.col(nodes)
 end
 
+-- The worktree list changes on PR refresh; its live pane membership can change on every scan.
+local function sync_worktrees(cx: Cx, context: Context)
+	local result = context.details
+	local changed = #context.links == 0
+	if result and #result.trees > 0 then
+		local roots = Projects.local_roots(cx, Agents.live(cx))
+		for index, tree in result.trees do
+			local link = context.links[index]
+			local count, same = 0, true
+			for pane, root in roots do
+				if root ~= tree.path then continue end
+				count += 1
+				if not link or not link.panes[pane] then same = false end
+			end
+			if link and same and count == link.count then continue end
+			local panes: { [number]: boolean } = {}
+			for pane, root in roots do
+				if root == tree.path then panes[pane] = true end
+			end
+			link_id += 1
+			context.links[index] = { path = tree.path, id = link_id, count = count, panes = panes }
+			changed = true
+		end
+	end
+	if changed then context.panel = context_panel(result, context) end
+end
+
 local function refresh_context(cx: Cx, state: Changes)
 	if Sidebar.local_cwd(cx, state.target) ~= state.cwd then return end
-	local context: Context = state.context or { panel = ui.text("Reading PR and worktrees…"), due = 0, loading = false }
+	local context: Context = state.context or { panel = ui.text("Reading PR and worktrees…"), due = 0, loading = false, links = {} }
 	if context.loading then return end
 	context.loading = true
 	if not state.context then
@@ -278,7 +320,9 @@ local function refresh_context(cx: Cx, state: Changes)
 			local pull = if result and type(result.pull) == "table" then result.pull else nil
 			context.pull = pull
 			context.version = if pull then Followups.version(pull) else nil
-			context.panel = context_panel(result, context)
+			context.details = result
+			table.clear(context.links)
+			sync_worktrees(fresh, context)
 			draw_changes(fresh, latest)
 		end)
 	end
@@ -443,6 +487,7 @@ function M.scan(cx: Cx, sidebar: number, target: number?, update: Sidebar.Update
 				local preview = if previous and previous.root == root and previous.pane == sidebar then previous.preview else nil
 				local context = if previous and previous.pane == sidebar and previous.target == target
 					and previous.cwd == cwd and same_repo(previous.repo, repo) then previous.context else nil
+				if context and context.details then sync_worktrees(current, context) end
 				local body, rows = M.view(root, visible, preview, baseline, review, context)
 				local state: Changes = { pane = sidebar, root = root, repo = repo, target = target, cwd = cwd,
 					context = context, status = visible, rows = rows, baseline = baseline }
@@ -582,6 +627,55 @@ local function comment(cx: Cx, state: Changes, version: Review.Patch, patch: str
 	end)
 end
 
+local navigation = 0
+local function open_worktree(cx: Cx, tab: number, state: Changes, index: number, version: string?)
+	local context = state.context
+	local link = context and context.links[index]
+	if not context or not link or link.count == 0 or tostring(link.id) ~= version then
+		cx:toast("info", "Worktree agents changed. Choose again.")
+		return
+	end
+	navigation += 1
+	local request = navigation
+	local function active(current: Cx): boolean
+		return request == navigation and M.state ~= nil and M.state.context == context and context.links[index] == link
+			and Sidebar.selected[tab] == "changes" and Sidebar.work[tab] == state.target
+			and current.session:tab_of(state.pane) == tab and current.session:tab_of(state.target) == tab
+			and Sidebar.owns_canvas(current, state.pane) and Sidebar.local_cwd(current, state.target) == state.cwd
+	end
+	local function focus(current: Cx, pane: number, expected: string?)
+		if not link.panes[pane] or not active(current) then return end
+		local cwd = Sidebar.local_cwd(current, pane)
+		if not cwd or (expected and cwd ~= expected) then return end
+		current.git:repo(pane):next(function(repo, _, fresh)
+			if not fresh or not active(fresh) then return end
+			if not repo or repo.root ~= link.path or Sidebar.local_cwd(fresh, pane) ~= cwd then
+				fresh:toast("info", "Agent checkout changed. Choose again.")
+				return
+			end
+			Agents.focus_live(fresh, pane)
+		end)
+	end
+	if link.count == 1 then
+		focus(cx, next(link.panes) :: number, nil)
+		return
+	end
+	if not active(cx) then return end
+	local items: { PickItem } = {}
+	for _, agent in Agents.live(cx) do
+		if not link.panes[agent.pane] then continue end
+		local cwd = Sidebar.local_cwd(cx, agent.pane)
+		if cwd then
+			table.insert(items, { label = `Pane #{agent.pane} · {agent.state}`, detail = Sidebar.clip(cwd, 160),
+				pane = agent.pane, cwd = cwd })
+		end
+	end
+	if #items ~= link.count then cx:toast("info", "Worktree agents changed. Choose again."); return end
+	cx:pick({ placeholder = "Focus agent · " .. Sidebar.clip(link.path, 120), items = items }):next(function(choice, _, current)
+		if current and choice then focus(current, choice.pane, choice.cwd) end
+	end)
+end
+
 function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 	local state = M.state
 	if not state or state.pane ~= event.pane then return false end
@@ -598,6 +692,11 @@ function M.action(cx: Cx, tab: number, event: CanvasAction): boolean
 	end
 	if event.act == "repo-context" then
 		if state.context then state.context = nil; draw_changes(cx, state) else refresh_context(cx, state) end
+		return true
+	end
+	local tree = event.act:match("^worktree%-open%-(%d+)$")
+	if tree then
+		open_worktree(cx, tab, state, tonumber(tree) :: number, event.value)
 		return true
 	end
 	if event.act:match("^pr%-") then

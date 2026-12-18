@@ -54,23 +54,28 @@ Tern persists the sidebar canvas and shares it with clients viewing the same ses
 
 Open **Agents** or run **Show agent control center** to see live sessions in this window grouped by **Needs attention**, **Working** and **Idle**. Each entry identifies the project, session, pane and model or command. It shows the current task or latest message and checklist progress when available. **Focus** jumps to the pane. **New agent** opens Tern’s configured agent in the current tab.
 
+**By project** groups the list by local Git checkout, including agents in subfolders. Worktrees stay separate. Outside Git the folder is the group, and remote folders are grouped by host and path without a local lookup. Within each project, agents needing attention come first. Turn **By project** off to return to status groups. Tern remembers this choice.
+
+**Later · 10m** moves a waiting agent to **Snoozed** and skips it in the attention widget and **Next waiting agent**. Click **Resume** to bring it back early. If it still needs input after ten minutes, it returns to the waiting count. A state change or a different question detected in Agents ends the snooze. Snoozes are local to this window and reset on reload. They don’t answer the prompt or silence Tern’s own notifications.
+
 #### Agent monitor
 
 Each robot keeps its shape for the life of its pane. Color shows status. When an agent has a checklist, the bar and count show how many items are done or dropped. Hover over the robot or its label for the current task, observed working time, model or command, folder path, status and pane ID. Timing starts when the sidebar sees the agent working and resets when work stops or the plugin reloads.
 
-For waiting agents, the sidebar previews the current question or approval when OMP exposes it. Click the robot to focus the pane and respond there.
+A highlight marks the selected agent in the current tab. For waiting agents, the sidebar previews the current question or approval when OMP exposes it. Click the robot to focus the pane and respond there.
 
 To name a robot, rename its tab in Tern. Otherwise it uses the agent’s folder name, or **Agent** if the folder is unknown. Long names are shortened. Matching labels get numbers in pane ID order across all pages, so **API 1** and **API 2** keep their numbers when they switch between working and idle.
 
 | Robot | Meaning |
 | --- | --- |
 | Amber, pulsing | Waiting for input |
-| Green, typing | Working |
+| Muted amber, still | Snoozed |
+| Green | Working. The animation changes for reading, writing, testing, thinking and context compaction when recognized. |
 | Blue, breathing | Idle |
 | Mint, hopping twice | Turn completed |
-| Red, pulsing | Turn failed |
+| Red, glitching | Turn failed |
 
-The robots and **RUN**, **WAIT** and **IDLE** counts cover the current page. Completed and failed turns can stay visible on idle robots until acknowledged. The graph shows the last 16 agent state changes across the window, not CPU usage. The CRT effect requires Tern 0.9.59 or later.
+The robots and **RUN**, **WAIT**, **LATER** and **IDLE** counts cover the current page. Working robots use OMP’s compaction indicator or a running tool from the latest message. If neither identifies the activity, they use the active checklist item as a hint. Completed and failed turns can stay visible on idle robots until acknowledged. The graph shows the last 16 agent state changes across the window, not CPU usage. The CRT effect requires Tern 0.9.59 or later.
 
 Click the status label to collapse or expand the monitor. **FAULT** takes priority over **INPUT** when the page shows both a failure and an agent waiting for input. Otherwise the label reads **ONLINE** when neither needs attention. Tern remembers the collapse setting locally.
 
@@ -113,6 +118,8 @@ Watches belong to this window and disappear on plugin reload. Closing the source
 ### Changes
 
 **PR & worktrees** shows the current checkout first, then up to four other worktrees. On a branch, it asks `gh` for the associated pull request, review decision, check results and unresolved threads. The panel refreshes about once a minute while visible. Use **Refresh** for an immediate update or **Open PR** for the full discussion. Switching branches or commits clears the panel. Local worktrees remain visible if GitHub is unavailable.
+
+Worktrees with live local agents have a shortcut to focus the matching pane. If several agents share a checkout, choose one from the picker. The sidebar checks the agent’s Git root again before moving focus.
 
 **Draft fix** rechecks the PR and puts failed checks and unresolved feedback into an empty OMP composer for the same checkout and branch. Partial GitHub results disable drafting and watching. The sidebar reads at most 100 checks, latest reviews and threads each.
 

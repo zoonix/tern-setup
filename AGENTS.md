@@ -10,7 +10,8 @@ This repository contains a window-only [Tern](https://docs.stencil.so/tern/) plu
 | `window.luau` | Window lifecycle, canvas layout, refresh scheduling, events, widgets and view commands |
 | `lib/sidebar.luau` | Project and host resolution, header, navigation, pagination and helper processes |
 | `lib/commands.luau` | Palette actions that operate on the current session or project |
-| `lib/agents.luau` | Agent selection, monitor labels and state, attention counts, completion inbox, session dock and prompt delivery |
+| `lib/agents.luau`, `lib/motion.luau` | Agent selection, monitor labels and activity, attention counts, snoozes, completion inbox, session dock and prompt delivery |
+| `lib/projects.luau` | Live agent checkout resolution for project groups and worktree navigation |
 | `lib/usage.luau`, `usage.py` | Local provider quota widget, usage picker and account redaction |
 | `lib/followups.luau` | Window-local agent and PR watches, snapshot checks and unsent follow-up drafts |
 | `lib/history.luau`, `prompt-times.py`, `sessions.py` | Transcript search and reuse, journal timestamps and saved session discovery |

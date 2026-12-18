@@ -40,7 +40,7 @@ local modules = {}
 
 local function require(path) return assert(modules[path], path) end
 LUA
-for name in sidebar agents usage followups todo scratch history review changes servers commands; do
+for name in sidebar projects motion agents usage followups todo scratch history review changes servers commands; do
     printf 'modules["./%s"] = (function()\n' "$name" >> "$file"
     cat "lib/$name.luau" >> "$file"
     printf 'end)()\nmodules["./lib/%s"] = modules["./%s"]\n' "$name" "$name" >> "$file"
@@ -95,7 +95,7 @@ end
 local cx
 cx = {
     window_key = function() return windowKey end,
-    agents = { list = function() return {a,b} end },
+    agents = { list = function() return {a,b} end, transcript = function() return {} end },
     hosts = { list = function() return {{kind='local',panes={1}}, {kind='remote',panes={2}}} end },
     session = { tab_of = function() return 1 end, layout = ignore,
         surface = function() return surface end,
@@ -333,6 +333,30 @@ do
     assert(title:find('2m observed') and title:find('Current task') and title:find('1/2'))
     assert(bot.c[3].c[1].p.value == 0.5 and bot.c[4].p.text == '1/2' and not unit(4).c[3])
     assert(bot.p.role ~= unit(4).p.role)
+    local selection = Agents.preferred[1]
+    Agents.preferred[1] = 12
+    assert(unit(12).p.role:match('%-selected$') and not unit(4).p.role:match('%-selected$'))
+    Agents.preferred[1] = 4
+    assert(not unit(12).p.role:match('%-selected$') and unit(4).p.role:match('%-selected$'))
+    Agents.preferred[1] = selection
+    local transcript = cx.agents.transcript
+    local tool = {name='read',status='running'}
+    cx.agents.transcript = function(_, pane, opts)
+        assert(pane==12 and opts.last==1)
+        return {{role='assistant',text='',tools={tool}}}
+    end
+    assert(unit(12).c[1].p.role=='omp-bot-reading')
+    tool.name='edit'
+    assert(unit(12).c[1].p.role=='omp-bot-writing')
+    tool.name, tool.target='bash','Running tests'
+    assert(unit(12).c[1].p.role=='omp-bot-testing')
+    tool.name='think'
+    assert(unit(12).c[1].p.role=='omp-bot-thinking')
+    tool.status='done'
+    assert(unit(12).c[1].p.role=='omp-bot-working')
+    cx.agents.transcript=transcript
+    local motion = require('./motion')
+    assert(motion.activity(cx,12,node('row',{role='omp.working'},{node('progress',{})}),nil)=='compacting')
     roster[2].state = 'idle'
     Agents.update_attention(cx)
     assert(unit(12).p.role == bot.p.role and not unit(12).c[1].p.title:find('observed'))
@@ -386,6 +410,46 @@ do
         assert(rendered:find(expected,1,true) and not rendered:find('private') and not rendered:find('old reply'))
     end
     preview('Which branch?')
+    do
+        local originalTimer, schedule = tern.timer, Sidebar.schedule
+        Sidebar.schedule = ignore
+        local wake, cancelled
+        tern.timer = function(delay, fn)
+            if delay==600000 then wake=fn end
+            return {cancel=function() cancelled=true end}
+        end
+        local function snooze()
+            local action = encodeInputs(Agents.view(cx)):match('snooze%-6=([%w%-]+)')
+            assert(action)
+            Agents.snooze(cx,6,action)
+            return action
+        end
+        local old = snooze()
+        assert(Agents.waiting_count==0 and encodeInputs(Agents.view(cx)):find('1 LATER'))
+        Agents.next_waiting(cx)
+        assert(errorText=='No agents need input.')
+        Agents.snooze(cx,6,old)
+        assert(Agents.waiting_count==0)
+        local late = wake
+        snooze()
+        assert(cancelled and Agents.waiting_count==1)
+        snooze()
+        late(cx)
+        assert(Agents.waiting_count==0)
+        wake(cx)
+        assert(Agents.waiting_count==1)
+        snooze()
+        prompt.p.text='Which remote?'
+        assert(not encodeInputs(Agents.view(cx)):find('1 LATER') and Agents.waiting_count==1)
+        snooze()
+        agent.state='idle'
+        Agents.agent_state(cx,{pane=6,new='idle'})
+        Agents.update_attention(cx)
+        wake(cx)
+        assert(Agents.waiting_count==0)
+        agent.state='waiting_input'
+        tern.timer, Sidebar.schedule=originalTimer, schedule
+    end
     local field = node('col',{role='omp.ask.field'},{
         node('text',{role='omp.ask.label',spans={{t='Pick '},{t='a time'}}}),
         node('editor',{text='private draft'}),
@@ -441,6 +505,31 @@ end
 local function click(action)
     local act, value = action:match('^(.-)=(.+)$')
     events.canvas_action({owner=OWNER,pane=9,act=act or action,value=value}, cx)
+end
+do
+    local projects = require('./projects')
+    local roots = Sidebar.roots
+    Sidebar.roots = {}
+    local dirs = {[6]='/work/app/sub',[14]='/work/app',[4]='/work/app',[12]='/work/other'}
+    local agents = {}
+    for id,cwd in dirs do table.insert(agents,{pane=id,cwd=cwd,state=if id==6 then 'working' else 'idle'}) end
+    local resolves = {}
+    local demo = {agents={list=function() return agents end},
+        hosts={list=function() return {{kind='local',panes={6,14,12}}, {kind='remote',name='Build',id=2,panes={4}}} end},
+        session={pane=function(_,id) return {cwd=dirs[id]} end},
+        git={repo=function(_,id) assert(id~=4); return {next=function(_,fn) resolves[id]=fn end} end}}
+    projects.local_roots(demo,agents)
+    resolves[14]({root='/work/app'},nil,demo)
+    resolves[6]({root='/work/app'},nil,demo)
+    dirs[12]='/work/changed'
+    resolves[12]({root='/work/other'},nil,demo)
+    assert(not Sidebar.roots['/work/other'])
+    local labels = {}
+    local grouped = Agents.live(demo,labels)
+    assert(labels[6]==labels[14] and labels[4]~=labels[14])
+    assert(grouped[1].pane==6 and grouped[2].pane==14)
+    resolves[12]({root='/work/changed'},nil,demo)
+    Sidebar.roots=roots
 end
 local function diff(i)
     click(assert(buttonAction(changeView,'diff-change-' .. i)))
@@ -1212,6 +1301,49 @@ do
         reply(cx,result)
         pending(descriptor,nil,cx)
         assert(Changes.state.context.panel.c[1] == result.pr)
+        do
+            local list, hosts, pick, work, show, focus = cx.agents.list, cx.hosts.list, cx.pick, Sidebar.work[1], Sidebar.shown, cx.layout.focus
+            local live = {{pane=1,state='idle',cwd='/one'}}
+            local selected, choice, decided
+            cx.layout.focus=function(_,id) selected=id end
+            cx.agents.list=function() return live end
+            cx.hosts.list=function() return {{kind='local',panes={1,2}}} end
+            Sidebar.shown, Sidebar.work[1]={tab=1,pane=9},1
+            cx.pick=function(_,opts)
+                for _, item in opts.items do if item.pane==1 then choice=item end end
+                return {next=function(_,fn) decided=fn end}
+            end
+            local function worktree()
+                return buttonAction(Changes.state.context.panel,'worktree-open-1')
+            end
+            refresh()
+            local single = assert(worktree())
+            click(single)
+            pending({root='/elsewhere'},nil,cx)
+            assert(not selected)
+            click(single)
+            pending(descriptor,nil,cx)
+            assert(selected==1)
+            selected=nil
+            table.insert(live,{pane=2,state='idle',cwd='/one'})
+            refresh()
+            assert(worktree()~=single)
+            click(single)
+            assert(not decided and not selected)
+            click(worktree())
+            assert(choice)
+            decided(nil,nil,cx)
+            assert(not selected)
+            click(worktree())
+            live[1].state='exited'
+            refresh()
+            decided(choice,nil,cx)
+            assert(not selected)
+            cx.hosts.list=hosts
+            refresh()
+            assert(not worktree())
+            cx.agents.list, cx.pick, Sidebar.work[1], Sidebar.shown, cx.layout.focus=list, pick, work, show, focus
+        end
         toggle()
         toggle()
         reply(cx,result)

@@ -582,6 +582,14 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		end
 	elseif event.act:match("^history%-") and (Sidebar.selected[tab] or "history") == "history" then
 		History.action(cx, tab, event.act)
+	elseif event.act == "group-projects" and Sidebar.selected[tab] == "agents" then
+		Agents.group_projects = not Agents.group_projects
+		tern.kv.set("group-projects", Agents.group_projects)
+		Sidebar.offset = 0
+		Sidebar.refocus(cx, tab)
+		Sidebar.refresh(cx)
+	elseif event.act:match("^snooze%-%d+$") and Sidebar.selected[tab] == "agents" and not Agents.inbox then
+		Agents.snooze(cx, tonumber(event.act:match("%d+$")) :: number, event.value)
 	elseif event.act == "toggle-monitor" and Sidebar.selected[tab] == "agents" and not Agents.inbox then
 		Agents.monitor_collapsed = not Agents.monitor_collapsed
 		tern.kv.set("monitor-collapsed", Agents.monitor_collapsed)
