@@ -6,7 +6,7 @@ type Cx = WindowCx
 local ui = tern.ui
 local M = {}
 
-type Record = { root: string, name: string, command: string }
+type Record = { root: string, name: string, command: string, script: string? }
 type Managed = { pane: number, name: string, command: string, status: string, busy: boolean, output_shown: boolean, logs: string? }
 type Listener = { pid: number, port: number, address: string, command: string, birth: string, pane: number?, omp: boolean? }
 type Script = { id: string, path: string, name: string, command: string }
@@ -164,7 +164,9 @@ local function scan_key(state: ServerData, prefs: { [string]: Flags }, runs: { R
 end
 
 function M.view(state: ServerData?): Node
-	local children = { line({ ui.text("Dev servers"), Sidebar.button("Refresh", "servers-refresh") }) }
+	local children = { line({ ui.text("Dev servers"), Sidebar.button("Workspaces", "workspaces", {
+		title = "Save or restore project terminals, OMP sessions and servers",
+	}), Sidebar.button("Refresh", "servers-refresh") }) }
 	local function add(node: Node) children[#children + 1] = node end
 	if not state or state.error then
 		add(ui.text(Sidebar.clip(state and state.error or "Looking for servers and scripts…", 512)))
@@ -437,7 +439,7 @@ function M.scan(cx: Cx, sidebar: number, target: number?, update: Sidebar.Update
 end
 
 local function launch(cx: Cx, record: Record, previous: number?)
-	local pane = cx.layout:new_tab({ cwd = record.root }, { focus = false })
+	local pane = cx.layout:new_tab({ cwd = record.root, command = record.command }, { focus = false })
 	if not pane then
 		cx:toast("error", "Could not start " .. record.name)
 		return
@@ -447,7 +449,7 @@ local function launch(cx: Cx, record: Record, previous: number?)
 	records[tostring(pane)] = record
 	tern.kv.set("server-panes", records)
 	untouched[pane] = true
-	M.run_when_ready(cx, pane, record, false)
+	Sidebar.refresh(cx)
 end
 
 function M.run_when_ready(cx: Cx, pane: number, record: Record, interrupt: boolean)
@@ -512,7 +514,21 @@ local function start_script(cx: Cx, root: string, script: Script, records: { [st
 		end
 		return
 	end
-	launch(cx, { root = root, name = script.name, command = command }, nil)
+	launch(cx, { root = root, name = script.name, command = command, script = script.id }, nil)
+end
+
+function M.workspace_scripts(cx: Cx, root: string): Flags
+	local _, prefs = preferences(root)
+	local ids = table.clone(prefs.include)
+	for _, record in managed_panes(cx) do
+		if record.root == root and record.script then ids[record.script] = true end
+	end
+	return ids
+end
+
+function M.restore_scripts(cx: Cx, root: string, scripts: { Script })
+	local records: { [string]: Record } = tern.kv.get("server-panes") or {}
+	for _, script in scripts do start_script(cx, root, script, records) end
 end
 
 local function show_output(cx: Cx, sidebar: number, target: number, pane: number)
@@ -590,8 +606,7 @@ local function start(cx: Cx, pane: number, script: Script?)
 			current:toast("info", "Review the workspace before starting.")
 			return
 		end
-		local records: { [string]: Record } = tern.kv.get("server-panes") or {}
-		for _, script in selection do start_script(current, root, script, records) end
+		M.restore_scripts(current, root, selection)
 	end)
 end
 
@@ -794,6 +809,11 @@ function M.pane_closed(pane: number)
 	timed_out[tostring(pane)] = nil
 	local records: { [string]: Record }? = tern.kv.get("server-panes")
 	local id = tostring(pane)
+	local runs = tern.kv.get("run-panes")
+	if runs and runs[id] then
+		runs[id] = nil
+		tern.kv.set("run-panes", runs)
+	end
 	if records and records[id] then
 		records[id] = nil
 		tern.kv.set("server-panes", records)

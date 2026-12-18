@@ -18,6 +18,15 @@ function M.token(root: string, run: Config): string
 	return tern.sha256(table.concat({ root, run.name, run.command, run.args, run.cwd, run.env }, "\0"))
 end
 
+-- Only remember the configuration fingerprint, never another copy of the environment.
+function M.launch(cx: Cx, token: string, launch: Launch, background: boolean)
+	local pane = cx.layout:new_tab(launch, { focus = not background })
+	if not pane then cx:toast("error", "Could not open the run terminal."); return end
+	local active = tern.kv.get("run-panes") or {}
+	active[tostring(pane)] = token
+	tern.kv.set("run-panes", active)
+end
+
 local fields = {
 	{ "name", "Name", "Configuration name" },
 	{ "command", "Command", "Executable only · npm or ./bin/dev" },
@@ -66,9 +75,7 @@ function M.action(cx: Cx, event: CanvasAction, root: string, cwd: string, visibl
 			end
 			if act == "runs-run" then
 				if not Sidebar.local_host(latest.hosts:current()) then return end
-				if not latest.layout:new_tab({ cwd = result.cwd, command = result.command }) then
-					latest:toast("error", "Could not open the run terminal.")
-				end
+				M.launch(latest, M.token(root, draft), { cwd = result.cwd, command = result.command }, false)
 				return
 			end
 			if deleting then

@@ -27,6 +27,9 @@ Tested with Tern 0.9.60 on macOS. Changes, Servers, Scratch and the external app
 | Git turn filters | `/usr/bin/python3` and Git |
 | PR & worktrees | `/usr/bin/python3` and Git. PR status also needs an authenticated GitHub CLI (`gh`). |
 | Usage | `/usr/bin/python3` and a local OMP installation supporting `omp usage --json`. |
+| Prompt cache | `/usr/bin/python3`, Tern and usage data in a local OMP journal. |
+| Activity timeline | Git and `/usr/bin/python3` for commits. GitHub Actions requires an authenticated `gh`. |
+| Workspaces | Same as Project sessions. Starting a server also requires its usual tools. |
 | Tests | [Test Explorer](https://github.com/sneaky-bulgarian/tern-plugins/tree/main/tern-testview) installed on the local Tern host. |
 | Servers | `/usr/bin/python3`, macOS `lsof` and the project’s package manager to run scripts. Reading `pnpm-workspace.yaml` also requires `/usr/bin/ruby`. |
 
@@ -38,6 +41,7 @@ Open **Edit widgets…** to add any of these controls:
 - **Agent attention** cycles through waiting agents. If nobody is waiting, it opens the inbox when there are unread turns, otherwise the live overview.
 - **Inbox** shows the unread count. Click it for the three latest completions without opening the sidebar. You can **Focus** a live agent, **Mark read**, or **Dismiss** from the card. Choose **Open full inbox** for all retained turns and longer previews.
 - **OMP usage** shows the lowest reported percentage left across local accounts, not the selected pane’s context window. Open **Show OMP usage and quotas** for provider limits and local reset times. The widget checks every five minutes while displayed and retries failures after 30 seconds. The sidebar keeps readings in memory and omits account identifiers.
+- **OMP cache** shows the share of input tokens reused on the last saved request in the selected local session. Click it or use **Agents → Cache** for token counts, estimated savings or extra cost compared with uncached input, and estimated expiry. Cost uses OMP’s reported rates, including cache writes, not your bill. The widget reads only the last 1 MiB of the journal and refreshes every 30 seconds while displayed.
 - **Open in Zed**, **Open in VS Code** and **Open in GitHub Desktop** open the focused project’s Git root in the installed app. Zed and VS Code also accept a folder outside Git. Place these widgets before **OMP Sidebar** to group them, or use the **Open project in …** palette commands.
 
 ## Using the sidebar
@@ -51,6 +55,10 @@ Each tab remembers its view. Each window remembers whether the sidebar is enable
 Tern persists the sidebar canvas and shares it with clients viewing the same session. They can see whatever the sidebar shows, including History prompts and replies, completion previews, Git patches, server logs and the Scratch preview.
 
 ### Agents
+
+**Timeline** opens a searchable feed for the local project, newest first in local time. It combines the last 40 commits on HEAD and 20 recent GitHub Actions runs with agent completions and recognized test commands. The window remembers the last 100 local events across projects until reload. For tests it records the runner and exit status, not command arguments, output or individual test cases. Compound shell commands, agent-internal tools and Test Explorer’s private results aren’t included.
+
+**Cache** warns in the last minute of an estimated retention window and after it passes. OMP’s reported 5-minute or 1-hour cache writes take precedence. Otherwise the meter estimates 5 minutes for Anthropic and 30 minutes for direct OpenAI GPT-5.5 and newer. Reuse can extend retention. Direct Codex and unknown providers don’t get a countdown without a reported deadline.
 
 Open **Agents** or run **Show agent control center** to see live sessions in this window grouped by **Needs attention**, **Working** and **Idle**. Each entry identifies the project, session, pane and model or command. It shows the current task or latest message and checklist progress when available. **Focus** jumps to the pane. **New agent** opens Tern’s configured agent in the current tab.
 
@@ -155,7 +163,13 @@ A file edited both before and during a turn appears in both filters. Files that 
 
 ### Servers
 
-Under **Run configurations**, click **Add**, enter a name and an executable (for example `npm`), then set **Arguments** (`run dev`), **Working directory** (`apps/web`, relative to the project root) or **Environment** (`PORT=3000 TITLE="My app"`). Quote spaces in arguments and values. **Save configuration** stores the settings locally for this project. Environment values are plain text, so don’t put secrets here. Only **Run** launches the command, in a new terminal tab.
+**Workspaces → Save this project** saves one snapshot per local checkout. It includes tiled terminals, their folders and tab splits, saved OMP conversations, selected or managed workspace scripts and references to saved run configurations. Other projects, remote panes, floating windows, drafts and shell commands aren’t saved. The snapshot stays in local plugin storage.
+
+To reopen a workspace, choose its path under **Restore** from any local project. Existing terminals in matching folders and live conversations count toward the snapshot. Missing panes open in new tabs without moving or closing your current ones. Agents resume only if the original journal and session ownership can be verified.
+
+Servers are off by default. Toggle individual scripts or run configurations, then choose **Restore and start**. Review the project before launching. Changed manifests, edited run configurations and unavailable folders are skipped. **Forget snapshot** removes the snapshot, not your sessions or server settings.
+
+Under **Run configurations**, click **Add**, enter a name and an executable (for example `npm`), then set **Arguments** (`run dev`), **Working directory** (`apps/web`, relative to the project root) or **Environment** (`PORT=3000 TITLE="My app"`). Quote spaces in arguments and values. **Save configuration** stores the settings locally for this project. Environment values are plain text, so don’t put secrets here. Click **Run** to launch it in a new terminal tab or select it when restoring a workspace.
 
 **Open** and **Preview** use the listener’s IPv4 or IPv6 address. For wildcard binds they use `127.0.0.1` or `[::1]`. **Open** uses your browser. **Preview** opens a browser split beside the workspace and reuses it for other ports in the same tab and project. If you move it to another tab, close it or navigate away, Preview opens a fresh split.
 
@@ -206,6 +220,9 @@ Switching sidebar views or hiding the sidebar saves and closes the floating edit
 | — | Show agent control center | `plugin.omp-sidebar.agents` |
 | — | Show agent completion inbox | `plugin.omp-sidebar.inbox` |
 | — | Show OMP usage and quotas | `plugin.omp-sidebar.usage` |
+| — | Show OMP prompt cache | `plugin.omp-sidebar.cache` |
+| — | Show project activity timeline | `plugin.omp-sidebar.timeline` |
+| — | Save or restore project workspace | `plugin.omp-sidebar.workspaces` |
 | — | OMP follow-ups | `plugin.omp-sidebar.follow-ups` |
 | — | Open workspace Test Explorer | `plugin.omp-sidebar.tests` |
 | — | Configure OMP agent notifications | `plugin.omp-sidebar.notifications` |
@@ -253,7 +270,8 @@ tern plugin types .
 awk '/^export type PaneEvent = /&&seen++{sub(/PaneEvent/,"HostPaneEvent")}1' tern.d.luau > /tmp/tern.d.luau
 luau-lsp analyze --platform=standard --definitions=@tern=/tmp/tern.d.luau window.luau lib/*.luau
 /usr/bin/python3 -m unittest test_servers test_prompt_times test_sessions \
-  test_baseline test_repo_context test_usage test_runs test_session_search test_checkpoints
+  test_baseline test_repo_context test_usage test_runs test_session_search test_checkpoints \
+  test_cache test_timeline test_workspace
 ./test_window.sh  # requires the standalone luau interpreter
 ```
 

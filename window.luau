@@ -1,6 +1,8 @@
 --!strict
 local Sidebar = require("./lib/sidebar")
 local Agents = require("./lib/agents")
+local Cache = require("./lib/cache")
+local Timeline = require("./lib/timeline")
 local Followups = require("./lib/followups")
 require("./lib/usage")
 local Todo = require("./lib/todo")
@@ -8,6 +10,7 @@ local Scratch = require("./lib/scratch")
 local History = require("./lib/history")
 local Changes = require("./lib/changes")
 local Servers = require("./lib/servers")
+local Workspace = require("./lib/workspace")
 local register_actions = require("./lib/commands")
 
 type Cx = WindowCx
@@ -510,10 +513,15 @@ tern.on("focus", function(event: { pane: number, tab: number }, cx: Cx)
 		local agent = Agents.source(cx, event.tab, event.pane)
 		if agent and agent.pane == event.pane then Agents.preferred[event.tab] = agent.pane end
 	end
+	Cache.invalidate()
 	Sidebar.schedule()
 end)
 for _, name in { "agent_state", "agent_finished", "cwd", "command_finished" } do
-	tern.on(name, function(event: AgentStateEvent | AgentFinishedEvent | { pane: number }, cx: Cx)
+	tern.on(name, function(event: AgentStateEvent | AgentFinishedEvent | CommandFinishedEvent | CwdEvent, cx: Cx)
+		if name ~= "command_finished" then Cache.invalidate(event.pane) end
+		if name == "agent_finished" or name == "command_finished" then
+			Timeline.finished(cx, event :: AgentFinishedEvent | CommandFinishedEvent)
+		end
 		if name == "agent_state" then
 			Agents.agent_state(cx, event :: AgentStateEvent)
 			Changes.agent_state(cx, event :: AgentStateEvent)
@@ -533,6 +541,7 @@ for _, name in { "agent_state", "agent_finished", "cwd", "command_finished" } do
 	end)
 end
 tern.on("pane_closed", function(event: { pane: number }, cx: Cx)
+	Cache.invalidate(event.pane)
 	Agents.reset_alert(cx, event.pane)
 	Agents.update_attention(cx)
 	Servers.pane_closed(event.pane)
@@ -599,6 +608,12 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		Agents.inbox_action(cx, event.act)
 	elseif event.act == "follow-ups" then
 		Followups.show(cx)
+	elseif event.act == "workspaces" and Sidebar.selected[tab] == "servers" then
+		Sidebar.refocus(cx, tab)
+		Workspace.show(cx)
+	elseif event.act == "timeline" or event.act == "cache" then
+		Sidebar.refocus(cx, tab)
+		if event.act == "timeline" then Timeline.show(cx) else Cache.show(cx) end
 	elseif event.act == "workspace-tests" and Sidebar.selected[tab] == "changes" then
 		local state = Changes.state
 		if state and state.pane == event.pane and Sidebar.local_cwd(cx, state.target) == state.cwd
@@ -622,6 +637,7 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		cx:pick({ placeholder = "Choose an OMP session", items = choices }):next(function(choice, _, current)
 			if current and choice and current.session:tab_of(choice.pane) == tab then
 				Agents.preferred[tab] = choice.pane
+				Cache.invalidate()
 				Sidebar.refresh(current)
 			end
 		end)

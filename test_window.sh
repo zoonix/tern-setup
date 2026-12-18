@@ -40,7 +40,7 @@ local modules = {}
 
 local function require(path) return assert(modules[path], path) end
 LUA
-for name in sidebar projects motion agents usage followups todo scratch review_selection handoff checkpoints history review changes runs servers commands; do
+for name in sidebar projects motion agents cache timeline usage followups todo scratch review_selection handoff checkpoints history review changes runs servers workspace commands; do
     printf 'modules["./%s"] = (function()\n' "$name" >> "$file"
     cat "lib/$name.luau" >> "$file"
     printf 'end)()\nmodules["./lib/%s"] = modules["./%s"]\n' "$name" "$name" >> "$file"
@@ -1930,9 +1930,11 @@ Sidebar.selected[1], Sidebar.roots['/repo'] = 'servers', {path='/repo',expires=1
 local data = {root='/repo',scripts=scripts,managed={},listeners={}}
 Servers.state = {pane=9,target=1,data=data}
 local runs, panes = {}, {}
-cx.layout.new_tab = function()
+cx.layout.new_tab = function(_, launch, options)
     local id = 50 + #runs
-    panes[id] = {at_prompt=true}
+    assert(launch.cwd == '/repo' and options.focus == false)
+    table.insert(runs, launch.command .. '\r')
+    panes[id] = {at_prompt=false, running={line=launch.command}}
     return id
 end
 cx.session.pane = function(_, id) return panes[id] end
@@ -2352,6 +2354,6 @@ do
     Sidebar.local_helper=original
 end
 LUA
-cat test_context.luau >> "$file"
+cat test_context.luau test_workspace.luau test_cache.luau test_timeline.luau >> "$file"
 luau "$file"
 echo 'Window regression checks passed'

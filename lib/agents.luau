@@ -766,6 +766,8 @@ function M.view(cx: Cx, only_changed: boolean?): Node?
 		Sidebar.button(if M.unread > 0 then `Inbox ({M.unread})` else "Inbox", "inbox-toggle"),
 		Sidebar.button("By project", "group-projects", { on = M.group_projects, title = "Group agents by project" }),
 		Sidebar.button("Follow-ups", "follow-ups"),
+		Sidebar.button("Timeline", "timeline", { title = "Show project activity timeline" }),
+		Sidebar.button("Cache", "cache", { title = "Show selected OMP prompt cache" }),
 		Sidebar.button("New agent", "new-agent", { icon = "plus" }),
 	}) }
 	if #agents == 0 then table.insert(children, ui.text("No active agents in this window."))
