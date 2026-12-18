@@ -142,15 +142,15 @@ function M.project_header(p: Project?): Node
 	local items: { Node } = {}
 	local hide = M.button("", "hide-sidebar", { icon = "sidebar", variant = "quiet", title = "Hide OMP sidebar", aria = "Hide OMP sidebar" })
 	if not p then
-		table.insert(items, ui.node("row", { justify = "between", align = "center", wrap = true }, { ui.text("OMP Sidebar"), hide }))
+		table.insert(items, ui.node("row", { role = "omp-sidebar-line", align = "center" }, { ui.text("OMP Sidebar"), hide }))
 	else
 		local name = p.root:match("[^/]+/?$") or p.root
 		local title = if M.collapsed then "Expand project" else "Collapse project"
-		table.insert(items, ui.node("row", { role = "omp-sidebar-line", wrap = true, gap = "xs" }, {
+		table.insert(items, ui.node("row", { role = "omp-sidebar-line", align = "center", gap = "xs" }, {
 			M.button((if M.collapsed then "▸ " else "▾ ") .. M.clip(name, 26), "toggle-project", {
 				variant = "quiet", title = title .. " · " .. M.clip(p.root, 400), aria = title .. ": " .. M.clip(name, 80),
 			}),
-			ui.node("row", { align = "center", wrap = true, gap = "xs" }, {
+			ui.node("row", { align = "center", gap = "xs" }, {
 				ui.badge(M.clip(p.host, 18), if p.is_local then "neutral" else "info"), hide,
 			}),
 		}))
@@ -174,10 +174,10 @@ function M.project_header(p: Project?): Node
 					variant = "quiet", title = "Local TCP listeners in this project",
 				}))
 			end
-			if #facts > 0 then table.insert(items, ui.node("row", { role = "omp-sidebar-line", wrap = true }, facts)) end
+			table.insert(items, ui.node("row", { role = "omp-sidebar-line", align = "center", gap = "xs" }, facts))
 		end
 	end
-	return ui.node("col", { key = "project" }, items)
+	return ui.node("col", { key = "project", role = if M.collapsed then nil else "omp-project-expanded" }, items)
 end
 
 local function header_patch(p: Project?): CanvasChange

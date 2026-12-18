@@ -1326,6 +1326,7 @@ do
     Sidebar.roots, tern.now = roots, now
 end
 Sidebar.refresh_project(cx,9,1,'history')
+assert(#Sidebar.project_header(Sidebar.project).c == 2)
 Sidebar.project.repo = {branch='main',ahead=2,behind=1}
 assert(Sidebar.project_header(Sidebar.project).c[2].c[1].p.text == 'main ↑2 ↓1')
 do
@@ -1788,6 +1789,11 @@ do
         assert(pane == 9)
         table.insert(writes, change)
     end}
+    local split = {split='right',ratio=0.5,{pane=1},{split='down',ratio=0.3,{pane=2},{pane=3}}}
+    local leaf, width = upper_right(split, 1)
+    assert(leaf == 2 and width == 0.5)
+    split[2][1] = {split='right',ratio=1-0.24/width,{pane=2},{pane=9}}
+    assert(math.abs(share(split,9,1)-0.24) < 0.0001)
     local layoutReads, tick = 0
     cx.session.layout = function()
         layoutReads += 1

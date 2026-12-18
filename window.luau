@@ -36,8 +36,11 @@ local scope = ""
 local todo_key = ""
 local poll: { delay: number, timer: TimerHandle }? = nil
 
-local function upper_right(tree: TabTree): number
-	return tree.pane or upper_right(tree[if tree.split == "right" then 2 else 1])
+-- Tern splits a leaf, but the saved width is a fraction of the whole tab.
+local function upper_right(tree: TabTree, width: number): (number, number)
+	if tree.pane then return tree.pane, width end
+	if tree.split == "right" then return upper_right(tree[2], width * (1 - (tree.ratio or 0.5))) end
+	return upper_right(tree[1], width)
 end
 
 -- A vertical split can share the sidebar's column.
@@ -47,15 +50,19 @@ local function in_column(tree: TabTree, pane: number): boolean
 	return tree.split == "down" and (in_column(tree[1], pane) or in_column(tree[2], pane))
 end
 
-local function share(tree: TabTree?, sidebar: number): number?
-	if not tree or tree.pane then return nil end
-	if tree.split == "right" and in_column(tree[2], sidebar) and tree.ratio then return 1 - tree.ratio end
-	return share(tree[2], sidebar) or share(tree[1], sidebar)
+local function share(tree: TabTree, sidebar: number, width: number): number?
+	if tree.pane then return nil end
+	if tree.split == "right" then
+		local left = width * (tree.ratio or 0.5)
+		if in_column(tree[2], sidebar) then return width - left end
+		return share(tree[2], sidebar, width - left) or share(tree[1], sidebar, left)
+	end
+	return share(tree[2], sidebar, width) or share(tree[1], sidebar, width)
 end
 
 local function layout_share(cx: Cx, tab: number, pane: number): number?
 	local layout = cx.session:layout(tab)
-	return if layout then share(layout.root, pane) else nil
+	return if layout then share(layout.root, pane, 1) else nil
 end
 
 local function saved_width(): number
@@ -306,9 +313,10 @@ local function render(cx: Cx, claim: boolean?)
 	local layout = cx.session:layout(tab)
 	if not layout then return end
 	-- shortcut: Tern splits a leaf, not the entire tab; use a window rail if Tern exposes one.
+	local leaf, width = upper_right(layout.root, 1)
 	local pane, err = cx.canvas:open({
 		title = TITLE, about = window,
-		target = upper_right(layout.root), dir = "right", ratio = saved_width(), focus = false,
+		target = leaf, dir = "right", ratio = math.min(saved_width() / width, 0.9), focus = false,
 		view = Sidebar.view(mode, if mode == "history" then History.view(rows, if agent then agent.cwd else nil)
 			elseif mode == "todo" then ui.text("Reading OMP checklist…")
 			elseif mode == "servers" then Servers.view() else ui.col({})),

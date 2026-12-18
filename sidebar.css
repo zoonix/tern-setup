@@ -2,8 +2,26 @@
 /* Tern can insert a popover host between adjacent widgets. */
 #widgetbar .wg[data-plugin="omp-sidebar"] + .wg[data-plugin="omp-sidebar"],
 #widgetbar .wg[data-plugin="omp-sidebar"] + .wg-host + .wg[data-plugin="omp-sidebar"] { margin-left: 0; }
+/* Keep navigation in place while Git and listener counts arrive. */
+.sf-col[data-role="omp-project-expanded"] { min-height: 48px; }
 .sf-row[data-role="omp-sidebar-line"] {
 	justify-content: space-between;
+	height: 22px;
+	flex-shrink: 0;
+}
+.sf-row[data-role="omp-sidebar-line"] > :first-child,
+.sf-row[data-role="omp-sidebar-line"] .sf-btn-label,
+.sf-row[data-role="omp-sidebar-line"] .sf-badge {
+	flex-shrink: 1;
+	min-width: 0;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.sf-row[data-role="omp-sidebar-line"] > .sf-row { flex-shrink: 0; max-width: 50%; }
+.sf-row[data-role="omp-sidebar-line"] > .sf-text + .sf-text {
+	flex-shrink: 0;
+	white-space: nowrap;
 }
 /* Bound the column to the canvas so only the note scrolls. */
 .sf-main > .sf-col[data-role="omp-sidebar-scratch"] {

@@ -46,7 +46,7 @@ Open **Edit widgets…** to add any of these controls:
 
 ## Using the sidebar
 
-The header shows the workspace project and host. Click the project name to collapse or expand the branch, ahead/behind counts, staged plus unstaged line totals and local TCP listener count. Click the listener count to open Servers.
+The header shows the workspace project and host. Click the project name to collapse or expand the branch, ahead/behind counts, staged plus unstaged line totals and local TCP listener count. Click the listener count to open Servers. The expanded header reserves space for these details while they load. Sidebar width is relative to the whole tab, subject to Tern’s minimum pane sizes.
 
 The bottom bar shows the selected OMP session’s state and model. **Focus** jumps to that session. **Stop** interrupts its current turn. History and Todo follow that selection. Changes, Servers and Scratch follow the workspace terminal.
 
