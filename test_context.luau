@@ -1,5 +1,20 @@
 -- Included by test_window.sh after the window and its fixture have loaded.
 do
+    local file={path='same.lua',staged='added',unstaged='modified'}
+    local view,rows=Changes.view('/demo',{conflicts={{path='merge.lua',conflict='both modified'}},
+        staged={file},unstaged={file,{path='new.lua',unstaged='untracked'}}})
+    local function status(index,code,label)
+        local facts=view.c[index].c[2].c
+        assert(facts[1].p.text==code and facts[2].p.aria:find(label,1,true))
+    end
+    status(3,'!','Conflicts · both modified · merge.lua')
+    status(5,'A','Staged · added · same.lua')
+    status(7,'M','Unstaged · modified · same.lua')
+    status(8,'?','Unstaged · untracked · new.lua')
+    assert(rows[2].staged and not rows[3].staged)
+end
+
+do
     local capture = modules['./review_selection']
     local file = {kind='file',path='/one/demo.txt',dirty=true}
     local kind, selected, pending, draft, notice = 'terminal'

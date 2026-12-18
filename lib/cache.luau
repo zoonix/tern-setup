@@ -74,13 +74,13 @@ local function fetch(cx: WindowCx, reading: Reading, show: boolean)
 	end
 end
 
-function M.show(cx: WindowCx)
+local function show(cx: WindowCx)
 	local reading: Reading = {}
 	active = reading
 	fetch(cx, reading, true)
 end
 
-tern.command({ id = "cache", title = "Show OMP prompt cache", icon = "app-omp", run = M.show })
+tern.command({ id = "cache", title = "Show OMP prompt cache", icon = "app-omp", run = show })
 
 tern.chrome.widget("cache", {
 	name = "OMP cache", icon = "app-omp",

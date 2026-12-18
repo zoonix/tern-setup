@@ -162,9 +162,6 @@ end
 
 function M.view(rows: { Row }?, cwd: string?, times: { any }?): Node
 	table.clear(M.state.visible)
-	local sessions = Sidebar.button("Project sessions", "history-sessions", { title = "Open, organize or fork a saved conversation" })
-	local saved = Sidebar.button("Search saved", "history-saved", { title = "Search prompts and replies across local project sessions" })
-	local marks = Sidebar.button("Checkpoints", "history-checkpoints", { title = "Read or fork from a bookmarked message" })
 	if cwd == "" then cwd = nil end
 	local expanded = M.state.expanded
 	if expanded and expanded.checkpoint and expanded.checkpoint ~= Sidebar.revision then
@@ -180,16 +177,16 @@ function M.view(rows: { Row }?, cwd: string?, times: { any }?): Node
 		end
 		return ui.col({ ui.row(controls), history_message(expanded, cwd, nil) })
 	end
-	if not rows then return ui.col({ ui.node("row", { wrap = true }, { sessions, saved, marks }), Sidebar.no_session() }) end
 	local results = M.state.results
-	local tools = { Sidebar.button("Search", "history-search", { icon = "search", title = "Search the latest 1,000 messages" }) }
-	if results then table.insert(tools, Sidebar.button("Clear", "history-clear")) end
-	table.insert(tools, sessions)
-	table.insert(tools, saved)
-	table.insert(tools, marks)
-	table.insert(tools, Sidebar.button("Hand off", `history-handoff-{M.state.generation}`, { title = "Draft the latest completed exchange in another OMP session" }))
-	table.insert(tools, Sidebar.button("Fork", `history-fork-{M.state.generation}`, { title = "Fork the selected OMP conversation into a neighbouring pane" }))
+	local tools: { Node } = {}
+	if rows then
+		table.insert(tools, Sidebar.button("Search", "history-search", { icon = "search", title = "Search the latest 1,000 messages" }))
+		if results then table.insert(tools, Sidebar.button("Clear", "history-clear")) end
+	end
+	table.insert(tools, Sidebar.button("Sessions", "history-sessions", { title = "Open, organize or fork a saved project conversation" }))
+	table.insert(tools, Sidebar.button("More", "history-more", { title = "More History actions" }))
 	local children = { ui.node("row", { wrap = true, gap = "xs" }, tools) }
+	if not rows then table.insert(children, Sidebar.no_session()); return ui.col(children) end
 	if results then
 		local count = if #results == 1 then "1 match" else `{#results} matches`
 		table.insert(children, ui.text(`{count} · {Sidebar.clip(M.state.query or "", 64)}`))
@@ -286,7 +283,7 @@ local function project_sessions(cx: Cx, tab: number, agent: AgentBlock?, act: st
 	local state = M.state
 	local target = if agent then agent.pane else Sidebar.workspace_pane(cx, tab, cx.session:focused(), nil)
 	local cwd = Sidebar.local_cwd(cx, target)
-	if not target or not cwd then cx:toast("info", "Project sessions require a local project."); return end
+	if not target then cx:toast("info", "Project sessions require a local project."); return end
 	session_request += 1
 	local serial, revision = session_request, Sidebar.revision
 	local function active(current: Cx): boolean
@@ -300,6 +297,24 @@ local function project_sessions(cx: Cx, tab: number, agent: AgentBlock?, act: st
 		local selected = Agents.source(current, tab, nil)
 		return (if selected then selected.pane else Sidebar.workspace_pane(current, tab, focused, nil)) == target
 	end
+	if act == "history-more" then
+		local items: { PickItem } = {}
+		if cwd then
+			table.insert(items, { label = "Search saved", key = "history-saved", detail = "Search prompts and replies across local project sessions" })
+			table.insert(items, { label = "Checkpoints", key = "history-checkpoints", detail = "Read or fork from a bookmarked message" })
+		end
+		if agent and agent.state == "idle" and agent.pane == state.pane then
+			table.insert(items, { label = "Hand off", key = `history-handoff-{state.generation}`, detail = "Draft the latest completed exchange in another OMP session" })
+			table.insert(items, { label = "Fork", key = `history-fork-{state.generation}`, detail = "Fork this conversation into a neighbouring pane" })
+		end
+		if #items == 0 then cx:toast("info", "Choose a local project or an idle OMP session."); return end
+		cx:pick({ placeholder = "History actions", items = items }):next(function(choice, _, current)
+			if not current or not choice or state ~= M.state or not active(current) then return end
+			M.action(current, tab, choice.key)
+		end)
+		return
+	end
+	if not cwd then cx:toast("info", "Project sessions require a local project."); return end
 	local function request(current: Cx, key: string?, done: (Cx, any) -> (), query: string?, fork: boolean?)
 		local argv = { "/usr/bin/python3", "-B", if query then "session_search.py" else "sessions.py", cwd }
 		if key then table.insert(argv, key) end
@@ -393,7 +408,7 @@ local function project_sessions(cx: Cx, tab: number, agent: AgentBlock?, act: st
 						else
 							local fields = data[key] or {}
 							if fields[mode] ~= previous[mode] then
-								latest:toast("info", "Conversation labels changed. Open Project sessions again.")
+								latest:toast("info", "Conversation labels changed. Open Sessions again.")
 								return
 							end
 							fields[mode] = value
@@ -403,7 +418,7 @@ local function project_sessions(cx: Cx, tab: number, agent: AgentBlock?, act: st
 						show(latest, if search then result else updated)
 						return
 					end
-					latest:toast("info", "Conversation changed or disappeared. Open Project sessions again.")
+					latest:toast("info", "Conversation changed or disappeared. Open Sessions again.")
 				end)
 			end
 			if mode == "pin" then save(after, nil); return end
@@ -434,7 +449,7 @@ end
 
 function M.action(cx: Cx, tab: number, act: string)
 	local agent = Agents.source(cx, tab, nil)
-	if act == "history-sessions" or act == "history-saved" or act == "history-checkpoints" then
+	if act == "history-sessions" or act == "history-more" or act == "history-saved" or act == "history-checkpoints" then
 		project_sessions(cx, tab, agent, act, nil)
 		return
 	end

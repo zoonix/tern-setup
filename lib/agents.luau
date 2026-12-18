@@ -709,10 +709,10 @@ function M.view(cx: Cx, only_changed: boolean?): Node?
 	local rows: { AgentRow } = {}
 	local last = math.min(#agents, Sidebar.offset + Sidebar.PAGE)
 	local tabs: { [number]: number? } = {}
-	local names = if #agents > 0 and not M.monitor_collapsed then monitor_names(cx, agents, tabs) else nil
+	local names = if #agents > 0 then monitor_names(cx, agents, tabs) else {}
 	for i = Sidebar.offset + 1, last do
 		local agent = agents[i]
-		local tab = if names then tabs[agent.pane] else cx.session:tab_of(agent.pane)
+		local tab = tabs[agent.pane]
 		local session = if tab then sessions[tab] or "Session" else "Parked"
 		local program = if type(agent.command) == "string" then agent.command:match("^%s*(%S+)") else nil
 		local label = if type(agent.model) == "string" then agent.model
@@ -748,14 +748,15 @@ function M.view(cx: Cx, only_changed: boolean?): Node?
 		local cards, more = activity(root)
 		local item = latest[agent.pane]
 		local pose = if agent.state == "idle" and item then (if item.failed then "failed" else "done") else agent.state
-		if names and agent.state == "working" then pose = Motion.activity(cx, agent.pane, root, task) or pose end
+		local animated = not M.monitor_collapsed and agent.state == "working"
+		if animated then pose = Motion.activity(cx, agent.pane, root, task) or pose end
 		if later then pose = "later" end
 		local row: AgentRow = { pane = agent.pane, cwd = agent.cwd, state = if later then "later" else agent.state, session = session,
 			selected = selected == agent.pane, project = if projects then projects[agent.pane] else nil,
 			token = token, minutes = if later then math.max(1, math.ceil((later.until_ms - tern.now()) / 60000)) else nil,
-			pose = pose, label = label, name = if names then names[agent.pane] else "",
+			pose = pose, label = label, name = names[agent.pane],
 			total = total, closed = closed, cards = cards, more = more,
-			task = task, elapsed = if names and agent.state == "working" then working_time(agent.pane) else nil,
+			task = task, elapsed = if animated then working_time(agent.pane) else nil,
 			message = if type(message) == "string" then (Sidebar.clip(message, 180):gsub("%s+", " ")) else "" }
 		table.insert(rows, row)
 	end
@@ -765,9 +766,6 @@ function M.view(cx: Cx, only_changed: boolean?): Node?
 		ui.text(`Agents ({#agents})`),
 		Sidebar.button(if M.unread > 0 then `Inbox ({M.unread})` else "Inbox", "inbox-toggle"),
 		Sidebar.button("By project", "group-projects", { on = M.group_projects, title = "Group agents by project" }),
-		Sidebar.button("Follow-ups", "follow-ups"),
-		Sidebar.button("Timeline", "timeline", { title = "Show project activity timeline" }),
-		Sidebar.button("Cache", "cache", { title = "Show selected OMP prompt cache" }),
 		Sidebar.button("New agent", "new-agent", { icon = "plus" }),
 	}) }
 	if #agents == 0 then table.insert(children, ui.text("No active agents in this window."))
@@ -781,25 +779,24 @@ function M.view(cx: Cx, only_changed: boolean?): Node?
 		elseif i == 1 or rows[i - 1].state ~= row.state then
 			table.insert(children, ui.rule(if row.state == "waiting_input" then "Needs attention" else state[1]))
 		end
-		local folder = row.cwd:match("[^/]+$") or row.cwd
-		local focus = `Focus {Sidebar.clip(row.session, 48)} · {Sidebar.clip(row.cwd, 160)} · pane {row.pane}`
-		local controls = { ui.node("text", { text = Sidebar.clip(if row.project then state[1] else folder, 32),
-			tone = state[2], title = Sidebar.clip(row.cwd, 240) }) }
+		local details = `{Sidebar.clip(row.session, 48)} · {Sidebar.clip(row.label, 64)} · pane {row.pane}\n{Sidebar.clip(row.cwd, 240)}`
+		local focus = `Focus {row.name} · {details}`
+		local controls = { ui.node("text", { text = if row.project then `{row.name} · {state[1]}` else row.name,
+			tone = state[2], title = details }) }
 		if row.token then
 			local label = if row.minutes then `Resume · {row.minutes}m` else "Later · 10m"
 			table.insert(controls, Sidebar.button(label, `snooze-{row.pane}={row.token}`, { aria = `{label} · pane {row.pane}` }))
 		end
 		table.insert(controls, Sidebar.button("Focus", "agent-focus-" .. row.pane, { title = focus, aria = focus }))
 		table.insert(children, ui.node("row", { justify = "between", align = "center", wrap = true }, controls))
-		table.insert(children, ui.node("text", {
-			text = `{Sidebar.clip(row.session, 24)} · #{row.pane} · {Sidebar.clip(row.label, 36)}`, tone = "muted",
-		}))
 		if row.state == "waiting_input" then
 			table.insert(children, ui.node("text", { text = row.message, tone = "warning" }))
 		elseif row.message ~= "" then
 			table.insert(children, ui.text(row.message))
 		end
-		if row.total > 0 then table.insert(children, ui.progress(row.closed / row.total, `{row.closed}/{row.total}`)) end
+		if M.monitor_collapsed and row.total > 0 then
+			table.insert(children, ui.progress(row.closed / row.total, `{row.closed}/{row.total}`))
+		end
 		if row.cards then draw_activity(children, row.cards) end
 		if row.more then table.insert(children, ui.text("More work in OMP · Focus to view")) end
 	end

@@ -169,7 +169,7 @@ function M.project_header(p: Project?): Node
 			if p.added and p.removed then
 				table.insert(facts, ui.text({ ui.span(`+{p.added}`, "success"), ui.span(` −{p.removed}`, "error") }))
 			end
-			if p.servers then
+			if p.servers and p.servers > 0 then
 				table.insert(facts, M.button(if p.servers == 1 then "1 server" else `{p.servers} servers`, "project-servers", {
 					variant = "quiet", title = "Local TCP listeners in this project",
 				}))

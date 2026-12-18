@@ -2,15 +2,12 @@
 local Sidebar = require("./lib/sidebar")
 local Agents = require("./lib/agents")
 local Cache = require("./lib/cache")
-local Timeline = require("./lib/timeline")
-local Followups = require("./lib/followups")
 require("./lib/usage")
 local Todo = require("./lib/todo")
 local Scratch = require("./lib/scratch")
 local History = require("./lib/history")
 local Changes = require("./lib/changes")
 local Servers = require("./lib/servers")
-local Workspace = require("./lib/workspace")
 local register_actions = require("./lib/commands")
 
 type Cx = WindowCx
@@ -383,21 +380,6 @@ local function show_view(cx: Cx, mode: string)
 	if not is_enabled(cx) then toggle(cx) else Sidebar.refresh(cx, true) end
 end
 
-local function tests(cx: Cx)
-	local focused = cx.session:focused()
-	local tab = if focused then cx.session:tab_of(focused) else nil
-	local target = if tab then Sidebar.workspace_pane(cx, tab, focused, Agents.source(cx, tab, nil)) else nil
-	local cwd = Sidebar.local_cwd(cx, target)
-	if not target or not cwd then cx:toast("info", "Focus a local project to open tests."); return end
-	-- The upstream palette action can focus an explorer for a different checkout.
-	if focused ~= target then cx.layout:focus(target) end
-	if not cx:new_block("testview.explorer", { cwd }, "beside", { ratio = 0.5 }) then
-		cx:toast("info", "Install Test Explorer to open tests", "tern plugin install github.com/sneaky-bulgarian/tern-plugins/tern-testview")
-	end
-end
-
-tern.command({ id = "tests", title = "Open workspace Test Explorer", icon = "list-checks", run = tests })
-tern.command({ id = "follow-ups", title = "OMP follow-ups", icon = "app-omp", run = Followups.show })
 register_actions(show_view)
 for index, tab in Sidebar.VIEWS do
 	local agents = tab[1] == "agents"
@@ -527,16 +509,12 @@ end)
 for _, name in { "agent_state", "agent_finished", "cwd", "command_finished" } do
 	tern.on(name, function(event: AgentStateEvent | AgentFinishedEvent | CommandFinishedEvent | CwdEvent, cx: Cx)
 		if name ~= "command_finished" then Cache.invalidate(event.pane) end
-		if name == "agent_finished" or name == "command_finished" then
-			Timeline.finished(cx, event :: AgentFinishedEvent | CommandFinishedEvent)
-		end
 		if name == "agent_state" then
 			Agents.agent_state(cx, event :: AgentStateEvent)
 			Changes.agent_state(cx, event :: AgentStateEvent)
 		end
 		if name == "agent_state" or name == "agent_finished" then
 			Agents.update_attention(cx, if name == "agent_finished" then event :: AgentFinishedEvent else nil)
-			if name == "agent_finished" then Followups.finished(cx, event :: AgentFinishedEvent) end
 		end
 		if Sidebar.shown and Sidebar.selected[Sidebar.shown.tab] == "agents" and name ~= "command_finished" then Sidebar.schedule(); return end
 		local tab = cx.session:tab_of(event.pane)
@@ -555,7 +533,6 @@ tern.on("pane_closed", function(event: { pane: number }, cx: Cx)
 	Servers.pane_closed(event.pane)
 	Scratch.pane_closed(event.pane)
 	Changes.forget(event.pane)
-	Followups.closed(event.pane)
 	Sidebar.schedule()
 end)
 tern.on("tab_closed", function(event: { tab: number })
@@ -614,22 +591,6 @@ tern.on("canvas_action", function(event: CanvasAction, cx: Cx): boolean
 		Sidebar.refresh(cx)
 	elseif event.act:match("^inbox%-") and Sidebar.selected[tab] == "agents" then
 		Agents.inbox_action(cx, event.act)
-	elseif event.act == "follow-ups" then
-		Followups.show(cx)
-	elseif event.act == "workspaces" and Sidebar.selected[tab] == "servers" then
-		Sidebar.refocus(cx, tab)
-		Workspace.show(cx)
-	elseif event.act == "timeline" or event.act == "cache" then
-		Sidebar.refocus(cx, tab)
-		if event.act == "timeline" then Timeline.show(cx) else Cache.show(cx) end
-	elseif event.act == "workspace-tests" and Sidebar.selected[tab] == "changes" then
-		local state = Changes.state
-		if state and state.pane == event.pane and Sidebar.local_cwd(cx, state.target) == state.cwd
-			and cx.session:tab_of(state.target) == tab and Sidebar.work[tab] == state.target then
-			tests(cx)
-		else
-			cx:toast("info", "Workspace changed. Open tests again.")
-		end
 	elseif event.act == "new-agent" then
 		Sidebar.refocus(cx, tab)
 		cx:command("new_agent_block")

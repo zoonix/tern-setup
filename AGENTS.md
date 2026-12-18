@@ -16,9 +16,6 @@ This repository contains a window-only [Tern](https://docs.stencil.so/tern/) plu
 | `lib/projects.luau` | Live agent checkout resolution for project groups and worktree navigation |
 | `lib/usage.luau`, `usage.py` | Local provider quota widget, usage picker and account redaction |
 | `lib/cache.luau`, `cache.py` | Selected OMP request cache usage, savings and retention estimates |
-| `lib/timeline.luau`, `timeline.py` | Window activity, test command outcomes, Git and GitHub Actions timeline |
-| `lib/workspace.luau`, `workspace.py` | Project snapshots and additive restoration of local tab trees, sessions and explicitly selected servers |
-| `lib/followups.luau` | Window-local agent and PR watches, snapshot checks and unsent follow-up drafts |
 | `lib/history.luau`, `prompt-times.py`, `sessions.py`, `session_search.py` | Transcript search and reuse, journal timestamps, saved sessions, labels and forks |
 | `lib/todo.luau` | Live OMP checklist and `/todo` commands |
 | `lib/scratch.luau` | Private project notes, editor lifecycle, existing archives and the native Board picker |
